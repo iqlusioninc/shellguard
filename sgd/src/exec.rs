@@ -314,6 +314,40 @@ mod tests {
     }
 
     #[test]
+    fn deadline_wakes_a_stopped_command_worker() -> Result<()> {
+        use crate::pipe_worker::tests::{expect_eof, stop_worker};
+
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(());
+        }
+        crate::worker::executable()?;
+        let (spec, argv) =
+            pipe::Command::encode("clock".parse().unwrap(), &["sleep".into(), "10".into()], 20)?;
+        let mut job = Job::new(Owner::Sha256([1; 32]), spec, Reaper::default());
+        let grant = Validity(0..u64::MAX);
+        job.receive(Message::Input(0, &argv));
+        job.write(&grant)?;
+        let pipes = job.child.as_ref().expect("command started");
+        let mut stdout = pipes.stdout.as_ref().unwrap().try_clone()?;
+        stop_worker(pipes)?;
+
+        // A silent, running command still holds the write end open.
+        assert_eq!(
+            stdout.read(&mut [0]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        // Expire only the listener's deadline. The stopped worker still has
+        // its original budget, so it must wake up and act on control EOF.
+        job.deadline = Instant::now();
+        job.poll(Some(&grant));
+        assert_eq!(job.status().exit, Some(Exit::TimedOut));
+
+        // Check for EOF before the reaper can escalate a stalled shutdown.
+        expect_eof(stdout)
+    }
+
+    #[test]
     fn a_command_deadline_survives_a_stalled_pty_and_an_idle_listener() -> Result<()> {
         use crate::worker::Worker;
         use std::{process::Command, thread};
