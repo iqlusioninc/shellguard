@@ -1,18 +1,19 @@
 # ShellGuard design
 
-The [README](README.md) shows how to run the spike. [NOTES.md](NOTES.md)
-records the design decisions and alternatives. This document separates the
-behavior in wire version 5 from the policy and isolation work required before
-deployment.
+The [README](README.md) shows how to run ShellGuard. [NOTES.md](NOTES.md)
+records design decisions and alternatives. This document describes what
+[ShellGuard Protocol V0.1](PROTOCOL.md) enforces and which policy and
+isolation changes remain proposals.
 
 | Review question | Where to look |
 | --- | --- |
 | What would a compromised bastion learn? | [Deployment and evidence](#security-goal-and-deployment) |
-| What does this code enforce? | [Implemented v5 rules](#what-the-prototype-enforces) |
+| What does this code enforce? | [Implemented V0.1 rules](#what-the-prototype-enforces) |
 | How should authorization survive retry, rekey, and resume? | [Proposed state and lifetimes](#proposed-authorization-and-session-lifetime) |
 | How can I run and change the proposed rules? | [Executable authorization model](#executable-authorization-model) |
 | Should the MVP use signatures or a MAC? | [Comparing handover proofs](#comparing-handover-proofs) |
 | Who owns each key, process, and terminal? | [Proposed privilege separation](#future-work-on-privilege-separation) |
+| How can one host serve multiple accounts with OpenSSH policy? | [Fixed-UID services and authorization](PRIVSEP.md) |
 | Which guarantees still need tests? | [Verification priorities](#verification-priorities) |
 
 ## Security goal and deployment
@@ -25,10 +26,10 @@ user's signing key are assumed intact. A device may be allowed to ping.
 Listing jobs is an authenticated operation. A routing intermediary can
 always delay or discard packets.
 
-The original spike violated this goal. Wire v5 requires proof of authority
-for a new handshake and checks the binding of every application record.
+V0.1 requires a handover proof to move a live attachment to a new
+handshake. It checks the binding of every application record.
 It still trusts the listener with both transport and authorization. A
-separate service UID, a policy lease and live revocation remain open.
+separate service UID, a policy lease, and live revocation remain open.
 
 ### Replacing ProxyJump
 
@@ -48,30 +49,25 @@ Keep these three objects distinct even when a single socket serves them all.
 | WireGuard transport | Negotiated keys and the accepted batch's handshake hash | Which handshake protected a message. Rekey can overlap an earlier handshake. |
 | ShellGuard attachment | An authorized operation, job, and viewer generation | Who may view or change the terminal. A new transport alone grants no shell access. |
 
-A packet's destination and the keys used to encrypt it are independent
-decisions. In the original listener a frame could go to the right UDP
-endpoint encrypted for the wrong handshake. The intended reader could
-not decode it. The other party had to receive those bytes as well as
-hold the matching transport keys. The frame also carried a live attachment
-ID, which made a disclosure an integrity problem for the PTY.
+### Why a return address cannot authorize a reply
+
+The destination of a packet and the key used to encrypt it are independent
+decisions. A reply can go to the correct UDP endpoint under the wrong
+handshake. The intended client cannot decrypt it. Disclosure also requires
+the other party to receive the ciphertext and hold the matching keys.
 
 ### What the review established
 
-Daybreak Red reported disclosure and a PTY resize on a shared loopback
-return path. In a follow-up it used **two UDP sockets on one IP**. These
-are the reviewer's measurements for the original spike and its candidate
-patch, independent of the workspace tests in this archive.
+In a loopback test, Daybreak Red observed disclosure and a PTY resize
+when clients shared the return path and the attachment ID alone authorized
+input. A follow-up using **two UDP sockets on one IP** illustrates why we
+check the actual sending handshake. Without that check, the first socket
+received a response encrypted for the other handshake in 12 of 12 trials.
+With the check it received none in 12 trials. Neither client obtained a
+readable frame in either set of separate-socket trials.
 
-| Separate-socket observation | Original spike | Review candidate |
-| --- | --- | --- |
-| Trials | 12 | 12 |
-| First socket received a response for the other handshake | 12 | 0 |
-| First client decoded a frame | 0 | 0 |
-| Second socket received a frame | 0 | 0 |
-
-The zero in the patched first-client row is important. Suppressing a
-mismatched reply protects confidentiality. It does not prove that the
-legitimate client recovered or that the session stayed available.
+Suppressing a mismatched reply can protect confidentiality while leaving
+the intended client without a response. Test recovery separately.
 
 [Tailscale subnet routers](https://tailscale.com/docs/features/subnet-routers)
 use source NAT by default. A common source IP need not imply common return
@@ -81,16 +77,10 @@ tries to keep connection tuples distinct, including by translating ports.
 uses outbound UDP sockets. The [UDP forwarder](https://github.com/tailscale/tailscale/blob/main/wgengine/netstack/netstack.go)
 can retry with an ephemeral port. The review did not test a live tailnet.
 
-| Conditions | Assessment for the original screen disclosure |
-| --- | --- |
-| Tailnet membership or permission to reach the UDP port | Reachability alone provided no demonstrated access. |
-| Same subnet router and a copied device key, ordinary separate flows | The separate-socket experiment did not demonstrate disclosure. Disruption remains possible. |
-| Control of the router alone | Routing access alone did not establish the paired transport. |
-| Control of return traffic plus the paired key | A credible exposure in the original design. Include shared proxies in this trust model. |
-
-Do not rely on NAT behavior to enforce channel separation. Use a distinct
-device key per enrollment. Verify real routing and recovery under rekey
-before drawing deployment conclusions.
+Do not rely on NAT behavior to enforce channel separation. Include
+shared proxies in the trust model. Use a distinct device key per
+enrollment. Verify real routing and recovery under rekey before drawing
+deployment conclusions.
 
 ## Prototype trust model
 
@@ -109,9 +99,9 @@ environment allowlist reduces accidental inheritance. Session ownership rules
 control remote protocol operations. Unix credentials enforce host isolation.
 
 The application signs a fresh server challenge, the WireGuard Noise handshake
-hash, the protocol version, the local account name, the exact certificate, and
+hash, the protocol marker, the local account name, the exact certificate, and
 the typed operation and selector. The SSHSIG namespace is specific to
-ShellGuard. Keep the signed encoding stable within a wire version. Take the
+ShellGuard. Keep the V0.1 signed encoding stable. Take the
 binding from the transport batch that actually carries the challenge. Check
 the pinned CA, user certificate type, validity, explicit principal, applicable
 certificate options, and proof of possession before granting access.
@@ -137,6 +127,12 @@ exist, every operation must also use their original subject key. A fresh
 certificate for that same key works. Changing the signing key requires
 retiring all existing jobs. There is no online revocation check.
 
+The implementation checks for empty text. The current certificate
+decoder maps both a flag and a nested empty SSH string to that value.
+Only the flag meets the [V0.1 admission rule](PROTOCOL.md#admission).
+The [proposed authorizer](PRIVSEP.md#admission-under-v01) needs the
+original payload to enforce it.
+
 The issuer and subject can each use any of the seven algorithms in the
 [key table](README.md#login-keys-and-user-cas).
 Check the pinned SHA-256 issuer fingerprint and inexpensive eligibility
@@ -152,10 +148,9 @@ from each accepted batch and checks the actual outbound batch before
 encrypting a reply. This matters whenever an earlier batch can still be
 received after the local sending keys have changed.
 
-The original spike could return a frame for a delayed request on a
-different handshake. That frame also contained the attachment ID. The
-return address and static peer key are insufficient to authorize delivery.
-In `sgd`, `ServerLink::recv` now returns a `ReplyPath` with the packet.
+A return address and static peer key cannot identify the handshake
+that carried a delayed request. In `sgd`, `ServerLink::recv` returns a
+`ReplyPath` with the packet.
 Handlers have no unbound send method. Preserve the path through deferred
 verification, retries, and teardown, and check the actual sending batch
 for every chunk. A mismatch suppresses that response without changing the
@@ -177,10 +172,10 @@ attachment. The listener retires stale welcomes before another login,
 including within one receive batch. A name or slot selects a job during
 authentication. It has no authority to operate that job.
 
-Earlier versions accepted an attachment ID on a different handshake.
-The same binding and scope checks apply here to normal input, resize,
-screen pulls, command streams, and teardown. Unknown and mismatched scopes get the same
-`Unavailable` response. Only a genuine close returns `Closed`.
+An attachment ID can be copied. Require the same binding and scope checks
+for input, resize, screen pulls, command streams, and teardown. Unknown and
+mismatched scopes get the same `Unavailable` response. Only a genuine
+close returns `Closed`.
 An unconfirmed detach is still ambiguous. Use a fresh signed listing.
 
 A rekey while signing or transmitting a proof interrupts login. A client
@@ -190,10 +185,10 @@ An unrelated denial cannot evict the outstanding welcome. Repeating `New`
 with a fresh attempt could still create another shell. A routine address
 change with unchanged keys can continue the same exchange.
 
-### Wire v5 handover
+### Handover and recovery
 
 The login proof is an SSH string containing the exact binary certificate,
-followed by the binary SSHSIG. The signed transcript encodes version 5,
+followed by the binary SSHSIG. The signed transcript encodes `BE32(5)`,
 the binding, challenge, user, certificate, and typed request. The listener
 checks the certified subject's signature using SHA-512 in the namespace
 `shellguard-auth@iqlusion.io`. The user's signing key is dropped when
@@ -218,7 +213,7 @@ work. An address change under the same keys requires no new proof.
    with the pinned server. Compute HMAC-BLAKE2s-256 over these concatenated
    fields in order. The domain is the ASCII string
    `shellguard-handover-mac@iqlusion.io` followed by one zero byte.
-   Then come version 5 (big-endian u32), attempt (16 bytes), nonce (32),
+   Then come the V0.1 marker `BE32(5)`, attempt (16 bytes), nonce (32),
    target binding (32), and the claim. The claim contains attachment ID
    (16), prior epoch (big-endian u64), prior binding (32), and one byte,
    0 or 1. A 1 adds the 32-byte target of the one outstanding local move.
@@ -253,8 +248,8 @@ The client allows 30 seconds for the whole recovery. Losing B before
 confirmation can be recovered on C. A further ambiguous move or timeout
 stops the client. Use a fresh signed list and resume. Never send old input
 to a new attachment. Concurrent paired connections can still disrupt
-routing or displace an outstanding challenge. Wire v5 has no
-negotiation or downgrade. The separate r4 reference requires wire v4.
+routing or displace an outstanding challenge. V0.1 has no negotiation
+or fallback.
 
 ### Job retention and live access
 
@@ -424,7 +419,7 @@ remain outside this guarantee.
 - The client reconstructs each frame in memory, validates UTF-8 and the
   restricted repaint grammar, and emits locally encoded terminal operations.
   Unknown controls, including clipboard commands, reject the whole frame.
-  Version 5 still carries formatted screen bytes. A typed cell protocol
+  V0.1 carries formatted screen bytes. A typed cell protocol
   would decouple the viewer from the emulator's exact output grammar.
 - WireGuard private keys and peer and CA pins are read from checked file
   descriptors. See the [path rules](README.md#cli). A trusted path under
@@ -440,15 +435,16 @@ remain outside this guarantee.
 
 ### Carry the grant through each operation
 
-In v5 `Authority::verify_with_validity` returns the subject fingerprint
+In V0.1 `Authority::verify_with_validity` returns the subject fingerprint
 and certificate interval. The pairing, account, and CA pin are fixed
-for the listener. The server enforces one live viewer. It still lacks an explicit grant with permissions, monotonic
-lease, policy generation and revocation. These matter before adding
-multiple roles, dynamic policy or an independently trusted worker.
+for the listener. The server enforces one live viewer. It still lacks an
+explicit grant with permissions, a monotonic lease, a policy generation,
+and revocation. These matter before adding multiple roles, dynamic policy,
+or an independently trusted worker.
 
 Make that context explicit in the next design. The following is a sketch
 of the Rust types, with private fields and construction restricted to the
-authorization component. These types are not present in v5.
+authorization component. These types are not present in V0.1.
 
 ```rust
 struct AuthorizedAttachment {
@@ -478,7 +474,7 @@ Resolve the job from the signed selector and server-owned inventory when
 committing the grant. Bind it to an immutable job ID. A slot can be reused.
 An authorization decision for its old occupant must never follow that
 number. Include the approved handshake binding in `TransportContinuity`.
-The v5 handover proof moves the existing attachment only. Future roles
+The V0.1 handover proof moves the existing attachment only. Future roles
 must survive the move unchanged, including any read-only restrictions.
 
 Check the credential's absolute validity and the local monotonic lease
@@ -498,11 +494,11 @@ cargo test --locked -p sgd --example authorization
 cargo test --locked -p shellguard --test rekey
 ```
 
-The first trace is a historical negative control. Give X an independent
-authenticated handshake, the same device credential and the attachment ID.
-The v3 record gate admits X's resize in one step. Keep those assumptions
-when testing either candidate. The checker also models a read of frontend
-verification state. Copying the public key does not enable a move. Copying a shared MAC
+The first trace shows why an attachment ID alone cannot authorize a
+record. Give X an independent authenticated handshake, the same device
+credential, and the attachment ID. The ID-only model accepts X's resize
+in one step. The checker also models a read of frontend verification
+state. Copying the public key does not enable a move. Copying a shared MAC
 key does. A trusted MAC service that keeps both provisioning and verification
 outside the exposed process preserves the same recovery behavior. See the
 [trust comparison](#comparing-handover-proofs) for the limits of this result.
@@ -522,7 +518,7 @@ rekeyed again to C without seeing an ACK. Only two predecessors are credible.
 | The proof was lost | Last confirmed A at 0 | C at 1 |
 | The proof committed and the ACK was lost | Exact successor B at 1 of the one outstanding local proof | C at 2 |
 
-The model represents the selected predecessor directly. Wire v5 authenticates
+The model represents the selected predecessor directly. V0.1 authenticates
 the small set of acceptable predecessors together. B can only appear as
 the exact alternate at epoch 1. The listener matches its own current point
 and returns the resulting epoch. The client keeps local intent separately
@@ -555,24 +551,22 @@ one queued snapshot. It cannot establish wire security, fairness, process
 isolation or exactly-once command execution. A logical offer in this model
 includes context that the wire challenge deliberately omits. The model
 has revocation, read-only viewers and a lease. Those are future policy
-features. The executable wire tests cover current v5 behavior.
+features. The executable wire tests cover current V0.1 behavior.
 
 ### Comparing handover proofs
 
-**Prefer the MAC for a single trusted listener.** The listener controls
-the PTY path and enforces the grant. Holding a shared key is consistent
-with that role as long as we trust everyone who can read that key to
-authorize moves. Keep the r4 delegated SSHSIG build as a separate reference.
-Revisit it when a verifier needs to hold only public data or when a third
-party must verify evidence of client approval. Neither build negotiates
-between constructions.
+**V0.1 uses a MAC because the listener already controls the job and
+enforces the grant.** It can provision the secret during login, and
+a handover fits in one proof packet even for a post-quantum login.
+Everyone with access to that secret must be trusted to authorize moves.
 
-In r4 the client generates a separate signing key matching the certified
-subject algorithm and signs its public key into the login transcript.
-Only that client needs the delegated private key. In r5 the listener
-provisions the secret during login. Both constructions bind handover to
-the same grant, local transport observation, challenge, and allowed
-predecessors. Both check the scope and channel on ordinary traffic.
+We considered [delegated signatures](PROTOCOL.md#delegated-signing-keys)
+for a verifier that should hold only public data. The client would
+generate an attachment key pair and include its public key in the
+user-signed login. Only the client would need the delegated private key.
+Both constructions require the same grant, local transport observation,
+challenge, and allowed predecessors. Both require scope and channel
+checks on ordinary traffic.
 
 | Trust boundary or failure | Per-attachment HMAC | Delegated SSHSIG |
 | --- | --- | --- |
@@ -647,30 +641,31 @@ while the grant is usable is different. An ML-DSA delegation keeps the
 private signing key off the wire, but cannot protect terminal plaintext
 or authenticated batch attribution if transport security fails.
 
-#### Reproduce the size comparison
+#### Handover sizes
 
 ```sh
 cargo test --locked -p shellguard-protocol compare_handover_sizes -- --nocapture
 ```
 
-Run the command separately in each unpacked tree. Each uses its actual
-serializer at epoch 0. Use the SSHSIG rows from r4 and the HMAC rows from r5. The older test-only MAC estimate in r4 agrees with r5 for the
-ordinary move. The second HMAC row covers the two possible predecessors
-after an unconfirmed move. Counts include the hello, challenge, proof
-datagrams, and confirmation. They exclude initial login, retransmissions,
-WireGuard framing, and outer headers. The r4 diagnostic omits bare P-384.
-Signatures involving P-384 can vary in length.
+This command measures the two V0.1 MAC cases at epoch zero. The second
+case covers both possible predecessors after an unconfirmed move. The
+SSHSIG rows record measurements from the delegated-signature experiment
+and explain the choice of MAC. The current build implements only the MAC.
+
+Counts include the hello, challenge, proof datagrams, and confirmation.
+They exclude initial login, retransmissions, WireGuard framing, and outer
+headers. Signatures involving P-384 can vary in length.
 
 | Authenticator | Claim and proof bytes | Datagrams | Total application bytes |
 | --- | ---: | ---: | ---: |
-| r5 HMAC-BLAKE2s | 89 | 4 | 237 |
-| r5 HMAC-BLAKE2s, two predecessors | 121 | 4 | 269 |
-| r4 Ed25519 SSHSIG | 258 | 4 | 408 |
-| r4 ML-DSA-44 SSHSIG | 3,896 | 7 | 4,121 |
-| r4 ML-DSA-65 SSHSIG | 5,425 | 9 | 5,700 |
-| r4 ML-DSA-87 SSHSIG | 7,383 | 11 | 7,708 |
-| r4 ML-DSA-44 + Ed25519 SSHSIG | 4,006 | 7 | 4,231 |
-| r4 ML-DSA-87 + P-384 SSHSIG, one run | 7,597 | 11 | 7,922 |
+| HMAC-BLAKE2s | 89 | 4 | 237 |
+| HMAC-BLAKE2s, two predecessors | 121 | 4 | 269 |
+| Delegated Ed25519 SSHSIG | 258 | 4 | 408 |
+| Delegated ML-DSA-44 SSHSIG | 3,896 | 7 | 4,121 |
+| Delegated ML-DSA-65 SSHSIG | 5,425 | 9 | 5,700 |
+| Delegated ML-DSA-87 SSHSIG | 7,383 | 11 | 7,708 |
+| Delegated ML-DSA-44 + Ed25519 SSHSIG | 4,006 | 7 | 4,231 |
+| Delegated ML-DSA-87 + P-384 SSHSIG, one run | 7,597 | 11 | 7,922 |
 
 Every listed exchange takes two application round trips without loss.
 The extra proof fragments travel together. SSHSIG includes its public key
@@ -692,22 +687,25 @@ eliminating fragmented rekey proofs for post-quantum logins.
 | Retained job | Confirmed shell execution under a server-selected account | Exit, retention limit, explicit termination, or loss of supervision under the initial policy | Resume only if still retained and the owner is authorized. |
 | Process tree | Supervisor creates a containment unit before launch | Verified termination of the complete contained job | Reconcile containment on restart. Never infer success from the shell's exit. |
 
-The table describes the target. The [v5 rules](#what-the-prototype-enforces)
+The table describes the target. The [V0.1 rules](#what-the-prototype-enforces)
 above are the authority for current behavior.
 
 ### Enrollment and permissions
 
-For the next version, provision a dedicated ShellGuard CA or require a
+For multi-user deployment, provision a dedicated ShellGuard CA or require a
 ShellGuard-specific audience and grant in a trusted policy. A general OpenSSH
 certificate with `permit-pty` is too broad as an enrollment policy. Define
-authorization for `New`, `List`, `Resume`, and any future administrative close
-operation. Resolve the Unix account from server-owned configuration. Associate
-the grant with the enrolled device, authorized principal, target account,
-operation, and policy generation. Fail closed on unsupported critical options.
+authorization for `New`, `List`, `Resume`, `Exec`, `Recover`, and any future
+administrative close operation. Resolve the Unix account from server-owned
+configuration. Require [one enrollment rule](PRIVSEP.md#enrollment) to
+match the device, account, owner, credential, policy source, and operation
+together. Bind the result to the current policy generation. Fail closed
+on unsupported critical options.
 
 Start with **one enrolled owner per listener**, configured before first use.
-Today the first successful shell effectively chooses the subject key for
-all retained jobs. Map approved signing keys to a stable owner ID so a
+Today the first shell or command reservation determines which subject key
+can log in while any job remains. In the proposal, keep the enrolled key
+pinned even without a job. Map that key to a stable owner ID so certificate
 renewal preserves access. Require an audited rotation or recovery decision
 to change that mapping. If supporting multiple owners later, filter before
 selection, collision checks, and listing. Enforce per-owner and listener
@@ -721,16 +719,18 @@ The proposed policy checks each grant at the point of use.
 | List | Fresh signed List grant for this owner and account |
 | New | Fresh signed New grant, name policy, quota, and launch approval |
 | Resume | Fresh signed Resume grant for the selector and resolved owner. Require List authority before returning choices for an ambiguous selection. |
-| Input, resize, pull, detach, close | Current attachment and approved binding, allowed action, live lease and matching policy generation |
+| Exec | Fresh signed Exec grant for the name, argument digest and length, and runtime. Recheck before launch. |
+| Recover | Fresh signed Recover grant for this owner's command. Validate both output offsets before releasing data or closing stdin. |
+| Input, resize, pull, detach, close, command streams, and completion | Current attachment and approved binding, allowed action, live lease, and matching policy generation |
 | Handover | Live grant, matching predecessor, fresh handover proof for the actual new binding |
 | Administrative termination | Separate audited grant. Do not overload a session selector or an old attachment ID. |
 
 Treat the 15-second quiet threshold as a takeover rule. Silence alone does
-not invalidate a live v5 grant. Expire attachment access at the
+not invalidate a live V0.1 grant. Expire attachment access at the
 earlier of credential expiry and a policy-defined maximum lease. Check
 revocation and account state on reload and before granting further I/O.
-On expiry stop delivery in both directions, discard outstanding output and
-unwritten input, and never replay a partially written record on a new PTY.
+On expiry stop delivery in both directions. Discard queued replies and
+unwritten input. Never replay a partially written record on a new PTY.
 The prefix already accepted by the kernel may have effects.
 
 Define job retention independently. Detach and ordinary lease expiry may
@@ -759,42 +759,30 @@ platform guarantees as separate work.
 
 ## Future work on privilege separation
 
-Define five responsibilities before assigning processes. The network
-frontend owns transport and routing. Authorization verifies identity and
-decides policy. The supervisor owns jobs, leases, and termination. A
-per-session worker handles PTY operations and terminal emulation. The
-shell runs with the target account's ordinary privileges. Some roles can
-share a process initially. Each decision still needs an identified owner.
+The [privilege separation proposal](PRIVSEP.md) describes one independently
+provisioned V0.1 service per Unix account. The existing same-UID
+launcher confirms exec and manages a direct child. The listener still
+owns the PTY master and derives the login from its effective UID. Split
+account selection from service credentials before changing that UID.
 
-The same-UID launcher in this archive only confirms exec and manages the
-direct child. Moving the emulator and master out of the listener and
-separating service credentials from shell access are future work.
+| Component | Proposed authority |
+| --- | --- |
+| Host service manager | Provision fixed identities, private channels, and bounded worker slots. Supervise deadlines and teardown independently of the workers. |
+| Transport | Own the account's WireGuard key, binding evidence, and plaintext. Enforce reply scope through the final send. |
+| Authorizer | Check enrollment, signatures, and policy. Issue one-use decisions directly to the guard and coordinate revocation with both participants. |
+| Job guard | Enforce grants, own the only PTY master or service pipe ends, and control attachments and I/O. Isolate screen parsing per job. |
+| Fixed-UID worker and job | Receive the slave or child pipe ends. Report launch and exit status. A report cannot establish containment or release a slot. |
 
-For a fixed target, use the service manager to start two unprivileged
-processes connected by a private inherited socket pair. The supervisor
-starts each side under its configured UID. Merely running today's listener
-as a service account would select that account for login too. Split account
-selection and PTY ownership first.
-
-| Component | Holds | Trust limit |
-| --- | --- | --- |
-| Supervisor | Static account mapping and authority over startup and teardown | Starts both sides, applies resource limits, closes stray descriptors, and owns restart policy. No remote protocol parser. |
-| Listener under a service UID | WireGuard secret, peer and CA pins, policy, attachment state | Trusted for authenticated identity, authorization, and live plaintext. Cannot select an arbitrary Unix user. |
-| Worker under the fixed login UID | PTY master and child handles for that account | Receives bounded typed operations over the private channel. No listener keys or trust store. Treat its replies as untrusted. |
-| Shell | PTY slave on standard streams, explicit environment, and login credentials | Can affect its own account, including a same-UID worker. Inherit no control socket or unrelated descriptors. |
-
-Bind each IPC request to the job, generation, allowed operation, and expiry.
-Keep the master in the component enforcing access. Passing the master via
-[`SCM_RIGHTS`](https://man7.org/linux/man-pages/man7/unix.7.html) duplicates
-access. Closing the sender's copy cannot revoke a recipient's copy. For
-independent lease enforcement, give a separate trusted guard sole control
-of the master, the policy clock, and grant validation.
-An account-owned worker alone cannot contain a hostile process under that
-same UID. Isolate untrusted screen parsing per job. If the control channel
-dies, stop I/O and require fresh authorization before any reattachment.
-Choose explicit teardown on supervisor loss until recovery is implemented.
+The guard and transport must both [retire access](PRIVSEP.md#expiry-revocation-and-teardown).
+A descriptor passed to another process can survive the death of its sender.
+Close service endpoints and invalidate the old generation independently of
+process cleanup. Require fresh channels and manager reconciliation before
+reusing a slot.
 
 ### Optional setuid launcher
+
+Pre-enrolled accounts need no setuid executable. The following alternative
+would require a separate design and review.
 
 If arbitrary account switching becomes a requirement, design a small launcher
 with a fixed local interface. Prefer a service-manager-started launcher behind
@@ -802,8 +790,9 @@ an access-controlled Unix socket. A setuid helper is an option where a
 supervisor is impractical. Its elevated entry point should accept requests
 only from an explicitly configured local service through a bounded interface.
 It must derive its target UID, GID, groups, executable, and launch environment
-from administrator-owned policy. Peer credentials identify the local caller.
-Launch authorization requires a separate trusted decision bound to the login.
+from administrator-owned policy. Authenticate the provisioned channel and
+check sender credentials on each request. Launch authorization requires a
+separate trusted decision bound to the login.
 
 Have the trusted authorization component issue a short-lived, single-use
 launch decision scoped to a local account, operation, and request. Keep the
@@ -841,25 +830,14 @@ changes the source socket, requests real WireGuard handshakes, drops a
 welcome, input ACK, proof, or move confirmation, and checks the same job,
 file witness, input ACK, and refreshed screen.
 
-The matched Linux comparison ran the same three recovery scenarios in
-both candidates. For r4 we used a scratch copy of the live test with its
-separate peer probe omitted. The r4 production code was unchanged. The
-r5 suite checks wrong keys and mismatched bindings with synthetic inputs.
-It also drops the first welcome in `RetryOnB` and requires successful
-rekey with the retried result. The test does not exercise a live tailnet
-or establish process isolation.
+The live suite exercises three recovery paths on loopback. It cannot
+establish process isolation or availability over a live tailnet.
 
-| Scenario | Expected final state | r4 | r5 |
-| --- | --- | --- | --- |
-| `RetryOnB` | B at epoch 1 after a lost proof and confirmation | Pass | Pass |
-| `LostProofBeforeC` | C at epoch 1 because B never committed | Pass | Pass |
-| `LostAckBeforeC` | C at epoch 2 because B committed | Pass | Pass |
-
-In an earlier Linux check, a UDP relay forwarded packets unchanged
-between ordinary debug binaries. A second handshake was observed at
-120 seconds. A shell variable set before the rekey was still available
-to a command sent afterward and both endpoints exited cleanly. This was
-a manual timer check. The automated loss cases request rekeys directly.
+| Scenario | Expected final state |
+| --- | --- |
+| `RetryOnB` | B at epoch 1 after a lost proof and confirmation |
+| `LostProofBeforeC` | C at epoch 1 because B never committed |
+| `LostAckBeforeC` | C at epoch 2 because B committed |
 
 ### Next steps in order
 

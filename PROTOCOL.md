@@ -4,8 +4,8 @@ description: A roaming remote shell and reliable command streams over WireGuard.
 
 > [!WARNING]
 > This specification is a draft. Use matching builds at both ends.
-> Some earlier builds use the same wire version but lack support for piped
-> commands. There is no negotiation or fallback.
+> A matching header alone does not guarantee support for piped commands.
+> There is no negotiation or fallback.
 
 # ShellGuard Protocol V0.1
 
@@ -78,16 +78,16 @@ packet.
 
 ## Wire format
 
-V0.1 identifies this revision of the specification. The wire version is
-the integer 5. Encode it as one byte in the datagram header and as
-`BE32(5)` in the [login](#signed-message) and [handover](#handover-proof)
-transcripts.
+ShellGuard Protocol V0.1 uses a fixed marker. Its encoding is
+`0x05` in the datagram header and `BE32(5)` in the [login](#signed-message)
+and [handover](#handover-proof) transcripts. The name `V0.1` never appears
+in these fields.
 
 The application datagram is at most 1,100 bytes, including the three bytes
-`53 47 05` (ASCII `SG` and the wire version). Exactly one
+`53 47 05` (ASCII `SG` and the marker). Exactly one
 [postcard](https://postcard.jamesmunns.com/wire-format.html) message follows.
-Discard packets with an invalid header, length, padding, version, encoding,
-or tag, and messages with trailing bytes.
+Discard packets with an invalid header, length, padding, encoding, or tag,
+and messages with trailing bytes.
 
 The following rules suffice to encode the types used here.
 
@@ -233,7 +233,8 @@ all of the following.
    certificate signature verifies with that key. The certificate is a
    user certificate and explicitly names the nonempty server account
    among its principals. It has no critical options and includes the
-   `permit-pty` extension with an empty value, even for commands.
+   `permit-pty` extension with a zero-byte payload, even for commands.
+   A nested empty SSH string has a four-byte payload and does not qualify.
 2. The time satisfies `valid_after <= now < valid_before`. Recheck this
    interval, the challenge deadline, and the sending binding before acting
    on a deferred result.
@@ -709,9 +710,9 @@ A new `Exec` after cleanup or restart can repeat side effects.
 
 ### OpenSSH login
 
-The [OpenSSH proof](shellguard-protocol/tests/data/openssh-v5-proof.b64)
+The [OpenSSH proof](shellguard-protocol/tests/data/openssh-login-proof.b64)
 is the base64 encoding of a binary proof for `alice` under the
-[test CA](shellguard-protocol/tests/data/openssh-v5-ca.pub). The binding
+[test CA](shellguard-protocol/tests/data/openssh-login-ca.pub). The binding
 is 32 copies of `04` and the nonce is 32 copies of `05`. The request is
 `Resume` by name `build`. The final field of `M`, including its SSH string
 length, is
@@ -808,34 +809,26 @@ for deployment limits and [NOTES.md](NOTES.md) for design rationale.
 
 ### Delegated signing keys
 
-Delegated signatures remain an option for a future wire version. Wire v5
-accepts only HMAC-BLAKE2s for handover. V0.1 defines no delegated key
-encoding, negotiation, or fallback.
-
-The wire v4 prototype used a fresh signing key pair per attachment. The
-client generated the pair using the certified subject's algorithm and
-included the delegated public key in the login transcript signed by the
-user. The server pinned that public key to the resulting grant. The client
-could then release the user key and retain only the delegated private key
-for the life of the attachment.
-
-For each move the client signed a separate SSHSIG transcript binding the
-attachment, allowed predecessors, attempt, challenge, and locally observed
-target. The server verified it with the pinned delegate and applied the
-same live-grant and epoch checks. The delegation could move that attachment
-only. It could neither log in again nor extend the grant.
-
-The MVP uses the shared MAC because the listener already controls the
-decision and the job. Its proof fits in one datagram for every login
-algorithm. In the [prototype measurements](DESIGN.md#reproduce-the-size-comparison),
+V0.1 uses HMAC-BLAKE2s for handover. The listener already controls
+the authorization decision and the job. A MAC proof fits in one datagram
+for every login algorithm. In the [size comparison](DESIGN.md#handover-sizes),
 an ordinary handover took four application datagrams with HMAC or delegated
 Ed25519 and nine with delegated ML-DSA-65. All took two round trips
 without loss. SSHSIG includes the public key even when already pinned.
 
+With delegation, the client would generate a signing key pair for each
+attachment and include its public key in the user-signed login. The
+server would pin that key to the grant. The client could release the
+user key and sign subsequent moves with the delegated private key.
+The server would still enforce the live grant and epoch checks. The
+delegation could move only that attachment. It could neither authorize
+another login nor extend the grant. V0.1 defines no delegated key
+encoding, negotiation, or fallback.
+
 #### When delegation would help
 
 Both designs let the client release its user key after login. They differ
-in what a verifier can do. Anyone who reads the v5 verification key can
+in what a verifier can do. Anyone who reads the MAC key can
 also create proofs for that attachment. A delegated public key lets a
 second component check proofs without gaining that authority.
 

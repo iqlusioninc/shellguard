@@ -62,7 +62,7 @@ fn recovery() {
 
 fn main() {
     let failure = explore::search(Policy::IdOnly).expect_err("negative control must fail");
-    println!("Historical v3 ID-only admission (expected counterexample)\n{failure}");
+    println!("ID-only admission (expected counterexample)\n{failure}");
     for policy in [Policy::Delegated, Policy::IsolatedMac] {
         let stats = explore::search(policy)
             .unwrap_or_else(|failure| panic!("{policy:?} continuity violation\n{failure}"));

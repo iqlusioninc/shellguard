@@ -54,7 +54,7 @@ pub struct Grant {
 }
 
 /// A signed handover covers the entire challenge, including the old scope.
-/// The purpose, protocol version, grant, policy and job are fixed in this run.
+/// The purpose, protocol marker, grant, policy, and job are fixed in this run.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Challenge {
     pub from: Scope,
@@ -139,7 +139,7 @@ pub enum Event {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Policy {
-    // Negative control. Only the v3 record admission rule is modeled here.
+    // Negative control. The attachment ID alone authorizes a record.
     IdOnly,
     Delegated,
     // Only the trusted service sees the secret, including inside Welcome.

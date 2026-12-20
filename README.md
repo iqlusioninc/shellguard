@@ -24,10 +24,11 @@ requirements. [The engineering notebook](NOTES.md) explains how we arrived at
 the CLI, the bastion deployment, and the wire protocol. See [AGENTS.md](AGENTS.md)
 for contributor conventions.
 
-**Run matching builds at both ends.** The client and daemon speak wire v5
-and use a per-attachment MAC for handover. There is no version negotiation.
-The [engineering notebook](NOTES.md#comparing-two-handover-designs)
-compares this protocol with the earlier wire v4 experiment.
+**Run matching builds at both ends.** The client and daemon implement
+[ShellGuard Protocol V0.1](PROTOCOL.md) with a per-attachment MAC for
+handover. There is no negotiation or fallback. The [engineering
+notebook](NOTES.md#why-use-a-mac-for-handover) explains why we chose
+a MAC over delegated signatures.
 
 ## Workspace
 
@@ -171,7 +172,7 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg sessions [-i KEY] [-p PORT] [USER@]HOST[:PORT]` | Authenticate and list sessions without opening a PTY. |
 | `sgd init` | Create server keys and print the public key. |
 | `sgd [--listen IP:PORT]` | Listen as the current account until the last job closes. The default is `127.0.0.1:51821`. |
-| `sg serve` | Forward to `sgd` installed beside `sg` for compatibility with the original spike. |
+| `sg serve` | Forward to the `sgd` binary installed beside `sg`. |
 
 Use `-p PORT` or a port suffix, as in `sg -p 51821 alice@host` or
 `sg alice@[::1]:51821`. Use `sg -- status` for a hostname that matches a
@@ -415,12 +416,13 @@ hop and packet loss. It does not exercise a real tailnet or its policy.
    handles the WireGuard handshake, encryption, replay checks, and rekeying.
    Each application message occupies one inner IPv6 packet with experimental
    Next Header 253, fixed addresses, and up to 1,100 bytes of payload.
-   Messages start with `SG` and version byte 5, followed by a postcard enum.
+   Messages start with the fixed header `53 47 05`, followed by a postcard enum.
    The private packet format never enters the kernel's IP forwarding path.
 2. **Login.** The server sends a fresh 32-byte challenge. Each endpoint
    reads the [Noise handshake hash](https://noiseprotocol.org/noise.html#channel-binding)
    from the exact batch carrying that challenge. The certified key signs
-   the version, handshake hash, challenge, local account name, exact certificate,
+   the protocol marker, handshake hash, challenge, local account name,
+   exact certificate,
    and requested operation with its selector. The namespace is
    `shellguard-auth@iqlusion.io`. The server validates the pinned CA, validity
    period, user certificate type, explicit principal, `permit-pty` extension,
@@ -442,7 +444,7 @@ hop and packet loss. It does not exercise a real tailnet or its policy.
    and permitted predecessor state with a full 32-byte HMAC-BLAKE2s tag.
    The proof fits in one `MovePart`. The daemon commits the move once and
    confirms the new epoch. Every session record must match the ID, epoch,
-   and authorized handshake. See [handover and recovery](DESIGN.md#wire-v5-handover).
+   and authorized handshake. See [handover and recovery](DESIGN.md#handover-and-recovery).
 4. **Input.** Keystrokes and resize events share a sequence space. The
    client retains one record of up to 960 bytes and retries every 180 ms
    until acknowledged. A short PTY write resumes at the unwritten suffix.
@@ -509,7 +511,7 @@ fixed timers. It has no local echo prediction or Mosh wire compatibility.
 
 Run `cargo run --locked -p sgd --example authorization` to compare the
 [authorization models](DESIGN.md#executable-authorization-model). The
-v3 and exposed shared-key counterexamples are expected. For live rekeys,
+ID-only and exposed-key counterexamples are expected. For live rekeys,
 run `cargo test --locked -p shellguard --test rekey` as a non-root user.
 The test runs the production client loop under a PTY against an `sgd`
 process. A test callback changes the source socket, requests WireGuard
@@ -518,8 +520,8 @@ The three recovery paths cover a retry on the new handshake and a further
 rekey with either the proof or the acknowledgment lost. One scenario
 drops the first `Welcome` and completes handover using the retried reply.
 Unit tests check rejection under a different key. See the
-[wire size comparison](DESIGN.md#reproduce-the-size-comparison) for
-the cost of r4 and r5 under the same delivery assumptions.
+[handover sizes](DESIGN.md#handover-sizes) for the cost of MACs and
+delegated signatures under the same delivery assumptions.
 
 ```sh
 cargo fmt --all -- --check

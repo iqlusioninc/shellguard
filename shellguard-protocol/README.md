@@ -42,8 +42,8 @@ offset. It cannot start a new process.
 
 ## Compatibility
 
-This experimental API implements ShellGuard wire v5. Both endpoints must
-use the same wire version. The `test-driver` feature is for the workspace's
+This experimental API implements [ShellGuard Protocol V0.1](https://github.com/iqlusioninc/shellguard/blob/main/PROTOCOL.md).
+Use matching builds at both ends. The `test-driver` feature is for the workspace's
 loopback tests. Leave it disabled in applications.
 
 See the [protocol overview](https://github.com/iqlusioninc/shellguard#how-it-works)
