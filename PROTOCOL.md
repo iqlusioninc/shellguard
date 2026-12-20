@@ -1,0 +1,873 @@
+---
+description: A roaming remote shell and reliable command streams over WireGuard.
+---
+
+> [!WARNING]
+> This specification is a draft. Use matching builds at both ends.
+> Some earlier builds use the same wire version but lack support for piped
+> commands. There is no negotiation or fallback.
+
+# ShellGuard Protocol V0.1
+
+ShellGuard lets a client open a shell on a pseudoterminal (PTY) or run a
+program with pipes on a paired server. After a network interruption, a
+terminal user wants the current screen. A program reading an archive needs
+every byte in order. Both use the same [login](#login) and
+[handover](#handover) protocols.
+
+| Operation | What survives a handover | What a fresh login can recover |
+| --- | --- | --- |
+| [Interactive shell](#interactive-shells) | Ordered input and resizes, including a partial write | The running shell and a fresh screen |
+| [Command](#commands-and-pipes) | Three byte streams, their offsets, the deadline, and the result | Retained stdout, stderr, and exit reason |
+
+A **job** is a shell or command retained by the server. An **attachment**
+is one client's access to a job under a particular certificate. A **binding**
+identifies one WireGuard handshake. A handover changes the approved binding
+of a live attachment. A resume or recovery creates a new attachment to
+an existing job.
+
+## Conventions
+
+The terms MUST and MUST NOT, when capitalized, have the meanings in
+[BCP 14](https://www.rfc-editor.org/info/bcp14)
+([RFC 2119](https://www.rfc-editor.org/rfc/rfc2119.html) and
+[RFC 8174](https://www.rfc-editor.org/rfc/rfc8174.html)).
+All lengths and offsets count bytes. Ranges include both ends unless stated
+otherwise. Hexadecimal examples omit the `0x` prefix. Quoted strings in
+encodings are ASCII without a terminator. `||` denotes concatenation.
+
+The client is `sg` and the server is `sgd`. Timers described for these
+programs give the reference implementation's behavior. Elapsed times use
+a monotonic clock. Certificate times use Unix seconds.
+
+## Transport
+
+The client initiates a [WireGuard](https://www.wireguard.com/protocol/)
+handshake over UDP, by default to port 51821. Each endpoint pins the
+other's static public key. The reference implementation configures no
+preshared key. A server pairs one client device with one local account.
+The device can probe the server. Every job operation also requires user
+authorization.
+
+Each application datagram occupies one inner IPv6 packet. The first four
+header bytes are `60 00 00 00`. Payload Length is the length of the
+application datagram, Next Header is 253, and Hop Limit is 1. The client
+address is `fd00::1` and the server address is `fd00::2`. Source and
+destination follow the direction of the message. There are no extension
+headers. Append 0 to 15 zero bytes to make the inner packet length a
+multiple of 16. These bytes are WireGuard padding, excluded from Payload
+Length.
+
+The binding is the final 32-byte [Noise handshake hash](https://noiseprotocol.org/noise.html#channel-binding)
+from the handshake that established the packet's transport keys. In
+WireGuard this is `h` after mixing in the response's `encrypted_nothing`,
+including its authentication tag. The outer WireGuard MACs are excluded.
+
+After authentication and replay checks, the receiver MUST keep this binding
+with the message, including any deferred work. Before encrypting a reply,
+the sender MUST check the binding of the keys it will actually use and
+suppress the reply on mismatch with the request. Check every chunk and
+retry separately. Unsolicited job traffic uses the attachment's approved
+binding.
+
+A UDP endpoint can change while the binding stays the same. No application
+state changes in that case. A new handshake can use the same static keys
+and address while having a different binding. An implementation that knows
+only the latest handshake cannot determine which binding carried a delayed
+packet.
+
+## Wire format
+
+V0.1 identifies this revision of the specification. The wire version is
+the integer 5. Encode it as one byte in the datagram header and as
+`BE32(5)` in the [login](#signed-message) and [handover](#handover-proof)
+transcripts.
+
+The application datagram is at most 1,100 bytes, including the three bytes
+`53 47 05` (ASCII `SG` and the wire version). Exactly one
+[postcard](https://postcard.jamesmunns.com/wire-format.html) message follows.
+Discard packets with an invalid header, length, padding, version, encoding,
+or tag, and messages with trailing bytes.
+
+The following rules suffice to encode the types used here.
+
+* `u8` is one byte. `u16`, `u32`, and `u64` are unsigned varints. Emit
+  seven bits at a time, least significant group first, setting the high
+  bit on every byte except the last. Senders use the shortest representation.
+  Reject overflow and unterminated varints. Postcard decoders can accept
+  nonminimal encodings within the type's size limit.
+* A record concatenates its fields in the given order. An enum starts with
+  its `u32` variant number followed by that variant's fields. All tags in
+  the tables are decimal. Each enum has its own numbering.
+* `bool` is one byte, 0 for false and 1 for true. `T?` is byte 0 for
+  absent, or byte 1 followed by a `T`. `T[n]` contains exactly `n` values
+  without a count.
+* `Id` is `u8[16]` and `Hash` is `u8[32]`. `Bytes` is a varint byte count
+  followed by that many bytes. A `Name` is a `Bytes` value of 1 to 32 ASCII
+  letters, digits, dots, underscores, or hyphens. It starts with a letter
+  or digit, contains at least one non-digit, and is case-sensitive.
+* `Scope` is `(attachment: Id, epoch: u64)`. `Pair<T>` is two consecutive
+  values of type `T`, stdout first and stderr second.
+
+In the message tables, C denotes the client and S the server.
+
+| Tag | Sender | Message and fields in wire order |
+| ---: | :---: | --- |
+| 0 | C | `Ping(id: Id)` |
+| 1 | S | `Pong(id: Id)` |
+| 2 | C | `Hello(attempt: Id, cols: u16, rows: u16, request: SessionRequest)` |
+| 3 | S | `Challenge(attempt: Id, nonce: Hash)` |
+| 4 | C | `Proof(attempt: Id, data: Bytes)` |
+| 5 | S | `Login(attempt: Id, result: LoginReply)` |
+| 6 | C | `Input(scope: Scope, seq: u64, data: Bytes)` |
+| 7 | C | `Resize(scope: Scope, seq: u64, cols: u16, rows: u16)` |
+| 8 | S | `Ack(scope: Scope, accepted: u64)` |
+| 9 | C | `Pull(scope: Scope, seen: u64, partial: u64, offset: u32)` |
+| 10 | S | `Frame(scope: Scope, id: u64, base: u64, prefix: u32, suffix: u32, length: u32, offset: u32, data: Bytes)` |
+| 11 | S | `Current(scope: Scope)` |
+| 12 | C | `Close(scope: Scope)` |
+| 13 | S | `Closed(scope: Scope, accepted: u64)` |
+| 14 | C | `ProofPart(attempt: Id, total: u16, index: u8, data: Bytes)` |
+| 15 | S | `ProofAck(attempt: Id, mask: u32)` |
+| 16 | C | `Detach(scope: Scope)` |
+| 17 | S | `Detached(scope: Scope)` |
+| 18 | C | `MoveHello(attempt: Id)` |
+| 19 | S | `MoveChallenge(attempt: Id, nonce: Hash)` |
+| 20 | C | `MovePart(attempt: Id, total: u16, index: u8, data: Bytes)` |
+| 21 | S | `Moved(attempt: Id, nonce: Hash, epoch: u64)` |
+| 22 | S | `Unavailable(scope: Scope)` |
+| 23 | S | `Welcome(attempt: Id, attachment: Id, slot: u8, key: Bytes)` |
+| 24 | Both | `Pipe(scope: Scope, message: PipeMessage)` |
+
+The server echoes a `Ping` identifier in `Pong`. This exchange grants no
+access to jobs or inventory. Generate each new `Id`, challenge nonce, and
+handover key independently with a cryptographically secure random
+generator. Retries reuse the original values in fresh WireGuard packets.
+
+## Login
+
+The client sends `Hello` with a fresh attempt ID and one `SessionRequest`.
+Only `New` and `Resume` use terminal geometry, with 1 to 200 columns and
+1 to 80 rows. All other requests MUST set both dimensions to zero.
+
+| Tag | SessionRequest | Meaning |
+| ---: | --- | --- |
+| 0 | `New(name: Name?)` | Start a shell, optionally named. |
+| 1 | `Resume(selector: Selector?)` | Attach to one existing shell. |
+| 2 | `List` | List the account's shells. |
+| 3 | `Exec(id: Name, digest: Hash, length: u32, seconds: u32)` | Reserve a [command](#starting-a-command). |
+| 4 | `Recover(id: Name, offsets: Pair<u64?>)` | [Collect retained output](#recovering-a-command). |
+
+`Selector` has variants 0 `Name(Name)` and 1 `Number(u8)`. A number MUST
+be nonzero. An omitted selector matches all shells.
+
+The server returns `Challenge` with the attempt ID and a fresh 32-byte
+nonce. It remembers the binding, dimensions, request, nonce, and issue
+time. A repeat of the same pending attempt MUST match the binding,
+dimensions, and request to receive the same nonce. Retries leave the
+original deadline and any assembled proof bytes intact. The server allows
+15 seconds from challenge issue through verification. A different attempt
+can displace a pending challenge.
+
+### Signed message
+
+Let `BE32` and `BE64` encode unsigned integers in exactly four and eight
+bytes, respectively, most significant byte first. Let `string(x)` be the
+[SSH string](https://www.rfc-editor.org/rfc/rfc4251.html#section-5)
+`BE32(len(x)) || x`. These encodings are distinct from postcard.
+
+Let `binding` be the binding of the challenge, `user` the UTF-8 name of
+the server account, `cert` the exact binary
+[OpenSSH user certificate](https://datatracker.ietf.org/doc/html/draft-ietf-sshm-cert), and
+`request` the postcard encoding of the selected `SessionRequest`. Both
+parties MUST encode the typed request with shortest varints for the
+signature, even if a decoder accepted a longer encoding in `Hello`.
+The client signs the following message with the certified key.
+
+```text
+M = BE32(5) || binding || nonce || string(user) ||
+    string(cert) || string(request)
+```
+
+The binding and nonce are raw 32-byte values. The attempt ID and dimensions
+belong to the challenge state and do not appear in `M`. Both parties know
+the account name independently. Including the certificate binds the login
+to the particular grant even if the same key has several certificates.
+
+Use [SSHSIG](https://github.com/openssh/openssh-portable/blob/master/PROTOCOL.sshsig)
+version 1, namespace `shellguard-auth@iqlusion.io`, and hash algorithm
+`sha512`. The proof is `string(cert) || SSHSIG(M)`, where `SSHSIG(M)` is
+the binary blob beginning with `SSHSIG`, without armor or another length
+prefix. The verifier MUST consume the entire proof.
+
+### Proof delivery
+
+Sign once per challenge and retain the exact proof. The proof length
+determines its transport.
+
+* For 1 to 1,050 bytes, send a single `Proof`.
+* For 1,051 to 32,768 bytes, send `ProofPart` messages. Set `total` to
+  the proof length. Part `i` starts at `1024 * i`, counting from zero,
+  and contains exactly `min(1024, total - 1024 * i)` bytes. Every part
+  MUST start before `total`.
+
+Accept parts only for the pending attempt and binding. The first valid
+part fixes the length. Ignore inconsistent lengths, conflicting copies,
+and invalid parts. For each incomplete assembly return `ProofAck` with
+bit `i` set for every received part `i`. Duplicate copies count once.
+The client combines masks with bitwise OR. On completion, process the
+proof and send the login decision in place of a final bitmap.
+
+`sg` retries the hello, the single proof, or the still missing parts every
+180 ms within a 15-second login budget. The proof, acknowledgments, and
+decision MUST stay on the challenge binding. A change of binding during
+proof delivery requires a fresh login. An uncertain outcome needs the
+[recovery procedure](#lost-login-replies).
+
+### Admission
+
+Before granting any operation, including `List`, the server MUST verify
+all of the following.
+
+1. The issuer matches the pinned CA by SHA-256 fingerprint, and the
+   certificate signature verifies with that key. The certificate is a
+   user certificate and explicitly names the nonempty server account
+   among its principals. It has no critical options and includes the
+   `permit-pty` extension with an empty value, even for commands.
+2. The time satisfies `valid_after <= now < valid_before`. Recheck this
+   interval, the challenge deadline, and the sending binding before acting
+   on a deferred result.
+3. The SSHSIG public key equals the certified subject key. Verify the
+   signature over `M` with that subject and the parameters above. Each
+   signature algorithm MUST match its signing key.
+4. While any job remains, the SHA-256 fingerprint of the certified subject
+   matches its owner. A reissued certificate for that key can authorize a
+   fresh login.
+
+For both fingerprints, hash the binary SSH public key blob, including its
+algorithm string. Exclude the enclosing string length, certificate, and
+textual key comment. Issuer and subject independently use the algorithms
+in the left column. The subject determines the certificate type.
+
+| Public key and signature algorithm | User certificate type |
+| --- | --- |
+| `ssh-ed25519` | `ssh-ed25519-cert-v01@openssh.com` |
+| `ecdsa-sha2-nistp384` | `ecdsa-sha2-nistp384-cert-v01@openssh.com` |
+| `ssh-mldsa-44` | `ssh-mldsa-44-cert-v01@golang.org` |
+| `ssh-mldsa-65` | `ssh-mldsa-65-cert-v01@golang.org` |
+| `ssh-mldsa-87` | `ssh-mldsa-87-cert-v01@golang.org` |
+| `ssh-mldsa44-ed25519` | `ssh-mldsa44-ed25519-cert` |
+| `ssh-mldsa87-p384` | `ssh-mldsa87-p384-cert` |
+
+For standalone ML-DSA keys and signatures see
+[draft-sfluhrer-ssh-mldsa-08](https://www.ietf.org/archive/id/draft-sfluhrer-ssh-mldsa-08.html).
+For composites see
+[draft-ietf-sshm-composite-sigs-01](https://www.ietf.org/archive/id/draft-ietf-sshm-composite-sigs-01.html).
+Both component signatures MUST verify. A failed composite MUST NOT be
+retried as one of its components.
+
+### Results
+
+The server admits at most one attachment, four shells, and one command.
+Shell slots are numbered 1 through 4. `New` selects the lowest free slot
+and requires a unique name if supplied. `Resume` requires one matching
+shell and MUST NOT create a shell. It resizes the shell to the requested
+dimensions. A shell that has exited or still has a partial write pending
+is unavailable for resume. `List` reports only shells and can run while
+a client is attached.
+
+A successful attachment returns `Welcome` on the login binding. The slot
+is zero for `Exec` or `Recover`. The server generates an independent
+attachment ID and a fresh 32-byte handover key. The `Bytes` length prefix
+on this key is required. Reject any other key length. Both endpoints
+start at epoch zero. The client MUST match the attempt, binding, and
+kind of job before using the welcome.
+
+All other decisions use `Login` with one `LoginReply` and no key.
+
+| Tag | LoginReply | Meaning |
+| ---: | --- | --- |
+| 0 | `Sessions(Entry?[4])` | A listing or an ambiguous resume, in slot order. |
+| 1 | `Denied` | Authentication or authorization failed. |
+| 2 | `Full` | No shell slot is free. |
+| 3 | `Unavailable` | The job, requested offsets, or shell launch is unavailable. |
+| 4 | `Exists` | A shell already has the requested name. |
+| 5 | `Busy` | A conflicting attachment or command occupies the listener. |
+
+`Entry` is `(slot: u8, name: Name?, attached: bool)`. An empty slot is
+absent. While a shell is listed as attached, `New` and `Resume` return
+`Busy`. After 15 seconds without contact it appears detached. A fresh
+authorized shell attachment can then replace the old attachment. Silence
+alone does not revoke it. `Exec` requires that no attachment or command
+remain. A retained command prevents `New` and `Resume`.
+
+### Lost login replies
+
+For 15 seconds after a decision, the server can repeat it on receipt of
+the same attempt, same binding, and byte-for-byte identical application
+datagram that completed the proof. For fragmented proofs only the part
+that filled the last gap matches, regardless of its index. The server
+compares the original datagram bytes and keeps the unconfirmed welcome
+separate from its latest other decision. It MUST NOT repeat the operation
+or generate a different key on retry.
+
+To repeat a welcome, the original attachment MUST still be live,
+unconfirmed, and at epoch zero on that binding with the same ID and slot.
+Obtain the key from the attachment. The first accepted session record or
+committed handover confirms it. Confirmation or retirement ends welcome
+recovery. Only a denial can be replayed without a live certificate.
+
+If the receipt cannot be recovered, distinguish three cases.
+
+* For a shell, use a fresh signed `List` and explicit `Resume`. Repeating
+  `New` with a fresh attempt can create another shell.
+* If the client never received the `Exec` welcome, it sent no arguments.
+  Such a reservation cannot launch a process or satisfy `Recover`. Once
+  the client sends the complete argument prefix, the command can run
+  even if the ACK is lost. Try [recovery](#recovering-a-command) in that
+  case. Failure to recover cannot establish that no program ran.
+* A lost `Recover` welcome can leave stdin closed and the requested output
+  prefixes already released. A fresh `Recover` is subject to the quiet
+  period and the remaining output window.
+
+## Attachment lifetime
+
+A job name or slot selects a job during login. For every subsequent job
+operation the server MUST check the live certificate interval, the exact
+`Scope`, and the approved binding. The client checks the scope and the
+actual receiving and current sending bindings before applying job traffic.
+Unknown and mismatched scopes receive the same `Unavailable(scope)` reply,
+subject to the bounded detach and close receipts below.
+
+The only scoped client request for a command is `Pipe`. Shells accept
+`Input`, `Resize`, `Pull`, `Detach`, and `Close`. A request for the wrong
+kind of job MUST NOT confirm the attachment or refresh its contact timer.
+
+In `sgd`, contact starts at attachment. Authorized shell requests and
+command `Input` or `Poll` messages refresh it, including duplicates.
+A committed handover confirms the attachment but leaves the time of last
+contact unchanged. Resume pulls or polls promptly after a move.
+
+Certificate expiry, replacement, detach, or job removal retires the
+attachment and its key. Discard unwritten input on retirement. An already
+written prefix can still have effects. Surviving jobs require fresh
+authorization. A handover never renews a certificate or extends a deadline.
+
+## Handover
+
+When its local sending binding changes, the client MUST pause job traffic.
+It keeps its last confirmed binding `A` and epoch `e`, the handover key
+`K`, and any unacknowledged data. It selects the new binding `T` from its
+own transport to the pinned server.
+
+1. Send `MoveHello` with a fresh attempt ID on `T`. The server returns
+   `MoveChallenge` on `T` with a fresh 32-byte nonce, even if there is no
+   active job. A repeated pending attempt on the same target gets the same
+   nonce and deadline. The challenge reveals no predecessor state.
+2. The client sends one `MovePart` on `T` with index zero and `total`
+   equal to the full proof length. Retry identical proof bytes if needed.
+3. The server verifies the proof, commits one change of binding and epoch,
+   and returns `Moved` on `T` with the attempt ID, nonce, and new epoch.
+4. The client resumes only after matching all three fields and verifying
+   that `T` is both the receiving binding and its current sending binding.
+
+### Handover proof
+
+Normally the only allowed predecessor is `(A, e)`. If the outcome of a
+move to `B` is uncertain, the client can also authorize `(B, e + 1)`.
+The attachment identifier is `id`. All bindings are raw 32-byte hashes.
+Use one of the following encodings for the claim.
+
+```text
+claim = id || BE64(e) || A || 0x00
+claim = id || BE64(e) || A || 0x01 || B
+```
+
+Let `HMAC` be [RFC 2104, Section 2](https://www.rfc-editor.org/rfc/rfc2104.html#section-2)
+with [BLAKE2s-256](https://www.rfc-editor.org/rfc/rfc7693.html).
+The hash inside HMAC is unkeyed. Use the full 32-byte tag.
+
+```text
+domain = "shellguard-handover-mac@iqlusion.io" || 0x00
+tag    = HMAC(K, domain || BE32(5) || attempt || nonce || T || claim)
+proof  = claim || tag
+```
+
+The claim takes `16 + 8 + 32 + 1 = 57` bytes, plus 32 if `B` is present.
+The proof is therefore 89 or 121 bytes. Reject split proofs, a mismatched
+length or presence byte, repeated bindings among `A`, `B`, and `T`, and
+any epoch increment that would wrap. The target comes from the local
+transport, never from a field supplied by the peer.
+
+The server MUST match the challenge, attempt, target, attachment ID, and
+one exact predecessor, and verify the tag in constant time. A rejected
+proof leaves the pending challenge intact. Before commit, recheck the
+original 30-second challenge deadline, the live grant, the unchanged
+predecessor, and the actual sending binding. Increment the server's
+current epoch by one and install `T`. Retain the key, input sequence,
+partial writes, pipe queues, result, and deadlines.
+
+Record the move before sending `Moved`. For 30 seconds after commit, an
+exact proof retry for that attempt on `T` can recover the same `Moved`
+only while the resulting attachment, epoch, and binding are still live.
+A retry MUST NOT increment the epoch a second time.
+
+Once confirmed, retry outstanding data under the new scope with the
+original sequence numbers or byte offsets. For a PTY, reset both sides'
+screen transfers and pull a fresh image.
+
+### Uncertain handover
+
+Suppose the client last confirmed `(A, 7)`, prepared a proof for `B`, and
+observes a new binding `C` before confirming that move. It uses a fresh
+attempt and challenge on `C` and includes `B` in the claim.
+
+| What reached the server | Server before the move to C | Acceptable confirmation on C |
+| --- | --- | --- |
+| The proof for B was lost | `(A, 7)` | Epoch 8 |
+| The move to B committed and its reply was lost | `(B, 8)` | Epoch 9 |
+
+The client MUST derive `B` from its own outstanding proof. Without an
+alternate it accepts only `e + 1`. With one it accepts `e + 1` or `e + 2`.
+If no proof was prepared for a previous target, changing targets introduces
+no extra predecessor. A delayed confirmation on `B` cannot release traffic
+on `C`. `sg` retries at 180 ms intervals, allows 30 seconds for the whole
+handover, and stops if another uncertain move would be needed. A fresh
+login MUST NOT replay input from the old attachment.
+
+## Interactive shells
+
+### Input and resize
+
+`Input` and `Resize` share a sequence starting at 1. The client keeps one
+record outstanding, retransmitting it until `Ack` reports that sequence.
+An input record carries 1 to 960 bytes. A resize uses the same bounds as
+`Hello`. The reference client retries a pending record every 180 ms.
+
+The server starts with `accepted = 0`. Apply only the next sequence.
+On a short write, retain the original record and retry only its unwritten
+suffix. Advance `accepted` after the complete write or successful resize.
+Reply with the highest accepted sequence, including on duplicates. An ACK
+establishes PTY acceptance only. A handover preserves this sequence space.
+A fresh attachment starts over.
+
+### Screen synchronization
+
+The server continuously processes PTY output into a terminal image. It can
+discard intermediate images. The client pulls the current image using
+`Pull`. Initially `seen`, `partial`, and `offset` are zero.
+
+* `seen` is the last complete image ID. New image IDs increase from 1.
+  The server keeps the acknowledged base and one newer image. Ignore pulls
+  that would roll the base back or acknowledge a future ID.
+* `partial` names an incomplete transfer and `offset` is the first missing
+  byte of its changed middle. Both are zero for a fresh pull. Continue the
+  named transfer if available. If a newer transfer has replaced it, restart
+  from offset zero of that transfer.
+* If the acknowledged image still matches the running shell's screen,
+  the server returns `Current`. For a changed screen, send up to eight
+  `Frame` messages per pull, each with at most 960 bytes. A missing base
+  requires a full image.
+
+For a delta, take a common prefix, then a common suffix of the remaining
+bytes, so they cannot overlap. `base` identifies the client's complete
+image. For a full image, `base`, `prefix`, and `suffix` are all zero.
+`length` is the size of the changed middle, and `offset` is relative to
+that middle. A deletion can have a zero-length middle. Assemble the result
+as follows, where `first` and `last` select the indicated number of bytes.
+
+```text
+image = first(old, prefix) || middle || last(old, suffix)
+```
+
+Accept a new transfer only at offset zero. Require a newer ID, the correct
+base, consistent metadata, and contiguous offsets. Check all bounds before
+copying. The prefix and suffix together MUST fit the base, and the complete
+image MUST fit 2,097,152 bytes. A chunk can split a UTF-8 character or
+terminal operation. Render only a complete, validated image. After 800 ms
+without progress, `sg` abandons that ID and pulls again with `seen` intact.
+
+### Repaint format
+
+The image is UTF-8. In control sequences, spaces separate tokens and
+encode no bytes. `ESC` is byte `1b`, `CSI` is `ESC` followed by `[`, and
+`BS` is byte `08`. A mode ends in `h` (set) or `l` (reset).
+
+1. Start with `CSI ?25` and a mode ending for cursor visibility, then
+   `CSI m`, `CSI H`, and `CSI J`.
+2. The body permits Unicode text excluding control characters. The only
+   allowed controls are line feed, carriage return followed by line feed,
+   `BS`, the exact wrap sequence `ESC 7 BS CSI X ESC 8`, and the CSI
+   operations below.
+3. End with keypad mode (`ESC =` or `ESC >`), then `CSI ?1` for application
+   cursor keys and `CSI ?2004` for bracketed paste, each with a mode ending.
+
+CSI parameters are decimal integers from 0 to 255 without leading zeroes,
+separated by semicolons, at most 14 per operation. The body allows `H`
+with no parameters or a row and column in the supported range, bare `K`,
+and `C` or `X` with no parameter or one count from 2 to 200. For `m`,
+use no parameters to reset, or concatenate at most one choice from each
+row below, in order.
+
+| Attribute | Parameters |
+| --- | --- |
+| Foreground | 30-37, 39, 90-97, `38;5;n`, or `38;2;r;g;b` |
+| Background | 40-47, 49, 100-107, `48;5;n`, or `48;2;r;g;b` |
+| Intensity | 1, 2, or 22 |
+| Italic | 3 or 23 |
+| Underline | 4 or 24 |
+| Inverse | 7 or 27 |
+
+Indexed colors use `n` from 16 to 255. Each RGB component is a byte.
+Reject the whole image on any other control or invalid encoding before
+writing anything to the local terminal.
+
+### Detach and close
+
+`Detach` retires the attachment and leaves the shell running. Only
+`Detached` confirms it. For up to 15 seconds the server can repeat this
+receipt for the same scope and binding while the certificate remains
+valid. A lost receipt leaves the outcome uncertain. Check with `List`.
+
+`Close` requests shell removal. The server can also close the shell on
+exit or failure. On normal exit, `sgd` allows an attached viewer up to
+five seconds to acknowledge the final image. A pull confirming that
+image receives `Closed` in place of `Current`.
+
+`Closed` carries the final accepted sequence so the client can resolve
+a lost input ACK. If the sequence falls short, report unconfirmed input.
+The latest close receipt is available for one second on the same scope
+and binding within the certificate interval. `Unavailable` proves neither
+detach nor job exit.
+
+`sgd` starts a 24-hour idle clock on attachment and resets it on accepted
+keyboard input. It defers idle cleanup while a foreground job owns the
+terminal or ownership is unknown. After 48 hours without contact it
+removes the shell regardless of foreground state.
+
+## Commands and pipes
+
+A command runs with separate stdin, stdout, and stderr, without a PTY.
+Each `Pipe` carries a scoped `PipeMessage`. The tags below are local to
+this inner enum. In particular, pipe input uses a byte offset and terminal
+input uses a record sequence.
+
+| Tag | Sender | PipeMessage and fields in wire order |
+| ---: | :---: | --- |
+| 0 | C | `Input(offset: u64, data: Bytes)` |
+| 1 | S | `Output(stream: Output, offset: u64, data: Bytes)` |
+| 2 | C | `Poll(acks: Pair<u64>, fin: u64?)` |
+| 3 | S | `Status(input: u64, input_closed: bool, base: Pair<u64>, eof: Pair<u64?>, exit: Exit?)` |
+| 4 | C | `Cancel` |
+| 5 | C | `Finish(acks: Pair<u64>)` |
+
+`Output` is 0 `Stdout` or 1 `Stderr`. The wire distinguishes exit reasons
+that can share a local exit code.
+
+| Tag | Exit | Exit code returned by `sg` |
+| ---: | --- | --- |
+| 0 | `Code(code: u8)` | `code` |
+| 1 | `Signal(number: u8)` | `128 + number` |
+| 2 | `TimedOut` | 124 |
+| 3 | `LaunchFailed` | 127 |
+| 4 | `IoError` | 255 |
+
+### Starting a command
+
+Choose a job name and a runtime limit of 1 to 86,400 seconds. Encode the
+program and each subsequent Unix argument as their literal bytes followed
+by one NUL byte per argument, including the last. The program MUST be
+nonempty. Later arguments can be empty. Arguments cannot contain NUL and
+need not be UTF-8. There is no implicit shell parsing.
+
+```text
+argv   = program || 0x00 || arg1 || 0x00 || ... || argN || 0x00
+length = len(argv)
+digest = BLAKE2s-256(argv)
+```
+
+The digest is unkeyed and covers the trailing NUL. The length MUST be
+between 2 and 32,768. Sign `Exec(id, digest, length, seconds)` as the login
+request. The server starts the deadline at reservation, including time
+spent transferring arguments and collecting output.
+
+**A welcome reserves the job.** Send `argv` as the first `length` bytes of
+the input stream, starting at offset zero. A frame MUST NOT straddle this
+boundary. The server collects the entire prefix and checks its length,
+digest, program, and separators. It MUST recheck the certificate and
+deadline before launching the program with those arguments. Only bytes
+beginning at offset `length` go to the child's stdin. The client waits
+for `Status.input` to acknowledge the full prefix before consuming local
+stdin. This acknowledgment alone does not establish launch success.
+
+### Byte delivery
+
+Each stream has its own zero-based offsets and window of 32 frames. An
+offset always counts original stream bytes, including the argument prefix
+on input. An acknowledgment of `n` covers exactly the prefix `[0, n)`.
+There is no ordering between stdout and stderr.
+
+1. Send frames of 1 to 960 bytes. Retries MUST preserve the bytes and
+   frame boundaries, including after handover. The sender can trim an
+   acknowledged prefix.
+   Stop reading a source when its window is full. Retransmit outstanding
+   data after loss. The reference sender retries each frame after 150 ms
+   and sends at most 12 eligible frames per stream per turn.
+2. Buffer at most 32 nonoverlapping frames per stream. Ignore empty,
+   oversized, overlapping, or already consumed frames, offset overflow,
+   and frames ending more than `32 * 960 = 30,720` bytes beyond the next
+   expected byte. Deliver only a contiguous prefix. Preserve an unwritten
+   suffix across short writes and handovers.
+3. Acknowledge consumed argument bytes and completed writes to the local
+   destination. Queuing a frame or receiving it out of order cannot advance
+   the acknowledgment. A write establishes neither durable storage nor
+   successful processing by the next program.
+4. Let `base` be the first retained offset and `sent` the greatest
+   end offset ever sent on this stream. Discard bytes below an
+   acknowledgment only if `base <= n <= sent`. An acknowledgment inside
+   a frame releases just its prefix. Ignore stale or out-of-range ACKs.
+
+For example, if the receiver has buffered `[2, 4)` and is missing
+`[0, 2)`, retry `[0, 2)`. A single retry of `[0, 4)` overlaps buffered
+data and the receiver discards the entire frame.
+
+The client sends `Poll` with its two cumulative output acknowledgments.
+The server sends `Status` with its cumulative input acknowledgment,
+whether it has closed input, the first retained output offsets, any known
+final output lengths, and the result when available. Send a poll promptly
+after `Welcome` to confirm the attachment. `sg` and `sgd` repeat polls and
+status on changes and at 180 ms intervals. The server sends output and
+status only on a confirmed, live attachment. After 15 seconds without
+contact, delivery pauses until a new poll or other valid stream traffic.
+
+### End of stream and completion
+
+On local EOF, include the final input length in `Poll.fin` and keep
+reporting it. The first valid length is fixed and MUST cover the argument
+prefix and all consumed input. It can arrive before the last input frame.
+Close the child's stdin once input through that length has been consumed.
+If the server reports `input_closed`, the client stops sending input,
+even if bytes remain unacknowledged.
+
+The server drains stdout and stderr independently. Each `eof` entry is
+absent until the corresponding final length is known. Zero is a valid final
+length. A client can close one destination as soon as its writes reach
+that length, even while the command still reads stdin. The server reports
+`exit` only with both final lengths. Output frames can still be in flight
+when this status arrives.
+
+The client MUST wait for the exit reason and completed writes through both
+final lengths before sending `Finish` with those lengths. The server
+accepts `Finish` only if it has the result, both offsets equal the final
+lengths, and neither exceeds data sent or precedes the retained base.
+`Cancel` requests termination and discards the job without requiring a
+result. The server answers either accepted message with `Closed(scope, 0)`.
+The client can retry the final message. Loss of this receipt does not
+invalidate a complete result.
+
+`sg` requests cancellation on interruption or local output failure.
+Losing contact can prevent delivery. A disconnect alone leaves the job
+eligible for recovery. Neither a timeout nor a close receipt proves that
+every process terminated or that a command is safe to repeat. On timeout
+or I/O failure, final lengths can describe only the output collected so far.
+
+### Recovering a command
+
+After a disconnect, authenticate a fresh `Recover(id, offsets)` with the
+same certified subject. If the old attachment is still live, the server
+requires 15 seconds without contact. The job name MUST match a retained
+command with a complete argument prefix and either a child or a recorded
+result. Recovery MUST NOT start a process.
+
+For each output, an absent offset selects its first unacknowledged byte.
+An explicit offset names the next byte wanted and MUST be between `base`
+and `sent` inclusive. The server MUST validate **both** positions before
+releasing either prefix. A successful recovery closes stdin, discards
+pending input, and issues a fresh attachment ID and key at epoch zero.
+The deadline and absolute stream offsets survive.
+
+The first `Status` gives the two starting positions in `base`. Until it
+arrives, `sg` polls with zero ACKs and no `fin`, and discards early
+`Output` for retransmission. A zero ACK below `base` cannot rewind it.
+The client checks any explicit offsets against the starting positions
+and initializes its output writers once. A delayed `Status` MUST NOT
+reset the writers, reopen input, or erase a known final length or result.
+An omitted offset can repeat bytes written just before the previous
+client lost contact. An explicit offset can resume in the middle of a
+frame. Count only original output bytes, excluding local diagnostics and
+any escaping applied for a terminal.
+
+`sgd` discards a reservation with incomplete arguments after 15 seconds
+without contact, even if a shorter deadline has already fired. Otherwise
+it retains the command in memory until `Finish`, `Cancel`, or five minutes
+without contact. Use a unique name per invocation. `Recover` signs the
+name and offsets but carries no argument digest or execution identifier.
+Reusing a name can associate saved offsets with a different invocation.
+A new `Exec` after cleanup or restart can repeat side effects.
+
+## Test vectors
+
+### OpenSSH login
+
+The [OpenSSH proof](shellguard-protocol/tests/data/openssh-v5-proof.b64)
+is the base64 encoding of a binary proof for `alice` under the
+[test CA](shellguard-protocol/tests/data/openssh-v5-ca.pub). The binding
+is 32 copies of `04` and the nonce is 32 copies of `05`. The request is
+`Resume` by name `build`. The final field of `M`, including its SSH string
+length, is
+
+```text
+00 00 00 09  01 01 00 05 62 75 69 6c 64
+```
+
+The certificate occupies 338 bytes. The resulting `M` is 432 bytes and
+has the following SHA-512 digest, split across two lines.
+
+```text
+6d863378e430f4180004359453c8e0ed2d9f8f45f6b81e2a21dcbd454272592e
+38ff350889c47d6de9418720845d5e786d8098a48c2a8a7eef52562f38bac246
+```
+
+### Handover tags
+
+Use a key containing the 32 consecutive bytes `00` through `1f`. Let
+`A`, `B`, and `T` be 32 copies of `01`, `02`, and `03`, respectively.
+The attachment ID is 16 copies of `04`, the attempt ID is 16 copies of
+`05`, and the nonce is 32 copies of `06`. For epoch 7 the expected tags
+are, in order, the claim without an alternate and the claim including `B`.
+
+```text
+f63e743cfa171ea3985f1060f9315e0978e3526020fc34be8601c3e0afbbc733
+701581c06f8bd90aed116dcca0692da21fb8451f2e29427b4e910c91628f3f85
+```
+
+### Command and recovery
+
+Run `cat` with no additional arguments, job name `demo`, and a 60-second
+limit. The argument prefix is `63 61 74 00`. The postcard `SessionRequest`
+consists of the tag and name, the digest, then the length and timeout.
+
+```text
+03 04 64 65 6d 6f
+60c152306e842817c8995de6e66287fb47dd0c20f7bb6b608afa2318396d5cb5
+04 3c
+```
+
+With an attachment ID of 16 copies of `04` and epoch zero, prepend
+`53 47 05 18`, the 16-byte ID, and `00` to each encoded `PipeMessage`
+below. The three stdin bytes `41 00 42` include a literal NUL.
+
+| Sender | Event | PipeMessage in hex |
+| :---: | --- | --- |
+| C | Confirm the attachment with a poll | `02 00 00 00` |
+| C | Send the argument prefix at offset 0 | `00 00 04 63 61 74 00` |
+| S | Acknowledge the four prefix bytes | `03 04 00 00 00 00 00 00` |
+| C | Send stdin at offset 4 | `00 04 03 41 00 42` |
+| C | Declare input length 7 | `02 00 00 01 07` |
+| S | Send stdout at offset 0 | `01 00 00 03 41 00 42` |
+| S | Report input closed, output lengths 3 and 0, and exit code 0 | `03 07 01 00 00 01 03 01 00 01 00 00` |
+| C | Confirm both lengths and the result | `05 03 00` |
+
+Suppose instead the connection drops before `Finish`, the server still
+retains all output, and the client saved just `41 00`. The request
+`Recover("demo", [2, absent])` encodes as `04 04 64 65 6d 6f 01 02 00`.
+On the new attachment at epoch zero, the client polls with `02 00 00 00`.
+If the command has completed as above, the server's `Status` is
+`03 07 01 02 00 01 03 01 00 01 00 00`. Its base offsets are 2 and 0.
+The frame `01 00 02 01 42` delivers the remaining stdout byte at offset 2.
+The final lengths remain 3 and 0, so the client still sends `05 03 00`.
+
+## Security considerations
+
+The listener controls admission, transport, and access to jobs. Anyone
+who can read a live handover key can compute proofs for that attachment.
+Keep it out of logs, persistent storage, receipts, and detached jobs. Use
+an independent random key for each new attachment. The attachment ID and
+handshake hash are public context. Neither is a source of secret key
+material.
+
+Using ML-DSA for the user or issuer changes authentication only. The
+WireGuard exchange remains classical and protects both the handover key
+and job traffic. The server depends on a trustworthy clock and checks
+certificate expiry during use. There is no online revocation check.
+
+Treat remote output as untrusted. Deliver literal pipe bytes to redirected
+destinations. `sg` escapes bytes other than printable ASCII, tab, and line
+feed when writing command output to a terminal. It validates screen images
+before repainting.
+
+Both job types grant the server account's privileges. The prototype runs
+the listener and its children under that same Unix identity. Protocol
+ownership checks cannot isolate those processes. See [DESIGN.md](DESIGN.md)
+for deployment limits and [NOTES.md](NOTES.md) for design rationale.
+
+## Alternatives considered
+
+### Delegated signing keys
+
+Delegated signatures remain an option for a future wire version. Wire v5
+accepts only HMAC-BLAKE2s for handover. V0.1 defines no delegated key
+encoding, negotiation, or fallback.
+
+The wire v4 prototype used a fresh signing key pair per attachment. The
+client generated the pair using the certified subject's algorithm and
+included the delegated public key in the login transcript signed by the
+user. The server pinned that public key to the resulting grant. The client
+could then release the user key and retain only the delegated private key
+for the life of the attachment.
+
+For each move the client signed a separate SSHSIG transcript binding the
+attachment, allowed predecessors, attempt, challenge, and locally observed
+target. The server verified it with the pinned delegate and applied the
+same live-grant and epoch checks. The delegation could move that attachment
+only. It could neither log in again nor extend the grant.
+
+The MVP uses the shared MAC because the listener already controls the
+decision and the job. Its proof fits in one datagram for every login
+algorithm. In the [prototype measurements](DESIGN.md#reproduce-the-size-comparison),
+an ordinary handover took four application datagrams with HMAC or delegated
+Ed25519 and nine with delegated ML-DSA-65. All took two round trips
+without loss. SSHSIG includes the public key even when already pinned.
+
+#### When delegation would help
+
+Both designs let the client release its user key after login. They differ
+in what a verifier can do. Anyone who reads the v5 verification key can
+also create proofs for that attachment. A delegated public key lets a
+second component check proofs without gaining that authority.
+
+An independent verifier needs the user-signed delegation and a trustworthy
+record tying that login to the attachment ID the server assigned later.
+The signature shows that the delegate approved the proposed move. It
+cannot show which handshake carried the proof or whether the server
+committed it. A supervisor still needs trusted evidence of the receiving
+and sending bindings. If it distrusts a verifier, it must check the proof
+itself. Neither design constrains a supervisor that can bypass job policy.
+
+With delegation, decrypting a recorded `Welcome` would reveal no handover
+secret. This matters while the grant is live. Reading old traffic cannot
+revive a retired grant. Even with an ML-DSA delegate, job traffic would
+still depend on the classical WireGuard exchange for confidentiality.
+
+An opaque UDP relay works with either design. A trusted service can keep
+both MAC provisioning (including the plaintext welcome) and verification
+outside the relay. The
+[authorization model](DESIGN.md#executable-authorization-model) compares
+this split with delegation and with a verifier that holds the MAC key.
+The MVP listener holds the key itself.
+
+#### Future work
+
+* Bind the scheme, algorithm, and encoded public key to the user-signed
+  login. Use a fresh pair for each `New`, `Resume`, `Exec`, or `Recover`
+  attachment, including a return to the same job. Reuse the pair on an
+  exact login retry. Issue none for `List`. Retire the delegate with the
+  attachment.
+* Use a distinct, versioned handover signature domain. Sign the attempt,
+  nonce, locally observed target, and complete [claim](#handover-proof).
+  Verify with the pinned delegate. Recheck the live grant, predecessor,
+  deadlines, and sending binding at commit. Preserve both outcomes of an
+  [uncertain handover](#uncertain-handover).
+* Bound the size, reassembly time, and verification work of fragmented
+  proofs. Test exact retries, reordered fragments, and lost confirmations
+  against the same recovery scenarios as the MAC.
