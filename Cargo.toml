@@ -11,7 +11,7 @@ edition = "2024"
 rust-version = "1.91"
 
 [workspace.dependencies]
-shellguard-protocol = { version = "0.0.1", path = "shellguard-protocol" }
+shellguard-protocol = { version = "0.1.0-pre", path = "shellguard-protocol" }
 
 anyhow = "1"
 base64ct = { version = "1", features = ["alloc"] }
@@ -29,7 +29,7 @@ sanstun = { package = "iq-sanstun", version = "0.2.0", default-features = false,
 serde = { version = "1", features = ["derive"] }
 ssh-key = { version = "0.7.1", default-features = false, features = ["std", "mldsa-standalone", "mldsa44-ed25519", "mldsa87-p384"] }
 tempfile = "3"
-# PR 56 fixes widening cells while a bottom-row wrap scrolls the screen.
+# Source builds use PR 56 for bottom-row wrapping. Cargo drops the Git pin on publication.
 vt100 = { version = "0.18.1", git = "https://github.com/doy/vt100-rust.git", rev = "0f5c1da682a353255a25576e63a4721f5985e543", default-features = false }
 zeroize = "1"
 
