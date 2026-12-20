@@ -1,0 +1,184 @@
+# ShellGuard
+
+## CLI conventions
+
+- Align the syntax and behavior of shared options with OpenSSH wherever practical.
+  Check the OpenSSH ssh(1) manual before assigning a short option. Cover the
+  behavior in clap tests and describe intentional differences in the README.
+- Use `sg [options] [user@]host` for interactive login. Keep `-i` for an identity
+  file, `-p` for the port, and the default `-cert.pub` certificate lookup.
+- Start a new shell by default. Follow GNU Screen's convention for `-S`
+  (`--session`) and `-r` (`--resume`). OpenSSH uses `-S` for a control socket.
+  ShellGuard uses it to name a new shell or select a detached one with `-r`.
+  Reserve `-x` for future shared attachments.
+- Never replace a live attachment or silently create a shell on a failed
+  resume. If `sg -r` matches multiple shells, show the choices and fail.
+  Keep `sg sessions` authenticated and usable without a terminal.
+- Apply the same 24-hour idle timeout to named and anonymous shells.
+
+## Workspace
+
+- Keep the client in `shellguard` (binary `sg`) and the unprivileged server in
+  `sgd` (binary `sgd`). Keep sanstun and the common protocol in
+  `shellguard-protocol`. Only the server creates login PTYs.
+- Keep the r4 delegated-signature reference and this r5 MAC candidate
+  separate. Each build accepts one wire version. Preserve the same grant
+  checks, epoch transitions, retransmission rules, and recovery tests
+  when comparing the two. Do not add negotiation or fallback.
+- Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+  --all-features --locked -- -D warnings`, `cargo test --workspace --locked`,
+  and `typos`. Run interactive tests as an unprivileged user with ssh-keygen.
+- Pin external actions by commit hash. Use Linux for the MSRV. If macOS CI
+  returns, keep all native checks in one stable job per pull request.
+- Read [NOTES.md](NOTES.md) for the deployment and protocol rationale.
+  Keep shipped behavior in [README.md](README.md) and proposed security
+  boundaries in [DESIGN.md](DESIGN.md) distinct.
+
+## Security boundaries
+
+- Use [DESIGN.md](DESIGN.md) when changing authentication, session policy, PTY
+  handling, or the privilege model. Document any change to the trust model.
+- Require an authorized operation before allocating a PTY or exposing session
+  metadata. Treat successful login receipts and attachment IDs as sensitive.
+  Keep the authenticated reply path with each operation through dispatch,
+  verification, caching, and teardown. Test overlap, retries, and rekey.
+- Test PTY and terminal changes with untrusted output and resize sequences.
+  Bound parser work and contain errors to the affected session. Test PTY
+  handoff in both directions, including input left in the local TTY queue.
+- Exercise issuer and subject algorithms independently. Keep the full
+  file-based matrix, the external OpenSSH signature fixture, and real
+  client/server login tests. Warn separately for classical issuers and
+  subjects. Do not retry a composite as one of its components.
+- When updating `vt100`, check the client repaint grammar against the new
+  output and exercise the server's per-session failure handling. Keep panic
+  unwinding enabled while the daemon relies on it for parser containment.
+- Keep the listener unprivileged. Review credential storage, child credentials,
+  inherited descriptors, and job teardown together. Every copy of a PTY
+  master grants access until it closes.
+
+## Review rules learned from the spike
+
+For each change, identify who authorized the operation, which channel may
+carry the result, what proves success, and when the authority ends. The
+examples below are failures from the original spike. [DESIGN.md](DESIGN.md)
+distinguishes fixes in this tree from proposed deployment requirements.
+
+### 1. Keep the authorization context with the operation
+
+- **A viewer's frame was encrypted for a different handshake.** Never infer
+  authorization from a UDP address, a paired key, or whichever handshake
+  happens to be current. Keep the receive path with deferred work and check
+  the actual outgoing batch before encrypting every reply, including chunks.
+  A shared router IP alone does not mean both clients receive a packet.
+- **The v3 frame carried enough authority to resize the PTY.** Require
+  a live certificate, matching attachment ID, epoch, and approved
+  binding before any session effect. Keep identifiers out of logs. Only
+  a verified handover can change the binding. Preserve the granted role.
+  A name or slot only selects a job. Test that a device key and control
+  of the route alone confer no shell or inventory access.
+- Run `cargo run --locked -p sgd --example authorization` when changing
+  continuity. Keep the negative control. Give the other handshake the ID
+  and the device key. Check both rejection there and progress for the
+  original client after its old channel disappears. Track the local
+  handshake, incoming binding, and actual send batch separately.
+- Exercise `cargo test --locked -p shellguard --test rekey` as a non-root
+  user. Cover same-binding roaming, a retry on the new binding, and
+  both outcomes of an uncertain move followed by another rekey. Check
+  the PTY witness and new screen as well as the epoch and ACK. Use unit
+  tests with synthetic keys and bindings to check mismatches.
+- Give each successful `New` or `Resume` an independent random handover
+  secret. Issue none for `List`. The ID and handshake hash are public
+  context. Never derive the secret from them or reuse a tunnel key.
+  Verify the full HMAC-BLAKE2s tag over the versioned, domain-separated
+  claim, attempt, challenge, and locally observed target. Reject split
+  handover proofs. Keep login fragmentation independent.
+- Anyone who can read the MAC verification key can also create proofs.
+  Review changes to that set as changes to authorization policy. Keep
+  the secret out of copyable receipts, logs, debug output, test traces,
+  and disk. Keep plaintext buffers short-lived and zeroize them on drop.
+  An untrusted frontend's report of a handshake hash cannot substitute
+  for trusted evidence of the actual transport batch.
+- Recheck the certificate interval when applying a deferred grant. Test
+  both endpoints with an injected clock. A monotonic attempt deadline
+  cannot replace this check or a live authorization lease.
+
+### 2. Review reliability changes as authorization changes
+
+- **A fragment recovered a result from another login.** Never key assembly
+  by attempt ID alone or a receipt by packet bytes alone. Require the
+  attempt and binding throughout, plus exact completing bytes on retry.
+  Cover loss, duplicates, reordering, roaming, and rekey separately.
+- **A denial displaced a valid welcome.** Preserve the unconfirmed result
+  separately. Never repeat a launch to resolve a lost ACK. Test a dropped
+  welcome, an unrelated decision, and a successful retry with one PTY.
+  Send the same secret from the unconfirmed attachment only on the
+  original exchange within both the receipt and certificate lifetimes.
+  Never regenerate it on retry or deliver it on a successor channel.
+  Check the final input ACK after a lost close. Keep every cache bounded.
+- **A launch failure decoded as a name collision.** A skipped variant
+  mixed local receipt metadata into the postcard enum and shifted the
+  decoder's variant numbers. Keep the local decision and wire messages
+  separate. Round-trip every result, including failures, and check
+  that the real client reports the right reason when launch fails.
+- **Queued paste reached the invoking shell.** Backpressure leaves input
+  outside application buffers. Restore the original terminal settings and
+  discard unread input together. Exercise exit, detach, errors, and supported
+  termination signals on a private PTY.
+  Include refusal, timeout, and interruption before the welcome.
+- Lose the proof and the ACK in separate runs, then rekey again before
+  recovery. Preserve the exact outstanding operation across a move. A
+  stale ACK must never release input on a third channel. Verify that a
+  lost detach receipt cannot be mistaken for proof of job exit.
+
+### 3. Give each kind of state its own lifetime
+
+- **A detached session still had a recoverable welcome.** Retire the
+  receipt on confirmation, detach, replacement, close, or timeout.
+  Confirmation includes the first accepted session record or committed
+  move. Keep the handover key through moves and retire it with the
+  attachment. A surviving job gets a new key on resume. Test a late
+  packet in the same receive batch as teardown. It must leave the next
+  viewer, its sequence numbers, and its screen untouched.
+- **An attachment kept working after certificate expiry.** A login-time
+  check cannot enforce a live lease. Specify creation, expiry, revocation,
+  and recovery for attempts, grants, transports, attachments, retained
+  jobs, and process trees. Preserve the distinction between a 15-second
+  quiet period, a 24-hour idle clock, and authorization to view or type.
+- **Logout left descendants running.** Reaping a direct child says nothing
+  about jobs that outlive it. Verify supervisor teardown separately from
+  protocol close, including restart and explicit revocation.
+
+### 4. Separate authority and contain failures
+
+- **The shell could read the listener's key.** Filtering the environment
+  cannot separate processes with the same UID. Keep network credentials
+  outside the shell account. Audit inherited descriptors and every copy
+  of a PTY master. Require distinct identities before wider deployment.
+- **A failed exec still got a welcome.** A child handle proves allocation
+  only. Require positive confirmation of the actual shell launch. Test a
+  missing interpreter, an empty inventory afterward, and successful reuse
+  of the same name on the same listener.
+- **One parser failure closed unrelated shells.** Contain failure to the
+  affected job. Check the sibling stays usable and cleanup timers progress.
+  A panic guard cannot enforce a CPU budget or contain process aborts.
+- Stop a worker during teardown. Check that other jobs and timers still
+  progress. A startup timeout cannot bound a blocking wait in `Drop`.
+
+### 5. Validate data even after authenticating its source
+
+- **Ordinary Unicode output crashed the emulator.** Test narrow and normal
+  screens, wrapping, and resize. Budget work inside each read. Validate the
+  whole repaint before writing to the local TTY. Reject unexpected terminal
+  controls even when the pinned server supplied them.
+- **Status printed a private key stored as a public pin.** A filename and
+  valid base64 cannot establish key role. Check the opened file and compare
+  decoded bytes before formatting. Test copies and links with both `status`
+  and `show`, including diagnostics on stderr.
+- **A paired peer could occupy the verifier.** Bound bytes, concurrency,
+  and verification rate. Use unverified fields only for early rejection.
+  Verify the signature on login and the MAC on handover. Recheck the
+  grant before applying either decision.
+
+Record what was measured, which build it covered, and what remains an
+inference. Keep routing, confidentiality, integrity, and availability results
+separate. Use small deterministic Rust transition tests for these rules.

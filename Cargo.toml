@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+members = [
+    "shellguard",
+    "shellguard-protocol",
+    "sgd",
+]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[workspace.dependencies]
+shellguard-protocol = { version = "0.0.0", path = "shellguard-protocol" }
+
+anyhow = "1"
+base64ct = { version = "1", features = ["alloc"] }
+blake2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+clap = { version = "4", features = ["derive", "env"] }
+crossterm = { version = "0.29", default-features = false }
+ctutils = "0.4"
+hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
+nix = { version = "0.28", features = ["user"] }
+portable-pty = "0.9"
+postcard = { version = "1", default-features = false }
+rand = "0.10"
+rustix = "1"
+sanstun = { package = "iq-sanstun", version = "0.2.0", default-features = false, features = ["handshake-hash", "rust-crypto", "std", "precomputed-x25519-tables"] }
+serde = { version = "1", features = ["derive"] }
+ssh-key = { version = "0.7.1", default-features = false, features = ["std", "mldsa-standalone", "mldsa44-ed25519", "mldsa87-p384"] }
+tempfile = "3"
+# PR 56 fixes widening cells while a bottom-row wrap scrolls the screen.
+vt100 = { git = "https://github.com/doy/vt100-rust.git", rev = "0f5c1da682a353255a25576e63a4721f5985e543", default-features = false }
+zeroize = "1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"

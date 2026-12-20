@@ -1,0 +1,36 @@
+[package]
+name = "shellguard"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Interactive ShellGuard client"
+
+[[bin]]
+name = "sg"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+nix = { workspace = true, features = ["poll", "signal", "term"] }
+shellguard-protocol.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+shellguard-protocol = { workspace = true, features = ["test-driver"] }
+base64ct.workspace = true
+nix = { workspace = true, features = ["fs", "pthread"] }
+portable-pty.workspace = true
+rand.workspace = true
+ssh-key.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
+
+[[test]]
+name = "rekey"
+path = "tests/rekey.rs"
+harness = false
