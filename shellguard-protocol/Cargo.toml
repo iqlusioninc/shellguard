@@ -1,0 +1,28 @@
+[package]
+name = "shellguard-protocol"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "ShellGuard transport, authentication, and terminal synchronization"
+
+[features]
+# Enabled by the client's dev-dependency for live loopback fault injection.
+test-driver = []
+
+[dependencies]
+anyhow.workspace = true
+base64ct.workspace = true
+blake2.workspace = true
+ctutils.workspace = true
+hmac.workspace = true
+nix = { workspace = true, features = ["fs"] }
+postcard.workspace = true
+rand.workspace = true
+sanstun.workspace = true
+serde.workspace = true
+ssh-key.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

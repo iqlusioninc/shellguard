@@ -1,0 +1,55 @@
+name: shellguard
+
+on:
+  pull_request:
+    # The loopback tests exercise both binaries.
+    paths:
+      - 'shellguard/**'
+      - 'shellguard-protocol/**'
+      - 'sgd/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.github/workflows/shellguard.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'shellguard/**'
+      - 'shellguard-protocol/**'
+      - 'sgd/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.github/workflows/shellguard.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -Dwarnings
+  RUSTDOCFLAGS: -Dwarnings
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - name: Require the prerequisites for interactive login tests
+        run: |
+          test "$(id -u)" -ne 0
+          command -v ssh-keygen
+      - run: cargo build --locked --release -p sgd --bin sgd
+      - run: cargo test -p shellguard --all-features --locked --release
+        env:
+          SHELLGUARD_TEST_SGD: ${{ github.workspace }}/target/release/sgd

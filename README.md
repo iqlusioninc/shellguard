@@ -1,2 +1,446 @@
-# shellguard
-WireGuard-based remote shell protocol
+# ShellGuard
+
+ShellGuard is a Rust experiment in interactive remote login over WireGuard.
+The `sg` client and `sgd` server exchange UDP datagrams directly. The server
+runs an interactive shell in a PTY, consumes its output continuously, and
+sends the current screen on demand. A reconnect can skip the entire output
+history.
+
+This spike pairs one WireGuard peer with one unprivileged Unix account.
+**Only use disposable keys, a dedicated test CA, and an isolated test account.**
+The shell runs under the daemon's UID and can read its keys. Certificate
+expiry ends live access. The job can survive for a fresh login. There is no
+privileged monitor, revocation service, or process-tree supervisor.
+
+Start with [the design](DESIGN.md) for trust boundaries and deployment
+requirements. [The engineering notebook](NOTES.md) explains how we arrived at
+the CLI, the bastion deployment, and the wire protocol. See [AGENTS.md](AGENTS.md)
+for contributor conventions.
+
+**Run matching builds at both ends.** This comparison build speaks wire v5
+only. It uses a per-attachment MAC for handover. The separate r4 reference
+uses delegated SSH signatures on wire v4. Neither build negotiates the
+choice. Keep the builds separate when comparing them.
+
+## Workspace
+
+| Package | Output | Responsibilities |
+| --- | --- | --- |
+| `shellguard` | `sg` | Command line, keyboard input, and terminal display |
+| `sgd` | `sgd` | Unprivileged listener, PTYs, session selection, and cleanup |
+| `shellguard-protocol` | Rust library | sanstun wrapper, WireGuard keys, SSH proofs, packet format, and screen synchronization |
+
+Install just the client or just the server from the workspace root.
+
+```sh
+cargo install --locked --path shellguard
+cargo install --locked --path sgd
+```
+
+The client package builds a single executable named `sg`. Registry installation
+with `cargo install shellguard` and `cargo install sgd` is a release goal.
+Publication remains disabled while the server pins the
+[vt100 wrapping fix](https://github.com/doy/vt100-rust/pull/56) by commit.
+
+## Try it
+
+Use a non-root Unix account with a current stable Rust toolchain. The
+host needs `/dev/fd` and a runnable copy of `sgd` for each PTY worker.
+Run these commands from the source directory. The integration
+test creates temporary identities, signs a user certificate, starts both
+ends on loopback, and drives a real interactive terminal through packet loss.
+
+```sh
+cargo build --workspace --locked
+./target/debug/sg --help
+./target/debug/sgd --help
+cargo test --locked -p shellguard --test loopback --test resume -- --nocapture
+```
+
+Run the interactive tests as a non-root user. The two classical login cases
+and the session test need OpenSSH's `ssh-keygen`. The five ML-DSA cases use
+`ssh-key` to generate the keys and certificates, then drop a proof fragment
+in transit. The session test runs separate clients against one server,
+keeps a foreground job across detach, fills all four slots, and verifies
+that a different certified key cannot take over a session. It also checks
+that a missing interpreter leaves the inventory empty and that the same
+listener can launch a working shell afterward.
+
+On Linux, `/usr/bin/sg` may already be the system group utility.
+Invoke the ShellGuard binary by path to avoid the name collision.
+
+### Open a terminal by hand
+
+Use one local terminal. These keys are only for this demonstration. The
+shell runs as your current UID with a temporary home directory and retains
+your account's access to the rest of the system.
+
+```sh
+umask 077
+sg=./target/debug/sg
+sgd=./target/debug/sgd
+demo=$(cd "$(mktemp -d)" && pwd -P)
+"$sg" --config-dir "$demo/client" init
+"$sgd" --config-dir "$demo/host" init
+cp "$demo/client/public.key" "$demo/host/peer.pub"
+cp "$demo/host/public.key" "$demo/client/peer.pub"
+
+cargo run --locked --example mldsa-login -- "$demo/login"
+cp "$demo/login/user_ca.pub" "$demo/host/user_ca.pub"
+
+HOME="$demo/host" SHELL=/bin/sh "$sgd" --config-dir "$demo/host" &
+listener=$!
+"$sg" --config-dir "$demo/client" status
+"$sg" --config-dir "$demo/client" ping 127.0.0.1
+"$sg" --config-dir "$demo/client" -i "$demo/login/id_mldsa" 127.0.0.1
+```
+
+The example generates independent ML-DSA-65 keys for the user and CA.
+It writes a ten-minute certificate for your current username and keeps
+the CA private key in memory only. Choose any [supported name](#login-keys-and-user-cas)
+for `--algorithm`. The CA defaults to the same algorithm with its own key.
+Use `--ca-algorithm` to vary the issuer independently. For example, replace
+the issuance command above with this one for a composite user key and a
+standalone issuer. Each run requires a fresh output directory.
+
+```sh
+cargo run --locked --example mldsa-login -- "$demo/login" \
+    --algorithm ssh-mldsa87-p384 --ca-algorithm ssh-mldsa-65
+```
+
+The demo always names the identity file `id_mldsa`, even for classical keys.
+
+Try `stty size`, resize the window, and run it again. Run `yes`, interrupt it
+with Ctrl-C, then press Ctrl-] by itself to detach. Resume the shell before
+the demo certificate expires.
+
+```sh
+"$sg" --config-dir "$demo/client" -r -i "$demo/login/id_mldsa" 127.0.0.1
+```
+
+Type `exit` to log out. After the last shell exits, run
+`wait "$listener"` and remove the disposable directory named by `$demo`.
+
+### Use an OpenSSH-issued certificate
+
+For an Ed25519 demo, replace the `cargo run` and CA copy steps above with
+these commands, then omit `-i "$demo/login/id_mldsa"` from `sg`.
+
+```sh
+ssh-keygen -q -t ed25519 -N '' -f "$demo/ca"
+cp "$demo/ca.pub" "$demo/host/user_ca.pub"
+ssh-keygen -q -t ed25519 -N '' -f "$demo/client/id_ed25519"
+ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
+    -O clear -O permit-pty "$demo/client/id_ed25519.pub"
+```
+
+## CLI
+
+`sg` uses clap. The global `--config-dir DIR` option overrides
+`SHELLGUARD_DIR`, which defaults to `~/.config/shellguard`.
+
+| Command | Behavior |
+| --- | --- |
+| `sg init` | Create `private.key` and `public.key` without overwriting either. Print the public key. |
+| `sg genkey --output PATH` | Create a new WireGuard private key with owner-only permissions. Refuse to overwrite an existing file. |
+| `sg genkey \| sg pubkey` | Generate and derive WireGuard keys with the standard padded base64 format. `genkey` refuses a terminal on stdout. |
+| `sg status` or `sg show` | Show local configuration and the peer pin. This reads files and does not query a running process. |
+| `sg ping HOST[:PORT]` | Measure an authenticated WireGuard round trip including setup. This does not test user authorization. |
+| `sg [USER@]HOST[:PORT]` | Start a new anonymous shell. The username defaults to the current account. |
+| `sg -S NAME HOST` | Start a named shell. An existing name is an error. |
+| `sg -r HOST` | Resume the sole detached shell. If several are detached, list the choices and exit with an error. |
+| `sg -r -S NAME HOST` | Resume a detached shell by exact name or number. A missing session is an error. |
+| `sg sessions [-i KEY] [-p PORT] [USER@]HOST[:PORT]` | Authenticate and list sessions without opening a PTY. |
+| `sgd init` | Create server keys and print the public key. |
+| `sgd [--listen IP:PORT]` | Listen as the current account until the last shell exits. The default is `127.0.0.1:51821`. |
+| `sg serve` | Forward to `sgd` installed beside `sg` for compatibility with the original spike. |
+
+Use `-p PORT` or a port suffix, as in `sg -p 51821 alice@host` or
+`sg alice@[::1]:51821`. Use `sg -- status` for a hostname that matches a
+subcommand. The session options follow GNU Screen's conventions. Use
+`-r` (`--resume`) to request an existing shell and `-S` (`--session`) to
+specify a session. [OpenSSH's `ssh -S`](https://man.openbsd.org/ssh.1#S)
+selects a local control socket for connection sharing. ShellGuard reserves
+`-x` for future shared attachments.
+
+Each endpoint needs the other endpoint's authenticated public key in
+`peer.pub`. Use independent keys for the endpoints. Keep each configuration
+directory private and protect the integrity of the peer and CA pins.
+Prefer `init` or `genkey --output` for key files. Redirection opens or
+truncates a file before `sg` runs. The client refuses to print private keys
+to a terminal or a regular file with group or other permissions.
+
+When loading `private.key`, `peer.pub`, and the CA pin, both the file and
+the directories traversed must belong to root or the effective user.
+They must have no group or other write bits. A root-owned sticky directory
+such as `/tmp` can occur above the containing directory. Use regular files,
+physical paths without symlinks or `..`, and owner-only private keys.
+
+`sg status` and `sg show` refuse a peer pin whose decoded bytes equal
+the local private key. They cannot detect a copy of an unrelated private
+key. If you shared a diagnostic containing private key material, replace
+that key and update the other endpoint's pin.
+
+The client reads
+`id_ed25519` and `id_ed25519-cert.pub` unless overridden with `-i` and
+`--certificate`. The default certificate path appends `-cert.pub` to the
+identity path. The listener reads `user_ca.pub` or `--user-ca PATH`.
+
+## Detach, resume, and expiry
+
+A listener keeps up to four shells for its Unix account and paired peer.
+The client prints a shell number on each login. Press Ctrl-] by itself to
+detach when input is acknowledged. The client retries a lost detach receipt.
+If detach is unconfirmed, run `sg sessions HOST` to check whether the job
+survived before starting another one.
+Use `exit` to close the shell. A fifth creation request fails without
+evicting a job. Numbers can be reused after the corresponding shell exits.
+
+```sh
+sg -S build alice@host       # Start a job and press Ctrl-] to detach.
+sg alice@host                # Start a second shell and detach again.
+sg sessions alice@host       # List both shells.
+sg -r -S build alice@host    # Return to the job. Type exit when done.
+sg -r alice@host             # Resume the remaining detached shell.
+```
+
+Session names are case-sensitive. Use 1 to 32 ASCII letters, digits,
+periods, underscores, or hyphens. Start with a letter or digit and include
+at least one non-digit. All-digit selectors refer to shell numbers.
+For example, `sg -r -S 1 host`
+resumes shell 1. A failed resume never creates a new shell.
+
+Only one client can be attached to a pairing at a time. Detach before
+starting or resuming another shell. If a client disappears, the server
+considers its shell detached for a fresh login after 15 seconds without
+valid session traffic. The original client can still roam and reconnect
+automatically while its attachment remains in place.
+
+Resuming requires a valid certificate for the same account and SSH subject
+key. Each attachment gets a fresh handover secret, ID, input sequence, and
+full snapshot. Delayed packets from the previous client cannot write to the
+new attachment. ShellGuard keeps the secret in memory for that attachment.
+Restarting the client requires a fresh login.
+
+**The idle timeout is 24 hours for both named and anonymous shells.**
+Accepted keystrokes and fresh attachments reset the timer. Listing sessions,
+screen pulls, resizes, repeated packets, and terminal output leave it running.
+At expiry the server closes the shell if it owns the PTY foreground group.
+A separate foreground group, such as a silent compiler, defers cleanup until
+the shell regains the terminal. An unknown group also defers cleanup.
+After **48 hours without client contact**, the server closes the PTY even
+if a job is still running. The client stops waiting after 24 hours without
+replies. It can authenticate again while the shell survives.
+
+Foreground process groups are a job-control heuristic. They cannot identify
+background tasks, shell builtins, or programs that share the shell's group.
+The worker reports shell launch only after successful exec and reaps its
+direct child on normal teardown. Independent descendants can survive.
+The listener keeps a one-second final ACK window after the last active
+shell closes. New logins are disabled during this window.
+The limit applies per listener. There is no host-wide UID lock or recovery
+after the server restarts.
+
+## Login keys and user CAs
+
+Choose the user's signing key and the CA independently. All seven algorithms
+below work in both roles. The protocol tests cover all 49 issuer and user
+pairs. Each composite is a single SSH algorithm with a fixed pairing.
+There is no ML-DSA-65 composite in this set. Every login requires a user
+certificate, including when the user key is standalone.
+
+| SSH algorithm name | Signature | Key type |
+| --- | --- | --- |
+| `ssh-mldsa-44` | ML-DSA-44 | Standalone |
+| `ssh-mldsa-65` | ML-DSA-65 | Standalone |
+| `ssh-mldsa-87` | ML-DSA-87 | Standalone |
+| `ssh-mldsa44-ed25519` | ML-DSA-44 and Ed25519 | Composite |
+| `ssh-mldsa87-p384` | ML-DSA-87 and ECDSA P-384 | Composite |
+| `ssh-ed25519` | Ed25519 | Classical. Not post-quantum secure. |
+| `ecdsa-sha2-nistp384` | ECDSA P-384 | Classical. Not post-quantum secure. |
+
+The client warns separately about a classical user key and a classical
+certificate issuer. The listener warns about a classical CA at startup
+and a classical user key after authentication. The Ed25519 demo above
+intentionally triggers both warnings. The warnings do not prevent login.
+
+Standalone public keys and signatures follow
+[draft-sfluhrer-ssh-mldsa-08](https://www.ietf.org/archive/id/draft-sfluhrer-ssh-mldsa-08.html).
+For the formats the draft leaves open, [`ssh-key` 0.7.1](https://docs.rs/ssh-key/0.7.1/ssh_key/)
+uses AsyncSSH's OpenSSH private key record with a 32-byte seed and Go's
+certificate names, such as `ssh-mldsa-65-cert-v01@golang.org`.
+Expanded private keys and PKCS#8 files are unsupported.
+
+For a [composite](https://datatracker.ietf.org/doc/draft-ietf-sshm-composite-sigs/),
+`ssh-key` verifies both signatures. There is no fallback to an individual
+component. Generate independent keys for different algorithms.
+
+To choose an existing composite key and its adjacent `-cert.pub` file, run
+
+```sh
+./target/debug/sg -i ~/.ssh/id_mldsa87_p384 alice@10.0.0.42
+```
+
+Every issuer and subject pair uses the same HMAC-BLAKE2s handover in
+this build. The listener holds the secret needed to produce and verify
+handover proofs. Protect its memory accordingly. Even when both SSH roles
+use ML-DSA, the classical WireGuard handshake provides no post-quantum
+confidentiality for terminal traffic or the initial exchange carrying the
+secret.
+
+## Through a Tailscale bastion
+
+The intended path uses an existing [Tailscale subnet router](https://tailscale.com/kb/1019/subnets).
+The laptop needs a route and permission to reach the destination UDP port.
+Use the host's private address. With an example address of `10.0.0.42`,
+run these commands on the host and the laptop respectively, after pairing
+keys and provisioning a certificate for the server account.
+
+```sh
+./target/debug/sgd --listen 10.0.0.42:51821
+```
+
+```sh
+./target/debug/sg ping 10.0.0.42
+./target/debug/sg alice@10.0.0.42
+```
+
+Tailscale carries the outer hop to the bastion. The subnet router forwards
+the inner WireGuard datagrams to the internal host. ShellGuard's WireGuard
+keys live at the laptop and the host. No SSH login, forwarding agent, or
+ShellGuard daemon is required on the bastion. There is no TUN device or
+privileged network setup in `sg`. The loopback test exercises a forwarding
+hop and packet loss. It does not exercise a real tailnet or its policy.
+
+## How it works
+
+1. **Transport.** [iq-sanstun](https://crates.io/crates/iq-sanstun)
+   handles the WireGuard handshake, encryption, replay checks, and rekeying.
+   Each application message occupies one inner IPv6 packet with experimental
+   Next Header 253, fixed addresses, and up to 1,100 bytes of payload.
+   Messages start with `SG` and version byte 5, followed by a postcard enum.
+   The private packet format never enters the kernel's IP forwarding path.
+2. **Login.** The server sends a fresh 32-byte challenge. Each endpoint
+   reads the [Noise handshake hash](https://noiseprotocol.org/noise.html#channel-binding)
+   from the exact batch carrying that challenge. The certified key signs
+   the version, handshake hash, challenge, local account name, exact certificate,
+   and requested operation with its selector. The namespace is
+   `shellguard-auth@iqlusion.io`. The server validates the pinned CA, validity
+   period, user certificate type, explicit principal, `permit-pty` extension,
+   and signature. It rejects every critical option. Proofs up to 1,050 bytes
+   fit in one packet. Larger proofs use up to 32 fragments of 1,024 bytes.
+   A 32-bit ACK mask identifies the fragments already received.
+   The client signs once and retries missing fragments every 180 ms.
+   The listener allows 15 seconds for the exchange. On a successful
+   `New` or `Resume`, it sends a fresh 32-byte handover secret inside the
+   encrypted `Welcome`. A listing issues no secret. If the reply is lost,
+   retrying the exact completing packet on the original attempt and
+   handshake recovers the same secret while the attachment is unconfirmed,
+   the certificate is valid, and the 15-second receipt is live. A rekey
+   during login requires a fresh login. If the outcome is uncertain,
+   run `sg sessions HOST` before retrying a creation request.
+3. **Continuity.** A change of UDP address with the same handshake needs
+   no proof. On a new handshake the client pauses input and display. It
+   authenticates the attempt, fresh challenge, new handshake, attachment ID,
+   and permitted predecessor state with a full 32-byte HMAC-BLAKE2s tag.
+   The proof fits in one `MovePart`. The daemon commits the move once and
+   confirms the new epoch. Every session record must match the ID, epoch,
+   and authorized handshake. See [handover and recovery](DESIGN.md#wire-v5-handover).
+4. **Input.** Keystrokes and resize events share a sequence space. The
+   client retains one record of up to 960 bytes and retries every 180 ms
+   until acknowledged. A short PTY write resumes at the unwritten suffix.
+   An ACK confirms the PTY accepted the record. Command execution is
+   independent of this acknowledgment. An outage applies backpressure
+   to the local TTY. A new session never receives
+   pending input from an old one.
+5. **Display.** The server feeds a vt100 emulator even while disconnected.
+   The client requests an update relative to its last complete image.
+   The server keeps that base and one newer image, sending the changed
+   middle between their common prefix and suffix. A missing base triggers
+   a full snapshot. Each pull returns up to eight chunks of 960 bytes.
+   The viewer resumes at the first missing byte and abandons incomplete
+   work after 800 ms without progress. It only renders complete frames.
+   Each chunk goes through the reply path of the request. If the actual
+   sending handshake differs, that chunk is suppressed. The next pull can
+   request the missing bytes again.
+   The client checks the full UTF-8 image, then generates a local repaint
+   using a restricted set of cursor, color, erase, and mode operations.
+   Unsupported terminal controls cause the client to reject the frame.
+
+[Mosh, section 2.3](https://mosh.org/mosh-paper.pdf) describes the state
+synchronization idea. This prototype uses a simpler pull protocol with
+fixed timers. It has no local echo prediction or Mosh wire compatibility.
+
+## Limits and next steps
+
+- An established attachment can roam or rekey while both processes
+  stay alive. A restarted client must sign a fresh login. Simultaneous
+  independent clients on the same WireGuard pairing are unsupported.
+  Handover has a 30-second budget. It covers one further rekey during
+  uncertain delivery. On failure, check `sg sessions HOST` before trying
+  a fresh resume. An unconfirmed command may have reached the shell.
+- Login requires an unencrypted file-based identity, a pinned user CA,
+  and a proof that fits in 32 KiB. There is no SSH agent, Laissez policy
+  verification, revocation list, PAM integration, or account switching.
+  Certificate expiry stops attachment I/O and handovers. A valid new
+  certificate for the same subject can resume a surviving shell.
+- Terminal support is limited to 200 columns by 80 rows with no scrollback
+  synchronization. The emulator reproduces cells, cursor, attributes,
+  application keypad and cursor modes, and bracketed paste. Large pastes
+  are limited by stop-and-wait latency and the local TTY's finite buffer.
+- Interactive login suppresses echo while awaiting authentication. Queued
+  input is discarded on normal terminal handoff, including failed login
+  and intentional typeahead. `SIGHUP`, `SIGINT`, `SIGQUIT`, and `SIGTERM`
+  request orderly cleanup in the viewer. Abrupt termination, suspension,
+  and blocked writes can prevent restoration.
+- The server pins the upstream Unicode wrapping fix and retires a failed
+  PTY on an unwinding emulator panic. The parser budget is cooperative.
+  A single slow operation can overrun it. The same-UID worker confirms
+  shell startup. The emulator and PTY master still live in the listener.
+- Before deployment, give the network service its own UID, put a fixed-account
+  launcher under a supervisor, specify live-access and job policies, and
+  exercise real subnet routing, congestion, and long suspends.
+
+## Development checks
+
+Run `cargo run --locked -p sgd --example authorization` to compare the
+[authorization models](DESIGN.md#executable-authorization-model). The
+v3 and exposed shared-key counterexamples are expected. For live rekeys,
+run `cargo test --locked -p shellguard --test rekey` as a non-root user.
+The test runs the production client loop under a PTY against an `sgd`
+process. A test callback changes the source socket, requests WireGuard
+handshakes, and discards selected messages. It cannot synthesize success.
+The three recovery paths cover a retry on the new handshake and a further
+rekey with either the proof or the acknowledgment lost. One scenario
+drops the first `Welcome` and completes handover using the retried reply.
+Unit tests check rejection under a different key. See the
+[wire size comparison](DESIGN.md#reproduce-the-size-comparison) for
+the cost of r4 and r5 under the same delivery assumptions.
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+cargo test --workspace --all-features --locked
+cargo doc --workspace --all-features --locked --no-deps
+typos
+```
+
+The integration tests run real `sg` and `sgd` processes on loopback with
+disposable keys. By default Cargo builds the server from the workspace.
+Set `SHELLGUARD_TEST_SGD` to an absolute executable path to test a prebuilt
+server. CI runs the per-crate tests and checks the Rust 1.91 MSRV on Linux.
+
+## License
+
+The Rust code is licensed under either of
+
+- Apache License, Version 2.0]
+- MIT License
+
+at your option.
+
+### Contribution
+
+Unless you explicitly state otherwise, you license any contribution you
+intentionally submit for inclusion in this work (as defined in the Apache-2.0
+license) under both licenses above, without additional terms or conditions.

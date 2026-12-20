@@ -1,0 +1,220 @@
+//! Version 5 of the private application protocol. Each message occupies one
+//! WireGuard data packet. Version the enum order and field order together.
+//! Variable-sized fields borrow the datagram until the handler returns.
+
+use anyhow::{Result, anyhow};
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::{
+    Delivery, LoginReply, SessionRequest,
+    transport::{Link, MAX_PAYLOAD},
+};
+
+pub type Id = [u8; 16];
+pub type Hash = [u8; 32];
+pub(crate) const VERSION: u8 = 5;
+pub(crate) const MAGIC: &[u8; 3] = &[b'S', b'G', VERSION];
+
+pub const MAX_INPUT: usize = 960;
+pub const MAX_COLS: u16 = 200;
+pub const MAX_ROWS: u16 = 80;
+
+/// A locator and a handover generation. Authorization also requires the
+/// exact approved WireGuard batch, checked independently on both sides.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Scope {
+    pub id: Id,
+    pub epoch: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum Msg<'a> {
+    Ping(Id),
+    Pong(Id),
+    Hello(Id, u16, u16, SessionRequest),
+    Challenge(Id, [u8; 32]),
+    Proof(Id, &'a [u8]),
+    Login(Id, LoginReply),
+    Input(Scope, u64, &'a [u8]),
+    Resize(Scope, u64, u16, u16),
+    Ack(Scope, u64),
+    Pull(Scope, Request),
+    Frame(Scope, #[serde(borrow)] Chunk<'a>),
+    Current(Scope),
+    Close(Scope),
+    /// Carry the last input sequence the PTY accepted in case its ACK was lost.
+    Closed(Scope, u64),
+    ProofPart(Id, u16, u8, &'a [u8]),
+    ProofAck(Id, u32),
+    Detach(Scope),
+    Detached(Scope),
+    // These IDs name handover attempts, never attachments.
+    MoveHello(Id),
+    MoveChallenge(Id, Hash),
+    MovePart(Id, u16, u8, &'a [u8]),
+    Moved(Id, Hash, u64),
+    Unavailable(Scope),
+    /// Only a live attachment can supply the final field. Borrow it for the
+    /// duration of this datagram instead of copying it into a receipt.
+    Welcome(Id, Id, u8, &'a [u8]),
+}
+
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Request {
+    /// Last completely reconstructed frame.
+    pub seen: u64,
+    /// Incomplete transfer and the first byte still missing, or both zero.
+    pub partial: u64,
+    pub offset: u32,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Chunk<'a> {
+    pub id: u64,
+    pub base: u64,
+    pub prefix: u32,
+    pub suffix: u32,
+    pub length: u32,
+    pub offset: u32,
+    pub bytes: &'a [u8],
+}
+
+impl Msg<'_> {
+    pub fn send(&self, link: &mut Link) -> Result<Option<Hash>> {
+        Ok(match self.transmit(link, None)? {
+            Delivery::Sent(hash) => Some(hash),
+            _ => None,
+        })
+    }
+
+    /// Send only if the outbound batch matches the authenticated request.
+    pub fn send_on(&self, link: &mut Link, binding: Hash) -> Result<Delivery> {
+        self.transmit(link, Some(binding))
+    }
+
+    fn transmit(&self, link: &mut Link, binding: Option<Hash>) -> Result<Delivery> {
+        let mut wire = Zeroizing::new([0; MAX_PAYLOAD]);
+        wire[..MAGIC.len()].copy_from_slice(MAGIC);
+        let body = postcard::to_slice(self, &mut wire[MAGIC.len()..])
+            .map_err(|e| anyhow!("encode ShellGuard message: {e}"))?;
+        let len = MAGIC.len() + body.len();
+        link.send_for(&wire[..len], binding)
+    }
+}
+
+pub fn parse(packet: &[u8]) -> Option<Msg<'_>> {
+    let body = packet.strip_prefix(MAGIC)?;
+    let (msg, trailing) = postcard::take_from_bytes(body).ok()?;
+    if matches!(&msg, Msg::Welcome(_, _, _, key) if key.len() != 32) {
+        return None;
+    }
+    trailing.is_empty().then_some(msg)
+}
+
+pub fn valid_size(cols: u16, rows: u16) -> bool {
+    (1..=MAX_COLS).contains(&cols) && (1..=MAX_ROWS).contains(&rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_selection_round_trips() {
+        let mut buf = [0; MAX_PAYLOAD];
+        for choice in [
+            SessionRequest::New(None),
+            SessionRequest::New(Some("build".parse().unwrap())),
+            SessionRequest::Resume(None),
+            SessionRequest::Resume(Some("build".parse().unwrap())),
+            SessionRequest::Resume(Some("2".parse().unwrap())),
+            SessionRequest::List,
+        ] {
+            let hello = Msg::Hello([3; 16], 80, 24, choice);
+            let bytes = postcard::to_slice(&hello, &mut buf).unwrap();
+            assert!(
+                matches!(postcard::from_bytes(bytes), Ok(Msg::Hello(_, 80, 24, decoded)) if decoded == choice)
+            );
+        }
+    }
+
+    #[test]
+    fn maximum_scope_and_counters_fit_a_single_session_datagram() {
+        let scope = Scope {
+            id: [255; 16],
+            epoch: u64::MAX,
+        };
+        let data = [0; MAX_INPUT];
+        let mut packet = [0; MAX_PAYLOAD];
+        for msg in [
+            Msg::Input(scope, u64::MAX, &data),
+            Msg::Frame(
+                scope,
+                Chunk {
+                    id: u64::MAX,
+                    base: u64::MAX,
+                    prefix: u32::MAX,
+                    suffix: u32::MAX,
+                    length: u32::MAX,
+                    offset: u32::MAX,
+                    bytes: &data,
+                },
+            ),
+        ] {
+            packet[..3].copy_from_slice(MAGIC);
+            let n = postcard::to_slice(&msg, &mut packet[3..]).unwrap().len();
+            assert!(
+                matches!(parse(&packet[..n+3]), Some(Msg::Input(s, ..) | Msg::Frame(s, ..)) if s == scope)
+            );
+        }
+    }
+
+    #[test]
+    fn reject_wrong_versions_and_trailing_bytes() {
+        let mut wire = [0; MAX_PAYLOAD];
+        wire[..3].copy_from_slice(MAGIC);
+        let len = 3 + postcard::to_slice(&Msg::Proof([0; 16], &[3; 1050]), &mut wire[3..])
+            .unwrap()
+            .len();
+        assert!(matches!(parse(&wire[..len]), Some(Msg::Proof(..))));
+        assert!(parse(&wire[..len - 1]).is_none());
+        assert!(parse(&wire[..len + 1]).is_none());
+        for version in [3, 4, 6] {
+            wire[2] = version;
+            assert!(parse(&wire[..len]).is_none());
+        }
+    }
+
+    #[test]
+    fn login_results_without_an_attachment_round_trip() {
+        let mut wire = [0; MAX_PAYLOAD];
+        wire[..3].copy_from_slice(MAGIC);
+        for result in [
+            LoginReply::Sessions(Default::default()),
+            LoginReply::Denied,
+            LoginReply::Full,
+            LoginReply::Unavailable,
+            LoginReply::Exists,
+            LoginReply::Busy,
+        ] {
+            let msg = Msg::Login([1; 16], result);
+            let len = 3 + postcard::to_slice(&msg, &mut wire[3..]).unwrap().len();
+            assert!(matches!(parse(&wire[..len]), Some(Msg::Login(_, reply)) if reply == result));
+        }
+    }
+
+    #[test]
+    fn welcome_needs_a_full_key_on_the_wire() {
+        let mut wire = [0; MAX_PAYLOAD];
+        wire[..3].copy_from_slice(MAGIC);
+        for size in [0, 31, 32, 33] {
+            let msg = Msg::Welcome([1; 16], [2; 16], 3, &[0; 33][..size]);
+            let len = 3 + postcard::to_slice(&msg, &mut wire[3..]).unwrap().len();
+            assert_eq!(
+                matches!(parse(&wire[..len]), Some(Msg::Welcome(_, _, 3, _))),
+                size == 32
+            );
+        }
+    }
+}

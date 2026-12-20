@@ -1,0 +1,410 @@
+//! A PTY and its authoritative screen, owned by the logged-in Unix user.
+//!
+//! As in Mosh (Winstein and Balakrishnan, USENIX ATC 2012, sections 2 and 3),
+//! every output byte updates a local terminal emulator. The network can skip
+//! any number of repaints without losing the effects of earlier escape codes.
+
+use crate::worker::Worker;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::num::NonZeroU16;
+use std::os::fd::AsRawFd;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
+use nix::unistd::{Uid, User};
+use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
+
+const DRAIN_BUDGET: Duration = Duration::from_millis(2);
+
+/// Never use a partially updated screen after an unwinding panic. Discard
+/// the parser and let the session owner close the PTY on the resulting error.
+/// This boundary requires unwinding and cannot contain process aborts.
+struct Emulator(Option<vt100::Parser>);
+
+impl Emulator {
+    fn new(rows: NonZeroU16, cols: NonZeroU16) -> Result<Self> {
+        catch_unwind(|| Self(Some(vt100::Parser::new(rows, cols, 0))))
+            .map_err(|_| anyhow::anyhow!("terminal emulator initialization failed"))
+    }
+
+    fn with<T>(&mut self, op: impl FnOnce(&mut vt100::Parser) -> T) -> Result<T> {
+        let parser = self.0.as_mut().context("terminal emulator unavailable")?;
+        // The parser and its pending input both belong to this PTY. After
+        // an unwind neither will be used again. Keep the payload out of
+        // the returned error. The process panic hook still runs first.
+        match catch_unwind(AssertUnwindSafe(|| op(parser))) {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                self.0 = None;
+                bail!("terminal emulator failed");
+            }
+        }
+    }
+}
+
+pub struct Terminal {
+    worker: Worker,
+    reader: BufReader<File>,
+    written: usize,
+    emulator: Emulator,
+}
+
+impl Terminal {
+    pub fn spawn(cols: u16, rows: u16) -> Result<Self> {
+        let uid = Uid::effective();
+        ensure!(
+            !uid.is_root() && Uid::current() == uid,
+            "expected an unprivileged user"
+        );
+        let user = User::from_uid(uid)?.context("no local account for this UID")?;
+
+        // Only the local account chooses the shell and its environment. In
+        // particular, keep inherited service credentials out of the child.
+        let shell = std::env::var_os("SHELL")
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| user.shell.into_os_string());
+        let home = std::env::var_os("HOME")
+            .filter(|path| !path.is_empty())
+            .unwrap_or_else(|| user.dir.into_os_string());
+        let mut cmd = Worker::command()?;
+        cmd.arg("--interactive").current_dir(&home);
+        cmd.env("SHELL", &shell);
+        cmd.env("USER", &user.name);
+        cmd.env("LOGNAME", &user.name);
+        cmd.env("HOME", home);
+        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        cmd.env("TERM", "xterm-256color");
+        for key in ["LANG", "LC_CTYPE"] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        Self::start(cols, rows, cmd)
+    }
+
+    fn start(cols: u16, rows: u16, cmd: Command) -> Result<Self> {
+        let (cols, rows) = dimensions(cols, rows)?;
+        let emulator = Emulator::new(rows, cols)?;
+        let pair = nix::pty::openpty(None, None)?;
+        for fd in [&pair.master, &pair.slave] {
+            rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
+        }
+        let master = File::from(pair.master);
+        tcsetwinsize(&master, size(cols, rows))?;
+        let flags = OFlag::from_bits_retain(fcntl(master.as_raw_fd(), FcntlArg::F_GETFL)?);
+        fcntl(
+            master.as_raw_fd(),
+            FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
+        )?;
+        let worker = Worker::start(cmd, pair.slave)?;
+
+        Ok(Self {
+            worker,
+            reader: BufReader::with_capacity(1024, master),
+            written: 0,
+            emulator,
+        })
+    }
+
+    /// Retry the same ordered input record until this returns true. A short
+    /// write commits a prefix, so replaying that prefix would duplicate keys.
+    pub fn input(&mut self, bytes: &[u8]) -> Result<bool> {
+        let suffix = bytes
+            .get(self.written..)
+            .context("input record changed during retry")?;
+        if !suffix.is_empty() {
+            match self.reader.get_mut().write(suffix) {
+                Ok(0) => bail!("PTY stopped accepting input"),
+                Ok(n) => self.written += n,
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    return Ok(false);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if self.written < bytes.len() {
+            return Ok(false);
+        }
+        self.written = 0;
+        Ok(true)
+    }
+
+    /// Discard a retired attachment's write cursor. Bytes already written
+    /// to the PTY cannot be recalled. A rekey keeps the same cursor.
+    pub fn discard_input(&mut self) {
+        self.written = 0;
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
+        let (cols, rows) = dimensions(cols, rows)?;
+        tcsetwinsize(self.reader.get_ref(), size(cols, rows))?;
+        self.emulator.with(|parser| parser.set_size(rows, cols))
+    }
+
+    /// With job control, a foreground pipeline gets the terminal until
+    /// the shell takes it back. Background jobs and builtins are invisible.
+    pub fn shell_in_foreground(&self) -> Option<bool> {
+        let group = tcgetpgrp(self.reader.get_ref()).ok()?.as_raw_pid();
+        Some(self.worker.owns_group(group.try_into().ok()?))
+    }
+
+    pub fn snapshot(&mut self) -> Result<Vec<u8>> {
+        self.emulator.with(|parser| render(parser.screen()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_parser(&mut self) -> Result<()> {
+        self.emulator.with(|_| panic!("synthetic terminal failure"))
+    }
+
+    /// Poll even while disconnected. Limit each turn so a continuously
+    /// readable PTY cannot monopolize the loop that also delivers Ctrl-C.
+    pub fn exited(&mut self) -> Result<bool> {
+        // Check for exit *before* reading. If the child exits during a read,
+        // one more turn will collect its last output before we report exit.
+        let exited = self.worker.exited()?;
+        let start = Instant::now();
+        let drained = self
+            .emulator
+            .with(|parser| drain(parser, &mut self.reader, || start.elapsed() >= DRAIN_BUDGET))??;
+        Ok(exited && drained)
+    }
+}
+
+/// Return true after draining the output currently available. A single byte
+/// can finish a costly terminal command, so check elapsed time after each
+/// byte. One parser operation can still overrun this cooperative budget.
+fn drain(
+    parser: &mut vt100::Parser,
+    reader: &mut impl BufRead,
+    mut should_yield: impl FnMut() -> bool,
+) -> io::Result<bool> {
+    loop {
+        let bytes = match reader.fill_buf() {
+            Ok([]) => return Ok(true),
+            Ok(bytes) => bytes,
+            // Linux reports a closed slave as EIO on the master.
+            Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(true),
+            Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let len = bytes.len();
+        for (index, byte) in bytes.iter().enumerate() {
+            parser.process(std::slice::from_ref(byte));
+            if should_yield() {
+                // Leave the exact unread suffix buffered for the next turn.
+                reader.consume(index + 1);
+                return Ok(false);
+            }
+        }
+        reader.consume(len);
+    }
+}
+
+fn dimensions(cols: u16, rows: u16) -> Result<(NonZeroU16, NonZeroU16)> {
+    ensure!(
+        shellguard_protocol::valid_size(cols, rows),
+        "invalid terminal dimensions"
+    );
+    Ok((cols.try_into()?, rows.try_into()?))
+}
+
+fn size(cols: NonZeroU16, rows: NonZeroU16) -> Winsize {
+    Winsize {
+        ws_col: cols.get(),
+        ws_row: rows.get(),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    }
+}
+
+fn render(screen: &vt100::Screen) -> Vec<u8> {
+    // Repaint cells, attributes, and cursor from scratch. Explicitly set the
+    // input modes we support on *every* frame in case a transition was lost.
+    // Do not forward raw PTY strings such as clipboard or title requests.
+    let mut frame = screen.contents_formatted();
+    frame.push_str(if screen.application_keypad() {
+        "\x1b="
+    } else {
+        "\x1b>"
+    });
+    frame.push_str(if screen.application_cursor() {
+        "\x1b[?1h"
+    } else {
+        "\x1b[?1l"
+    });
+    frame.push_str(if screen.bracketed_paste() {
+        "\x1b[?2004h"
+    } else {
+        "\x1b[?2004l"
+    });
+    frame.into_bytes()
+}
+
+#[cfg(test)]
+pub(crate) fn test_terminal(program: &str, args: &[&str]) -> Result<Terminal> {
+    let mut cmd = Worker::command()?;
+    match args {
+        ["-i"] => {
+            cmd.arg("--interactive");
+        }
+        [] => {}
+        _ => bail!("unexpected test shell options"),
+    }
+    cmd.env("HOME", "/");
+    cmd.env("SHELL", program);
+    cmd.env("PATH", "/usr/bin:/bin");
+    Terminal::start(80, 24, cmd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_shell_launch_does_not_create_a_terminal() {
+        assert!(test_terminal("/dev/null", &["-i"]).is_err());
+    }
+
+    #[test]
+    fn a_new_attachments_first_record_starts_at_byte_zero() -> Result<()> {
+        let mut term = test_terminal("/bin/sh", &[])?;
+        // Model a short write on the retired attachment. The first record
+        // of the replacement can be shorter than the old prefix.
+        term.written = 4;
+        term.discard_input();
+        assert!(term.input(b"x")?);
+        Ok(())
+    }
+
+    #[test]
+    fn unicode_width_changes_survive_scroll_and_repaint() -> Result<()> {
+        // A variation selector can make an already displayed glyph two
+        // cells wide. Exercise the pinned vt100 fix through the same byte
+        // drain and snapshot operations that drive a real ShellGuard PTY.
+        for (cols, rows) in [(1, 2), (80, 24)] {
+            let (cols, rows) = dimensions(cols, rows)?;
+            let mut emulator = Emulator::new(rows, cols)?;
+            let line = format!(
+                "{}\u{2764}\u{fe0f}",
+                "x".repeat(usize::from(cols.get()) - 1)
+            );
+            let data = format!("{}{}\r\nz", "\r\n".repeat(usize::from(rows.get())), line);
+            let mut reader = BufReader::with_capacity(3, data.as_bytes());
+            emulator.with(|parser| drain(parser, &mut reader, || false))??;
+            let snapshot = emulator.with(|parser| render(parser.screen()))?;
+            assert!(snapshot.contains(&b'z'));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn yielding_after_each_byte_preserves_text_and_terminal_state() -> Result<()> {
+        let data = "first\r\n\x1b[31m\u{754c}\x1b[0m\x1b[3;5Hdone".as_bytes();
+        let mut expected = vt100::Parser::default();
+        expected.process(data);
+        let mut actual = vt100::Parser::default();
+        let mut reader = BufReader::with_capacity(7, data);
+        for _ in data {
+            assert!(!drain(&mut actual, &mut reader, || true)?);
+        }
+        assert!(drain(&mut actual, &mut reader, || unreachable!())?);
+        assert_eq!(
+            actual.screen().state_formatted(),
+            expected.screen().state_formatted()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parser_failure_permanently_retires_the_affected_terminal() -> Result<()> {
+        let mut term = test_terminal("/bin/sh", &[])?;
+        assert!(term.fail_parser().is_err());
+        assert!(term.exited().is_err());
+        assert!(term.snapshot().is_err());
+        assert!(term.resize(96, 32).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn latest_frame_restores_a_stale_screen_without_history() {
+        let mut server = vt100::Parser::default();
+        let mut client = vt100::Parser::default();
+        client.process(b"stale\x1b[22;60Htext\x1b[?1h\x1b[?25l");
+        server.process(&b"obsolete\r\n".repeat(4096));
+        server.process(b"\x1b]52;c;YWJj\x07\x1b[2J\x1b[H\x1b[31mready\x1b[?2004h");
+        let frame = render(server.screen());
+        assert!(frame.len() < 128);
+        assert!(!frame.windows(2).any(|w| w == b"\x1b]"));
+        client.process(&frame);
+        assert_eq!(client.screen().contents(), "ready");
+        assert_eq!(
+            client.screen().state_formatted(),
+            server.screen().state_formatted()
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn foreground_group_follows_a_silent_job() -> Result<()> {
+        let mut term = test_terminal("/bin/sh", &["-i"])?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let await_group = |term: &mut Terminal, shell| -> Result<()> {
+            while term.shell_in_foreground() != Some(shell) {
+                ensure!(
+                    Instant::now() < deadline && !term.exited()?,
+                    "foreground group did not change"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok(())
+        };
+        await_group(&mut term, true)?;
+        assert!(term.input(b"sleep 10\r")?);
+        await_group(&mut term, false)?;
+        assert!(term.input(b"\x03")?);
+        await_group(&mut term, true)?;
+        Ok(())
+    }
+
+    #[test]
+    fn ctrl_c_interrupts_a_continuously_writing_pty() -> Result<()> {
+        let mut term = test_terminal("yes", &[])?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut interrupted = false;
+        while !term.exited()? {
+            ensure!(Instant::now() < deadline, "PTY did not respond to Ctrl-C");
+            if !interrupted && term.snapshot()?.contains(&b'y') {
+                interrupted = term.input(b"\x03")?;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(interrupted);
+        Ok(())
+    }
+
+    #[test]
+    fn pty_resize_and_last_output_survive_exit() -> Result<()> {
+        let mut term = test_terminal("/bin/sh", &[])?;
+        term.resize(96, 32)?;
+        // An interactive shell can print "exit" on shutdown. Replace it with
+        // a noninteractive shell so the last bytes on the PTY are exactly "done".
+        assert!(
+            term.input(b"printf '\\033[2J\\033[H'; exec /bin/sh -c 'stty size; printf done'\r")?
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !term.exited()? {
+            ensure!(Instant::now() < deadline, "PTY did not exit");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let mut client = vt100::Parser::default();
+        client.process(&term.snapshot()?);
+        assert_eq!(client.screen().contents(), "32 96\ndone");
+        Ok(())
+    }
+}
