@@ -265,7 +265,7 @@ fn supervise(control: &File, child: &mut Child, end: Duration) -> Result<Exit> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use nix::{
         sys::{
@@ -290,11 +290,27 @@ mod tests {
         )
     }
 
-    fn expect_eof(mut reader: File) -> Result<()> {
+    pub(crate) fn expect_eof(mut reader: File) -> Result<()> {
         let mut fds = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
         ensure!(poll(&mut fds, 2_000u16)? > 0, "command outlived its worker");
         assert_eq!(reader.read(&mut [0])?, 0);
         Ok(())
+    }
+
+    // Wait for confirmation so teardown cannot race ahead of SIGSTOP.
+    pub(crate) fn stop_worker(pipes: &Pipes) -> Result<()> {
+        let pid = pipes.worker.pid();
+        kill(pid, Signal::SIGSTOP)?;
+        let start = Instant::now();
+        loop {
+            match waitpid(pid, Some(WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG))? {
+                WaitStatus::Stopped(_, Signal::SIGSTOP) => return Ok(()),
+                WaitStatus::StillAlive if start.elapsed() < Duration::from_secs(2) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                state => anyhow::bail!("worker failed to stop: {state:?}"),
+            }
+        }
     }
 
     #[test]
@@ -304,19 +320,8 @@ mod tests {
         }
         let reaper = worker::Reaper::default();
         let mut pipes = command(&reaper)?;
-        let pid = pipes.worker.pid();
         let stdout = pipes.stdout.take().unwrap();
-        kill(pid, Signal::SIGSTOP)?;
-        let start = Instant::now();
-        loop {
-            match waitpid(pid, Some(WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG))? {
-                WaitStatus::Stopped(_, Signal::SIGSTOP) => break,
-                WaitStatus::StillAlive if start.elapsed() < Duration::from_secs(2) => {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                state => anyhow::bail!("worker failed to stop: {state:?}"),
-            }
-        }
+        stop_worker(&pipes)?;
         drop(pipes);
         // Do not poll the reaper. Escalation must not hide a failed wakeup.
         expect_eof(stdout)
