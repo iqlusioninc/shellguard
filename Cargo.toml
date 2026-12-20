@@ -21,7 +21,7 @@ clap = { version = "4", features = ["derive", "env"] }
 crossterm = { version = "0.29", default-features = false }
 ctutils = "0.4"
 hmac = { version = "0.13", default-features = false, features = ["zeroize"] }
-nix = { version = "0.28", features = ["user"] }
+nix = { version = "0.32", features = ["user"] }
 portable-pty = "0.9"
 postcard = { version = "1", default-features = false }
 rand = "0.10"
