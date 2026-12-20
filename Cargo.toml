@@ -9,10 +9,9 @@ members = [
 [workspace.package]
 edition = "2024"
 rust-version = "1.91"
-publish = false
 
 [workspace.dependencies]
-shellguard-protocol = { version = "0.0.0", path = "shellguard-protocol" }
+shellguard-protocol = { version = "0.0.1", path = "shellguard-protocol" }
 
 anyhow = "1"
 base64ct = { version = "1", features = ["alloc"] }
@@ -31,7 +30,7 @@ serde = { version = "1", features = ["derive"] }
 ssh-key = { version = "0.7.1", default-features = false, features = ["std", "mldsa-standalone", "mldsa44-ed25519", "mldsa87-p384"] }
 tempfile = "3"
 # PR 56 fixes widening cells while a bottom-row wrap scrolls the screen.
-vt100 = { git = "https://github.com/doy/vt100-rust.git", rev = "0f5c1da682a353255a25576e63a4721f5985e543", default-features = false }
+vt100 = { version = "0.18.1", git = "https://github.com/doy/vt100-rust.git", rev = "0f5c1da682a353255a25576e63a4721f5985e543", default-features = false }
 zeroize = "1"
 
 [workspace.lints.rust]

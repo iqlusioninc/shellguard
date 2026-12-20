@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "sgd"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1116,7 +1116,7 @@ checksum = "dc6fe69c597f9c37bfeeeeeb33da3530379845f10be461a66d16d03eca2ded77"
 
 [[package]]
 name = "shellguard"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64ct",
@@ -1133,7 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "shellguard-protocol"
-version = "0.0.0"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64ct",

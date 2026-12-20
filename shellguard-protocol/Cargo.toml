@@ -1,10 +1,11 @@
 [package]
 name = "shellguard-protocol"
-version = "0.0.0"
+version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
 description = "ShellGuard transport, authentication, and terminal synchronization"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/iqlusioninc/shellguard"
 
 [features]
 # Enabled by the client's dev-dependency for live loopback fault injection.

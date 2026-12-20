@@ -1,10 +1,11 @@
 [package]
 name = "sgd"
-version = "0.0.0"
+version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
-publish.workspace = true
 description = "Unprivileged ShellGuard terminal server"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/iqlusioninc/shellguard"
 
 [[bin]]
 name = "sgd"
