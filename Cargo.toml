@@ -12,7 +12,7 @@ rust-version = "1.91"
 publish = false
 
 [workspace.dependencies]
-shellguard-protocol = { version = "0.0.0", path = "shellguard-protocol" }
+shellguard-protocol = { version = "0.0.1", path = "shellguard-protocol" }
 
 anyhow = "1"
 base64ct = { version = "1", features = ["alloc"] }
