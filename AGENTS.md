@@ -21,6 +21,9 @@
 - Keep the client in `shellguard` (binary `sg`) and the unprivileged server in
   `sgd` (binary `sgd`). Keep sanstun and the common protocol in
   `shellguard-protocol`. Only the server creates login PTYs.
+- Read [PROTOCOL.md](PROTOCOL.md) before changing the wire format or session
+  state machines. Update the specification and its test vectors alongside
+  changes to encodings, authentication, delivery, or recovery.
 - Keep the r4 delegated-signature reference and this r5 MAC candidate
   separate. Each build accepts one wire version. Preserve the same grant
   checks, epoch transitions, retransmission rules, and recovery tests
@@ -86,9 +89,9 @@ distinguishes fixes in this tree from proposed deployment requirements.
   both outcomes of an uncertain move followed by another rekey. Check
   the PTY witness and new screen as well as the epoch and ACK. Use unit
   tests with synthetic keys and bindings to check mismatches.
-- Give each successful `New` or `Resume` an independent random handover
-  secret. Issue none for `List`. The ID and handshake hash are public
-  context. Never derive the secret from them or reuse a tunnel key.
+- Give each successful `New`, `Resume`, `Exec`, or `Recover` an independent
+  random handover secret. Issue none for `List`. The ID and handshake hash
+  are public context. Never derive the secret from them or reuse a tunnel key.
   Verify the full HMAC-BLAKE2s tag over the versioned, domain-separated
   claim, attempt, challenge, and locally observed target. Reject split
   handover proofs. Keep login fragmentation independent.
