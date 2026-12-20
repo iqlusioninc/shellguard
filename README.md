@@ -15,9 +15,24 @@ preserves each byte until the client acknowledges writing it.
 
 ShellGuard pairs one WireGuard peer with one unprivileged Unix account.
 **Only use disposable keys, a dedicated test CA, and an isolated test account.**
-The shell runs under the daemon's UID and can read its keys. Certificate
-expiry ends live access. The job can survive for a fresh login. There is no
-privileged monitor, revocation service, or process-tree supervisor.
+By default the shell shares the daemon's UID and can read its keys. Certificate
+expiry ends live access. The job can survive for a fresh login. The default
+mode has no revocation service or process-tree supervisor.
+
+Linux jobs run with `no_new_privs` by default. This prevents ordinary
+setuid `sudo` and file capability elevation through exec. An administrator
+may start `sgd --no-new-privs=false` to leave that bit unset. A manager
+that already set it makes this opt-out fail at startup. With `sgd privsep` set
+the same job policy on the listener and worker. The listener and timer
+remain restricted. The client cannot choose this policy. An elevated process
+can survive detach and accept input on resume. Use a separate account
+for administrative access.
+
+On Linux, [`sgd privsep`](PRIVSEP.md#linux-privsep) opts into privilege
+separation. A service manager provisions a listener, deadline monitor
+and single-use worker under three distinct UIDs per account. The listener
+still controls the job. The [disposable VM test](sgd/tests/privsep.md)
+shows the required service wiring. There is no fallback to ordinary mode.
 
 Start with [the design](DESIGN.md) for trust boundaries and deployment
 requirements. [The engineering notebook](NOTES.md) explains how we arrived at
@@ -239,16 +254,21 @@ Use `sg alice@host -- sh -c 'cd project && cargo test'` for shell syntax.
   bytes on stderr. Stdout contains only program output.
 - `sg` waits for both output streams and returns the remote exit code.
   A signal maps to 128 plus its number. A deadline returns 124, launch
-  failure returns 127, and connection or I/O failure returns 255. Programs
-  can also return those codes. Check both sides of a pipeline.
+  failure returns 127, and connection or I/O failure returns 255. A lost
+  worker startup reply leaves execution uncertain and returns 255. Programs
+  can also return those codes. Never infer that a retry is safe from an
+  exit code alone. Check both sides of a pipeline.
 - Use `--timeout SECONDS` for a shorter server deadline. The default and
-  maximum are 86400 seconds, including argument transfer. A dedicated
-  worker watches the deadline independently of interactive shells. Ctrl-C
-  or a broken local output pipe requests cancellation. A disconnect can
-  prevent delivery. On Linux the direct command normally receives
-  `SIGKILL` if its worker dies. A program can clear this setting. Other
-  Unix hosts lack this fallback. Descendants can survive, and a timeout
-  cannot undo side effects or establish that a retry is safe.
+  maximum are 86400 seconds, including argument transfer. With `sgd privsep`
+  the full timeout must fit the monitor's remaining lifetime. Refusing
+  an overlong timeout leaves the worker free for a shorter request such as
+  `sg HOST --timeout 30 -- true`. A dedicated worker watches the deadline
+  independently of interactive shells. Ctrl-C or a broken local output
+  pipe requests cancellation. A disconnect can prevent delivery. On Linux
+  the direct command normally receives `SIGKILL` if its worker dies. A
+  program can clear this setting. Other Unix hosts lack this fallback.
+  Descendants can survive, and a timeout cannot undo side effects or
+  establish that a retry is safe.
 
 ### Collect a command after a disconnect
 
@@ -275,8 +295,12 @@ omitted offset starts at the first unacknowledged byte, which can repeat
 bytes written just before a disconnect. An offset outside the retained
 window fails. Automatic rekey within one client requires no offsets.
 
-Each listener supports one command at a time. Existing PTYs must be
-detached. They keep running, and `sg sessions` lists only those shells.
+Each listener supports one command at a time. In ordinary mode existing
+PTYs must be detached. They keep running, and `sg sessions` lists only
+those shells. With [Linux privsep](PRIVSEP.md#linux-privsep), a listener
+can launch one shell **or** one command in its lifetime. Detach
+leaves the slot occupied. Resume and recovery reuse the existing job.
+
 An incomplete argument transfer expires after 15 seconds without contact.
 The server retains a launched job in memory until final acknowledgment,
 cancellation, or five minutes without contact. It exits once the last
@@ -286,13 +310,15 @@ side effects.
 
 ## Detach, resume, and expiry
 
-A listener keeps up to four shells for its Unix account and paired peer.
+An ordinary listener keeps up to four shells for its Unix account and
+paired peer. A privsep listener can retain just one.
 The client prints a shell number on each login. Press Ctrl-] by itself to
 detach when input is acknowledged. The client retries a lost detach receipt.
 If detach is unconfirmed, run `sg sessions HOST` to check whether the job
 survived before starting another one.
-Use `exit` to close the shell. A fifth creation request fails without
-evicting a job. Numbers can be reused after the corresponding shell exits.
+Use `exit` to close the shell. In ordinary mode a fifth creation request
+fails without evicting a job. Numbers can be reused after the corresponding
+shell exits. This two-shell example uses ordinary mode.
 
 ```sh
 sg -S build alice@host       # Start a job and press Ctrl-] to detach.
@@ -501,7 +527,7 @@ fixed timers. It has no local echo prediction or Mosh wire compatibility.
   and blocked writes can prevent restoration.
 - The server retires the affected PTY on an unwinding emulator panic.
   The parser budget is cooperative.
-  A single slow operation can overrun it. The same-UID worker confirms
+  A single slow operation can overrun it. The worker confirms
   shell startup. The emulator and PTY master still live in the listener.
 - Before deployment, give the network service its own UID, put a fixed-account
   launcher under a supervisor, specify live-access and job policies, and

@@ -1,7 +1,7 @@
 //! Linux command handoff. Run setup in a fresh single-threaded copy of sgd.
 //! Its PID becomes the command PID. The private socket never reaches user code.
 
-use super::{HEADER, Request, cancelled, monotonic, recv_pipes, send_pipes};
+use super::{HEADER, Request, Startup, cancelled, now, recv_pipes, send_pipes};
 use crate::{handshake::Validity, worker};
 use anyhow::{Context, Result, ensure};
 use nix::{errno::Errno, unistd::execv};
@@ -13,8 +13,7 @@ use rustix::{
 use std::{
     env,
     ffi::{CString, OsStr},
-    fs::File,
-    io::{self, Read, Write},
+    io::{Read, Write},
     os::{
         fd::{AsFd, OwnedFd},
         unix::{ffi::OsStrExt, net::UnixStream},
@@ -28,15 +27,15 @@ use zeroize::Zeroizing;
 const READY: u8 = 2;
 const EXEC: u8 = 3;
 const FAILED: u8 = 4;
+const PIPES: u8 = 5;
 
 pub(super) fn command() -> Result<(Command, UnixStream)> {
     let (launch, peer) = UnixStream::pair()?;
     let timeout = Some(Duration::from_secs(2));
     launch.set_read_timeout(timeout)?;
     launch.set_write_timeout(timeout)?;
-    let mut cmd = Command::new(worker::executable()?);
-    cmd.arg("pipe-exec")
-        .stdin(OwnedFd::from(peer))
+    let mut cmd = worker::reexec("pipe-exec")?;
+    cmd.stdin(OwnedFd::from(peer))
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     Ok((cmd, launch))
@@ -44,23 +43,33 @@ pub(super) fn command() -> Result<(Command, UnixStream)> {
 
 pub(super) fn start(
     mut launch: UnixStream,
-    control: &File,
+    control: &impl AsFd,
     header: &[u8; HEADER],
     argv: &[u8],
-) -> Result<[OwnedFd; 3]> {
+    pipes: [OwnedFd; 3],
+) -> Result<Startup<()>> {
     launch.write_all(header)?;
     launch.write_all(argv)?;
-    let pipes = recv_pipes(&launch, READY)?;
+    send_pipes(&launch, PIPES, pipes.each_ref().map(AsFd::as_fd))?;
+    drop(pipes);
+    let mut ready = [0];
+    launch.read_exact(&mut ready)?;
+    ensure!(ready == [READY], "command setup failed");
     // Do not commit a pending launch if the listener closed during setup.
     ensure!(!cancelled(control, 0)?, "cancelled command");
     launch.write_all(&[EXEC])?;
-    // The child retains only a close-on-exec copy of this socket. Reject
-    // early EOF, a missing descriptor, and any explicit exec failure.
-    ensure!(
-        retry_on_intr(|| read(&launch, &mut [0]))? == 0,
-        "exec command"
-    );
-    Ok(pipes)
+    // Only the helper's explicit refusal after EXEC establishes failure.
+    // On exec its last copy closes. EOF before READY is an error above.
+    let mut reply = [0];
+    let n = retry_on_intr(|| read(&launch, &mut reply))?;
+    match &reply[..n] {
+        [] => Ok(Startup::Started(())),
+        [FAILED] => {
+            super::check_failure_end(&launch)?;
+            Ok(Startup::Failed)
+        }
+        _ => anyhow::bail!("invalid exec reply"),
+    }
 }
 
 pub fn exec() -> Result<()> {
@@ -88,17 +97,13 @@ pub fn exec() -> Result<()> {
     // default on exec just as it does for the worker's SIGCHLD handler.
     static PIPE: AtomicBool = AtomicBool::new(false);
     signal_hook::flag::register(nix::libc::SIGPIPE, &PIPE)?;
-    let (input, stdin) = io::pipe()?;
-    let (stdout, output) = io::pipe()?;
-    let (stderr, errors) = io::pipe()?;
+    let Startup::Started([input, output, errors]) = recv_pipes(&launch, PIPES)? else {
+        anyhow::bail!("missing child pipes");
+    };
     stdio::dup2_stdin(input)?;
     stdio::dup2_stdout(output)?;
     stdio::dup2_stderr(errors)?;
-    send_pipes(
-        &launch,
-        READY,
-        [stdin.as_fd(), stdout.as_fd(), stderr.as_fd()],
-    )?;
+    launch.write_all(&[READY])?;
     let mut decision = [0];
     launch.read_exact(&mut decision)?;
     ensure!(decision == [EXEC], "command launch cancelled");
@@ -112,7 +117,7 @@ pub fn exec() -> Result<()> {
 fn run(args: &[CString], grant: Validity, end: Duration) -> Result<()> {
     let program = args.first().context("empty command")?;
     let check = || -> Result<()> {
-        ensure!(grant.live() && monotonic()? < end, "expired command");
+        ensure!(grant.live() && now()? < end, "expired command");
         Ok(())
     };
     // execvp may interpret an unrecognized executable with /bin/sh.
@@ -158,10 +163,14 @@ mod tests {
             let (spec, argv) =
                 pipe::Command::encode("gate".parse().unwrap(), &["true".into()], 60)?;
             let mut header = [0; HEADER];
-            postcard::to_slice(&(spec, validity, monotonic()? + budget), &mut header)?;
+            postcard::to_slice(&(spec, validity, now()? + budget), &mut header)?;
             launch.write_all(&header)?;
             launch.write_all(&argv)?;
-            let _pipes = recv_pipes(&launch, READY)?;
+            let (ends, _pipes) = crate::pipe_worker::pipe_pairs()?;
+            send_pipes(&launch, PIPES, ends.each_ref().map(AsFd::as_fd))?;
+            let mut ready = [0];
+            launch.read_exact(&mut ready)?;
+            assert_eq!(ready, [READY]);
             if commit {
                 launch.write_all(&[EXEC])?;
                 let mut reply = [0];

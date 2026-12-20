@@ -1,7 +1,8 @@
 //! Run one command in a new session without a controlling terminal.
 //!
 //! The listener sends the signed command description and original limits
-//! over a private socket. Only a successful spawn returns three pipe ends.
+//! over a private socket. In privsep mode only the listener creates pipes.
+//! The fixed-UID slot receives the child ends and returns status only.
 //! The worker then watches for cancellation and enforces the deadline even
 //! while the listener is busy. Neither control record passes through a pipe.
 
@@ -23,7 +24,7 @@ use rustix::{
         RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
         SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
     },
-    time::{ClockId, clock_gettime},
+    time::{DynamicClockId, clock_gettime_dynamic},
 };
 use shellguard_protocol::pipe::{self, Exit};
 use std::{
@@ -36,7 +37,7 @@ use std::{
         unix::process::{CommandExt, ExitStatusExt},
     },
     process::{Child, Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use zeroize::Zeroizing;
 
@@ -46,14 +47,63 @@ use zeroize::Zeroizing;
 type Request = (pipe::Command, Range<u64>, Duration);
 const HEADER: usize = 128;
 const STARTED: u8 = 1;
+// Keep this outside the set of exit record tags.
+const LAUNCH_FAILED: u8 = b'F';
 const RESULT: usize = 2;
 
-fn monotonic() -> Result<Duration> {
-    Ok(clock_gettime(ClockId::Monotonic).try_into()?)
+/// A worker must explicitly report a failed launch. A transport error
+/// leaves the outcome uncertain and travels separately as `Err`.
+pub(crate) enum Startup<T> {
+    Started(T),
+    Failed,
+}
+
+/// All participants use the same clock and time namespace from reservation
+/// through exec and supervision. On Linux, suspend consumes the budget too.
+pub(crate) fn now() -> Result<Duration> {
+    #[cfg(target_os = "linux")]
+    let clock = DynamicClockId::Boottime;
+    #[cfg(not(target_os = "linux"))]
+    let clock = DynamicClockId::Known(rustix::time::ClockId::Monotonic);
+    Ok(clock_gettime_dynamic(clock)?.try_into()?)
+}
+
+enum Worker {
+    Local(worker::Process),
+    #[cfg(target_os = "linux")]
+    Slot(crate::slot::Slot),
+}
+
+#[cfg(test)]
+impl Worker {
+    fn pid(&self) -> Pid {
+        match self {
+            Self::Local(worker) => worker.pid(),
+            #[cfg(target_os = "linux")]
+            Self::Slot(_) => panic!("only local worker tests own a PID"),
+        }
+    }
+}
+
+/// Distinct child and service pipe ends in stdin, stdout, stderr order.
+#[cfg(target_os = "linux")]
+fn pipe_pairs() -> std::io::Result<([OwnedFd; 3], [OwnedFd; 3])> {
+    let (input, stdin) = std::io::pipe()?;
+    let (stdout, output) = std::io::pipe()?;
+    let (stderr, errors) = std::io::pipe()?;
+    Ok((
+        [input.into(), output.into(), errors.into()],
+        [stdin.into(), stdout.into(), stderr.into()],
+    ))
+}
+
+fn service_end(fd: OwnedFd) -> Result<Option<File>> {
+    fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
+    Ok(Some(File::from(fd)))
 }
 
 pub struct Pipes {
-    worker: worker::Process,
+    worker: Worker,
     pub stdin: Option<File>,
     pub stdout: Option<File>,
     pub stderr: Option<File>,
@@ -65,48 +115,67 @@ impl Pipes {
         spec: pipe::Command,
         argv: &[u8],
         grant: &Validity,
-        deadline: Instant,
-    ) -> Result<Self> {
-        let mut cmd = Command::new(worker::executable()?);
-        cmd.arg("pipe-worker")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        deadline: Duration,
+    ) -> Result<Startup<Self>> {
+        #[cfg(target_os = "linux")]
+        if reaper.split() {
+            let _ = spec.decode(argv)?;
+            let (child, [stdin, stdout, stderr]) = pipe_pairs()?;
+            // Complete all fallible FD setup before the one-use dispatch.
+            let stdin = service_end(stdin)?;
+            let stdout = service_end(stdout)?;
+            let stderr = service_end(stderr)?;
+            ensure!(grant.live() && now()? < deadline, "expired command grant");
+            let Startup::Started(slot) = reaper
+                .take_slot()?
+                .command(spec, argv, grant, deadline, child)?
+            else {
+                return Ok(Startup::Failed);
+            };
+            return Ok(Startup::Started(Self {
+                worker: Worker::Slot(slot),
+                stdin,
+                stdout,
+                stderr,
+            }));
+        }
+        let mut cmd = worker::reexec("pipe-worker")?;
+        cmd.stdout(Stdio::null()).stderr(Stdio::null());
         terminal::configure(&mut cmd)?;
 
-        // Instant has no portable representation across processes. Sample
-        // the shared clock first so time spent here can only shorten the
-        // remaining budget. Never restart the timeout at exec or recovery.
-        let end = monotonic()? + deadline.saturating_duration_since(Instant::now());
         let mut header = [0; HEADER];
-        postcard::to_slice(&(spec, grant.0.clone(), end), &mut header)?;
-        ensure!(
-            grant.live() && Instant::now() < deadline,
-            "expired command grant"
-        );
+        postcard::to_slice(&(spec, grant.0.clone(), deadline), &mut header)?;
+        ensure!(grant.live() && now()? < deadline, "expired command grant");
         let mut worker = reaper.start(cmd)?;
         worker.control.write_all(&header)?;
         worker.control.write_all(argv)?;
 
-        let [stdin, stdout, stderr] = recv_pipes(&worker.control, STARTED)?;
-        let pipe = |fd: OwnedFd| -> Result<Option<File>> {
-            fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
-            Ok(Some(File::from(fd)))
+        let Startup::Started([stdin, stdout, stderr]) = recv_pipes(&worker.control, STARTED)?
+        else {
+            return Ok(Startup::Failed);
         };
-        Ok(Self {
-            worker,
-            stdin: pipe(stdin)?,
-            stdout: pipe(stdout)?,
-            stderr: pipe(stderr)?,
-        })
+        Ok(Startup::Started(Self {
+            worker: Worker::Local(worker),
+            stdin: service_end(stdin)?,
+            stdout: service_end(stdout)?,
+            stderr: service_end(stderr)?,
+        }))
     }
 
     pub fn try_wait(&mut self) -> Result<Option<Exit>> {
-        if !self.worker.exited()? {
+        let worker = match &mut self.worker {
+            Worker::Local(worker) => worker,
+            #[cfg(target_os = "linux")]
+            Worker::Slot(slot) => return slot.try_wait(),
+        };
+        if !worker.exited()? {
             return Ok(None);
         }
         let mut record = [0; RESULT];
-        self.worker.control.read_exact(&mut record)?;
-        Ok(Some(postcard::from_bytes(&record)?))
+        worker.control.read_exact(&mut record)?;
+        let exit = postcard::from_bytes(&record)?;
+        ensure!(exit != Exit::LaunchFailed, "launch failure after startup");
+        Ok(Some(exit))
     }
 }
 
@@ -122,12 +191,12 @@ pub fn run() -> Result<()> {
     let mut argv = Zeroizing::new(vec![0; spec.length as usize]);
     control.read_exact(&mut argv)?;
     #[cfg(target_os = "linux")]
-    let (mut cmd, launch) = {
+    let (cmd, launch) = {
         let _ = spec.decode(&argv)?;
         launch::command()?
     };
     #[cfg(not(target_os = "linux"))]
-    let mut cmd = {
+    let cmd = {
         let mut args = spec.decode(&argv)?;
         let mut cmd = Command::new(args.next().context("empty command")?);
         cmd.args(args)
@@ -136,22 +205,15 @@ pub fn run() -> Result<()> {
             .stderr(Stdio::piped());
         cmd
     };
-    cmd.process_group(0);
-
-    // The worker is the session leader. The command leads a separate
-    // process group so cancellation cannot kill the waiting worker.
     ensure!(!cancelled(&control, 0)?, "cancelled command");
-    ensure!(
-        Validity(validity).live() && monotonic()? < end,
-        "expired command"
-    );
-    let mut child = cmd.spawn()?;
-    drop(cmd);
-    // From here on every setup error must also clean up the child.
-    let outcome = (|| {
+    ensure!(Validity(validity).live() && now()? < end, "expired command");
+    let outcome = run_child(cmd, |child| {
         #[cfg(target_os = "linux")]
         {
-            let pipes = launch::start(launch, &control, &header, &argv)?;
+            let (child_ends, pipes) = pipe_pairs()?;
+            if let Startup::Failed = launch::start(launch, &control, &header, &argv, child_ends)? {
+                return Ok(Exit::LaunchFailed);
+            }
             send_pipes(&control, STARTED, pipes.each_ref().map(AsFd::as_fd))?;
         }
         #[cfg(not(target_os = "linux"))]
@@ -167,21 +229,110 @@ pub fn run() -> Result<()> {
         }
         // All the worker's pipe copies must be gone before we wait for EOF.
         drop(argv);
-        supervise(&control, &mut child, end)
-    })();
+        supervise(&control, child, end)
+    })?;
+    if outcome == Exit::LaunchFailed {
+        control.write_all(&[LAUNCH_FAILED])?;
+        return Ok(());
+    }
+    let mut result = [0; RESULT];
+    postcard::to_slice(&outcome, &mut result)?;
+    control.write_all(&result)?;
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_pipes(fds: &[OwnedFd; 3]) -> Result<()> {
+    use rustix::fs::{FileType, fstat};
+    let mut identities = [(0, 0); 3];
+    for (i, fd) in fds.iter().enumerate() {
+        let stat = fstat(fd)?;
+        let flags = fcntl_getfl(fd)?;
+        let access = if i == 0 {
+            OFlags::RDONLY
+        } else {
+            OFlags::WRONLY
+        };
+        let identity = (stat.st_dev, stat.st_ino);
+        ensure!(
+            FileType::from_raw_mode(stat.st_mode) == FileType::Fifo
+                && flags & OFlags::ACCMODE == access
+                && !flags.intersects(OFlags::PATH | OFlags::NONBLOCK)
+                && !identities[..i].contains(&identity),
+            "invalid child pipe"
+        );
+        identities[i] = identity;
+    }
+    Ok(())
+}
+
+/// The slot is already a session leader under the enrolled account. No
+/// listener-side descriptor or service environment goes to the command.
+#[cfg(target_os = "linux")]
+pub fn run_slot(
+    slot: &crate::slot::Slot,
+    user: &nix::unistd::User,
+    spec: pipe::Command,
+    argv: &[u8],
+    grant: &Validity,
+    (launch_by, end): (Duration, Duration),
+    fds: [OwnedFd; 3],
+) -> Result<()> {
+    check_pipes(&fds)?;
+    let _ = spec.decode(argv)?;
+    let mut header = [0; HEADER];
+    // Only the exec helper uses the shorter startup budget. The worker
+    // supervises the running command until its original reservation ends.
+    postcard::to_slice(&(spec, grant.0.clone(), launch_by), &mut header)?;
+    let (mut cmd, launch) = launch::command()?;
+    crate::slot::configure_job(&mut cmd, user);
+    ensure!(!cancelled(slot, 0)?, "cancelled command");
+    ensure!(grant.live() && now()? < launch_by, "expired command");
+    let exit = run_child(cmd, |child| {
+        if let Startup::Failed = launch::start(launch, slot, &header, argv, fds)? {
+            return Ok(Exit::LaunchFailed);
+        }
+        slot.started(child.id())?;
+        supervise(slot, child, end)
+    })?;
+    if exit == Exit::LaunchFailed {
+        slot.launch_failed()
+    } else {
+        slot.finished(exit)
+    }
+}
+
+fn run_child(mut cmd: Command, run: impl FnOnce(&mut Child) -> Result<Exit>) -> Result<Exit> {
+    // The worker is the session leader. The command leads a separate
+    // process group so cancellation cannot kill the waiting worker.
+    // A failed spawn precedes the startup record. On Linux this is the
+    // exec helper, on other Unix targets it is the program itself.
+    let Ok(mut child) = cmd.process_group(0).spawn() else {
+        return Ok(Exit::LaunchFailed);
+    };
+    drop(cmd);
+    // From here on every setup error must also clean up the child.
+    let outcome = run(&mut child);
     if worker::still_running(&mut child)? {
         // Signal only while the unreaped leader still pins the group ID.
         let _ = killpg(Pid::from_raw(child.id() as i32), Signal::SIGKILL);
         let _ = child.kill();
         let _ = child.wait();
     }
-    let mut result = [0; RESULT];
-    postcard::to_slice(&outcome?, &mut result)?;
-    control.write_all(&result)?;
+    outcome
+}
+
+// A refusal is the entire response on a private stream. Both callers
+// have a read timeout. Truncation, extra bytes and timeouts are errors.
+fn check_failure_end(control: &impl AsFd) -> Result<()> {
+    ensure!(
+        retry_on_intr(|| rustix::io::read(control, &mut [0]))? == 0,
+        "trailing data after launch failure"
+    );
     Ok(())
 }
 
-fn recv_pipes(control: &impl AsFd, expected: u8) -> Result<[OwnedFd; 3]> {
+fn recv_pipes(control: &impl AsFd, expected: u8) -> Result<Startup<[OwnedFd; 3]>> {
     let mut space = [MaybeUninit::uninit(); rustix::cmsg_space!(ScmRights(3))];
     let mut ancillary = RecvAncillaryBuffer::new(&mut space);
     let mut tag = [0];
@@ -192,13 +343,25 @@ fn recv_pipes(control: &impl AsFd, expected: u8) -> Result<[OwnedFd; 3]> {
             control,
             &mut [IoSliceMut::new(&mut tag)],
             &mut ancillary,
+            #[cfg(target_os = "linux")]
+            RecvFlags::CMSG_CLOEXEC,
+            #[cfg(not(target_os = "linux"))]
             RecvFlags::empty(),
         )
     })?;
     ensure!(
-        reply.bytes == 1 && tag == [expected] && !reply.flags.contains(ReturnFlags::CTRUNC),
-        "command launch failed"
+        reply.bytes == 1 && !reply.flags.contains(ReturnFlags::CTRUNC),
+        "missing or truncated pipe record"
     );
+    if expected == STARTED && tag == [LAUNCH_FAILED] {
+        ensure!(
+            ancillary.drain().next().is_none(),
+            "unexpected failure descriptors"
+        );
+        check_failure_end(control)?;
+        return Ok(Startup::Failed);
+    }
+    ensure!(tag == [expected], "unexpected pipe record");
     let Some(RecvAncillaryMessage::ScmRights(mut fds)) = ancillary.drain().next() else {
         anyhow::bail!("missing command pipes");
     };
@@ -208,7 +371,7 @@ fn recv_pipes(control: &impl AsFd, expected: u8) -> Result<[OwnedFd; 3]> {
     for fd in &pipes {
         fcntl_setfd(fd, FdFlags::CLOEXEC)?;
     }
-    Ok(pipes)
+    Ok(Startup::Started(pipes))
 }
 
 fn send_pipes(control: &impl AsFd, tag: u8, fds: [BorrowedFd<'_>; 3]) -> Result<()> {
@@ -230,7 +393,7 @@ fn send_pipes(control: &impl AsFd, tag: u8, fds: [BorrowedFd<'_>; 3]) -> Result<
     Ok(())
 }
 
-fn cancelled(control: &File, millis: u16) -> Result<bool> {
+fn cancelled(control: &impl AsFd, millis: u16) -> Result<bool> {
     let mut fds = [PollFd::new(control.as_fd(), PollFlags::POLLIN)];
     loop {
         match poll(&mut fds, millis) {
@@ -243,9 +406,9 @@ fn cancelled(control: &File, millis: u16) -> Result<bool> {
     }
 }
 
-fn supervise(control: &File, child: &mut Child, end: Duration) -> Result<Exit> {
+fn supervise(control: &impl AsFd, child: &mut Child, end: Duration) -> Result<Exit> {
     loop {
-        let remaining = end.saturating_sub(monotonic()?);
+        let remaining = end.saturating_sub(now()?);
         if remaining.is_zero() {
             return Ok(Exit::TimedOut);
         }
@@ -274,6 +437,35 @@ pub(crate) mod tests {
         },
         unistd::Uid,
     };
+    use std::time::Instant;
+
+    #[test]
+    fn local_refusal_requires_a_complete_record_without_pipes() -> Result<()> {
+        use std::os::unix::net::UnixStream;
+        for reply in [&[][..], &[STARTED], &[0xff], &[LAUNCH_FAILED, 0]] {
+            let (mut tx, rx) = UnixStream::pair()?;
+            tx.write_all(reply)?;
+            drop(tx);
+            assert!(recv_pipes(&rx, STARTED).is_err());
+        }
+        let (tx, rx) = UnixStream::pair()?;
+        let (reader, _writer) = std::io::pipe()?;
+        send_pipes(&tx, LAUNCH_FAILED, [reader.as_fd(); 3])?;
+        drop(tx);
+        assert!(recv_pipes(&rx, STARTED).is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn slot_rejects_wrong_directions_and_duplicate_pipes() -> Result<()> {
+        let (mut ends, listener) = pipe_pairs()?;
+        check_pipes(&ends)?;
+        assert!(check_pipes(&listener).is_err());
+        ends[2] = ends[1].try_clone()?;
+        assert!(check_pipes(&ends).is_err());
+        Ok(())
+    }
 
     // Keep a read end outside Pipes. The single direct sleep process holds
     // its writer open until it dies, independent of the listener's status.
@@ -281,13 +473,17 @@ pub(crate) mod tests {
         worker::executable()?;
         let (spec, argv) =
             pipe::Command::encode("guard".parse().unwrap(), &["sleep".into(), "10".into()], 20)?;
-        Pipes::start(
+        let Startup::Started(pipes) = Pipes::start(
             reaper,
             spec,
             &argv,
             &Validity(0..u64::MAX),
-            Instant::now() + Duration::from_secs(20),
-        )
+            now()? + Duration::from_secs(20),
+        )?
+        else {
+            anyhow::bail!("test command failed to launch");
+        };
+        Ok(pipes)
     }
 
     pub(crate) fn expect_eof(mut reader: File) -> Result<()> {

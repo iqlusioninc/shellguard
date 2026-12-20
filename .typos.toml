@@ -1,0 +1,4 @@
+[default.extend-identifiers]
+# Linux open flags and /proc status fields.
+WRONLY = "WRONLY"
+CapInh = "CapInh"

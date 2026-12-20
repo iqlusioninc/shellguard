@@ -181,6 +181,8 @@ pub(crate) struct Sessions {
     detached: Option<DetachReceipt>,
     closed: Option<CloseReceipt>,
     reaper: Reaper,
+    // Pre-enrollment applies before the first job, including a signed List.
+    subject: Option<Owner>,
 }
 
 /// The final ACK can be repeated without retaining a PTY, screen, or command.
@@ -348,11 +350,21 @@ impl Sessions {
         ))
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn split(subject: Owner, slot: crate::slot::Slot) -> Self {
+        Self {
+            subject: Some(subject),
+            reaper: Reaper::with_slot(slot),
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn login(&mut self, grant: Grant) -> Result<Admission> {
         self.expire(SystemTime::now());
         // A paired WireGuard key alone cannot list or resume a shell.
         // Check the certified subject before revealing names or occupancy.
-        if self.shells.iter().any(|s| s.owner != grant.owner)
+        if self.subject.is_some_and(|key| key != grant.owner)
+            || self.shells.iter().any(|s| s.owner != grant.owner)
             || self
                 .job
                 .as_ref()
@@ -360,6 +372,13 @@ impl Sessions {
             || !grant.validity.live()
         {
             return Ok(Admission::Reply(LoginReply::Denied));
+        }
+        if matches!(
+            grant.request,
+            SessionRequest::New(_) | SessionRequest::Exec(_)
+        ) && self.reaper.spent()
+        {
+            return Ok(Admission::Reply(LoginReply::Busy));
         }
         if matches!(
             grant.request,
@@ -409,7 +428,7 @@ impl Sessions {
             }
             Decision::Start(number, name) => {
                 // Failure to allocate a PTY must leave other jobs intact.
-                let terminal = match Terminal::spawn(cols, rows, &self.reaper) {
+                let terminal = match Terminal::spawn(cols, rows, &self.reaper, &validity) {
                     Ok(terminal) => terminal,
                     Err(error) => {
                         eprintln!("start session {number}: {error}");
@@ -464,7 +483,12 @@ impl Sessions {
                 if !spec.valid() {
                     return Ok(Admission::Reply(LoginReply::Denied));
                 }
-                self.job = Some(Job::new(owner, spec, self.reaper.clone()));
+                let job = Job::new(owner, spec, self.reaper.clone())?;
+                #[cfg(target_os = "linux")]
+                if !job.fits_slot() {
+                    return Ok(Admission::Reply(LoginReply::Unavailable));
+                }
+                self.job = Some(job);
             }
             SessionRequest::Recover(name, offsets) => {
                 let Some(job) = &mut self.job else {
@@ -727,10 +751,14 @@ impl Sessions {
     }
 }
 
-pub fn serve(mut link: ServerLink, authority: Authority, user: &str) -> Result<()> {
+pub fn serve(
+    mut link: ServerLink,
+    authority: Authority,
+    user: &str,
+    mut sessions: Sessions,
+) -> Result<()> {
     let mut handshake = Handshake::default();
     let mut moves = Handover::default();
-    let mut sessions = Sessions::default();
     let mut started = false;
     loop {
         link.tick()?;
@@ -753,7 +781,8 @@ pub fn serve(mut link: ServerLink, authority: Authority, user: &str) -> Result<(
             }
         } else {
             handshake.poll(&mut link, &mut sessions)?;
-            started |= !sessions.empty();
+            // A failed first launch may have consumed our only worker.
+            started |= !sessions.empty() || sessions.reaper.spent();
         }
         // Bound both the packet batch and each PTY read turn. A busy peer
         // cannot starve a quiet detached job of output processing or expiry.
@@ -828,6 +857,7 @@ mod tests {
             detached: None,
             closed: None,
             reaper: Reaper::default(),
+            subject: None,
         })
     }
 

@@ -1,4 +1,4 @@
-//! Start and reap unprivileged workers under the daemon's own UID.
+//! Start and reap local workers, or consume a preassigned Linux worker.
 //!
 //! The PTY worker needs a fresh session and a controlling terminal before the
 //! shell starts. Do that in an ordinary process, outside any post-fork hook.
@@ -53,6 +53,19 @@ pub struct Reaper(Rc<RefCell<Retired>>);
 #[derive(Default)]
 struct Retired {
     children: Vec<(Child, Instant)>,
+    #[cfg(target_os = "linux")]
+    launch: Launch,
+}
+
+// Every clone (including a command reservation) shares the same slot.
+// Spending it is irreversible, even on a send error or lost startup ACK.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+enum Launch {
+    #[default]
+    Local,
+    Ready(crate::slot::Slot),
+    Spent,
 }
 
 impl Retired {
@@ -86,12 +99,55 @@ impl Drop for Retired {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Reaper {
+    pub fn with_slot(slot: crate::slot::Slot) -> Self {
+        let reaper = Self::default();
+        reaper.0.borrow_mut().launch = Launch::Ready(slot);
+        reaper
+    }
+
+    pub fn split(&self) -> bool {
+        !matches!(self.0.borrow().launch, Launch::Local)
+    }
+
+    pub fn spent(&self) -> bool {
+        matches!(self.0.borrow().launch, Launch::Spent)
+    }
+
+    pub fn allows_deadline(&self, end: Duration) -> bool {
+        match &self.0.borrow().launch {
+            Launch::Local => true,
+            Launch::Ready(slot) => slot.covers(end),
+            Launch::Spent => false,
+        }
+    }
+
+    pub fn take_slot(&self) -> Result<crate::slot::Slot> {
+        let mut state = self.0.borrow_mut();
+        match std::mem::replace(&mut state.launch, Launch::Spent) {
+            Launch::Ready(slot) => Ok(slot),
+            other => {
+                state.launch = other;
+                anyhow::bail!("no worker slot")
+            }
+        }
+    }
+}
+
+impl Reaper {
+    #[cfg(not(target_os = "linux"))]
+    pub fn spent(&self) -> bool {
+        false
+    }
+
     pub fn poll(&self) {
         self.0.borrow_mut().poll();
     }
 
     pub fn start(&self, mut cmd: Command) -> Result<Process> {
+        #[cfg(target_os = "linux")]
+        ensure!(!self.split(), "local launch forbidden for privsep listener");
         self.poll();
         ensure!(
             self.0.borrow().children.len() < SLOTS,
@@ -153,6 +209,19 @@ impl Drop for Process {
     }
 }
 
+/// The launcher has already installed and verified its local policy.
+/// Propagate an explicit opt-out across our own private re-execs. The
+/// irreversible kernel bit alone only propagates the enabled case.
+pub fn reexec(role: &str) -> Result<Command> {
+    let mut cmd = Command::new(executable()?);
+    cmd.arg(role);
+    #[cfg(target_os = "linux")]
+    if !rustix::thread::no_new_privs()? {
+        cmd.arg("--no-new-privs=false");
+    }
+    Ok(cmd)
+}
+
 pub struct Worker {
     process: Process,
     shell: u32,
@@ -160,8 +229,8 @@ pub struct Worker {
 
 impl Worker {
     pub fn command() -> Result<Command> {
-        let mut cmd = Command::new(executable()?);
-        cmd.arg("pty-worker").env_clear();
+        let mut cmd = reexec("pty-worker")?;
+        cmd.env_clear();
         Ok(cmd)
     }
 

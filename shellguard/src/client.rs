@@ -369,7 +369,9 @@ pub fn login(
             LoginReply::Full => bail!("session limit reached, use -r to resume an existing shell"),
             LoginReply::Unavailable => bail!("session unavailable, use sg sessions to list shells"),
             LoginReply::Exists => bail!("session already exists, use -r -S NAME to resume"),
-            LoginReply::Busy => bail!("a client is attached, detach it with Ctrl-] first"),
+            LoginReply::Busy => bail!(
+                "listener busy. Use `sg sessions HOST` to list shells or `sg -r HOST` to resume a detached shell"
+            ),
             LoginReply::Denied => bail!("login refused"),
         },
     };

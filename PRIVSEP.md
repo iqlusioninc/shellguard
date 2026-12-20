@@ -12,12 +12,11 @@ from a pinned CA for each account. Start with administrator-managed
 policy. Defer sharing endpoints. Plain keys and alternate certificate
 principals require a later protocol review.
 
-This document develops the [privilege separation proposal][design]. It
-describes no new daemon settings. At the [reviewed revision][tree],
-`sgd` refuses root, but the listener, workers, and jobs share a UID. The
-[listener][listener] obtains the login name from its [effective UID][account].
-Moving that binary to a service UID would select the service account.
-Separate the enrolled login account from the process identity first.
+The [original implementation][tree] runs workers and the listener
+under one UID. Its [listener][listener] derives the login from that
+[UID][account]. The [Linux implementation of `sgd privsep`](#linux-privsep)
+separates those identities while keeping the same wire protocol. The
+wider [design][design] describes the target architecture.
 
 Use the [first prototype](#first-prototype) to test two accounts,
 cross-UID PTYs, and independent teardown. Add [OpenSSH sources][sources]
@@ -176,12 +175,9 @@ need no setuid launcher.
 Apply these rules before accepting work.
 
 * Set and verify real, effective, and saved IDs, supplementary groups,
-  umask, resource limits, and an empty capability set. Drop the capability
-  bounding set and set [`no_new_privs`][nnp] for services and jobs in
-  this profile. This prevents gaining privileges at exec through setuid
-  bits or file capabilities, including ordinary setuid `sudo` elevation.
-  This Linux deployment restriction is independent of V0.1. Sites
-  requiring privilege elevation need a separate review.
+  umask, resource limits, and empty capability sets. Drop the capability
+  bounding set and enforce the [Linux default](#privileges-of-retained-jobs)
+  on each service and worker independently.
 * Load service binaries, libraries, keys, policy, working directories,
   and startup configuration from administrator-controlled locations.
   Never source the target's dotfiles or environment in a service.
@@ -192,11 +188,60 @@ Apply these rules before accepting work.
   Disable core collection for sensitive processes. Set non-dumpable
   state after the final exec and credential changes where applicable.
   Check visibility from other host accounts too. A private procfs
-  mount in a job controls only what that job sees. [`no_new_privs`][nnp]
-  alone leaves descriptor passing and existing privileges intact.
+  mount in a job controls only what that job sees.
 * Open admission only when the processes agree on the account record,
   active policy generation, and channel roles. Fail startup on a mismatch
   or missing control path. Test deliberate swaps between account units.
+
+### Privileges of retained jobs
+
+**Keep [`no_new_privs`][nnp] as the Linux default beyond the prototype.**
+For the restricted profile, set it in the manager before service startup.
+Verify it before accepting work and fail closed on error.
+Fork and exec preserve the flag and a process cannot clear it. Shells
+and pipe commands inherit it. No login request, certificate, environment
+variable, or terminal operation may relax it. Ordinary setuid [`sudo`][sudo]
+elevation is intentionally unavailable.
+
+The Linux implementation accepts a local `--no-new-privs=false` opt-out
+for a whole daemon lifetime. This explicitly leaves the restricted
+profile. In ordinary mode the listener forks its own workers and must
+also leave the bit unset. With `sgd privsep` the listener always sets the
+bit on itself, as does the monitor. The listener and worker must
+independently configure the same **job** policy and agree during
+registration before binding UDP. An inherited bit is irreversible.
+A worker or ordinary listener configured for
+`false` rejects an inherited `true`. Private helpers preserve the
+effective setting. Root refusal, equal credential checks, capability
+checks and all enrollment rules remain in force in both modes.
+
+The opt-out allows what local exec policy otherwise permits. It does
+not guarantee working `sudo`. In particular the privsep units still
+require an empty capability bounding set. Changing the setting requires
+replacing the service. Treat every retained job under the relaxed
+policy as potentially privileged. Do not mix policies on one login UID.
+
+Suppose Alice starts a root shell with `sudo -i` and her certificate
+expires. If the job survives, an authorized `Resume` can deliver input
+to that same root shell. Even after the shell exits, a still-valid
+[per-terminal sudo timestamp][sudoers] may survive on the original PTY.
+Disabling timestamp caching alone cannot retire a running root shell.
+The transport and guard could both inject privileged input while it runs.
+
+The flag prevents gaining privileges through setuid, setgid, and file
+capabilities at exec. It leaves existing authority intact. An independent
+[user service manager][systemd-exec] can start processes under its own
+policy when asked over IPC. Audit reachable sockets, scheduled jobs,
+passed descriptors, and other sessions under the same UID. Use distinct
+Unix accounts where these paths would undermine isolation.
+
+Any future administrative profile needs separate review and explicit
+host enrollment. Provision a separate login UID and worker pool. Keep
+the flag on all ShellGuard control services. Treat the entire job as
+privileged from admission. Require termination on detach, expiry, or
+revocation and forbid resumption or recovery under ordinary grants.
+Review persistence separately before allowing privileged jobs to survive
+loss of access.
 
 ### Private channels
 
@@ -524,9 +569,9 @@ Never start a fresh relative timeout on each IPC hop.
 Check policy before every effect, including deferred work. A revoked
 grant might already have input in the guard's queue and a frame in the
 transport's queue. Purging only the authorizer would leave both usable.
-The authorizer coordinates the following barrier for its account. The
-first prototype invalidates the entire account snapshot on any change.
-Finer revocation would require tracking every dependency of each grant.
+When online policy changes are supported, have the authorizer coordinate
+the following barrier for its account. Invalidate the entire account
+snapshot on any change until every grant dependency can be tracked.
 
 1. **Fence the old generation.** Stop issuing decisions. Serialize the
    change with guard operations and final transport sends. Give both
@@ -890,7 +935,7 @@ account discovery would be unacceptable.
 ## First prototype
 
 Run V0.1 for two fixed accounts on one Linux host. Give each a unique UDP
-endpoint, server key, service identities, login UID, and pool of slots.
+endpoint, server key, service identities, login UID, and single-use slot.
 Use administrator-managed enrollment and no external lookups. Keep
 the existing client and packet formats. Start with separate client
 configurations so the same laptop can exercise both services.
@@ -913,11 +958,101 @@ properties on a real deployment.
    and shells concurrently across the accounts. Check the monitor's
    deadline and teardown evidence separately from worker messages, the
    client's result, and the guard's slot table. Observe the old subtree
-   empty and the old channels retire before a slot is reused. Confirm
+   empty and the old channels retire before provisioning a new slot. Confirm
    that the second account remains usable throughout.
 
-These are acceptance criteria. The current same-UID daemon and its
-tests cannot demonstrate either property.
+### Linux privsep
+
+Bare `sgd` runs in ordinary mode. Administrators can opt into
+`sgd privsep` by provisioning all three services and their channels.
+The listener logs the mode and job `no_new_privs` setting at startup.
+It never falls back to launching jobs under its own UID.
+
+The [account model](sgd/examples/privsep/accounts.rs) explores synthetic
+authorization decisions, grant expiry, lost startup reports, cleanup
+and restart. A [manager probe](sgd/examples/privsep/supervision.rs)
+checks systemd timeouts using stable invocation and cgroup references.
+These tests cover future policies beyond the current daemon.
+
+The [VM test](sgd/tests/privsep.md) runs the real client against two
+independent listeners. Each listener has **one prestarted worker and
+one launch for its lifetime**. This tests the Unix boundary before
+introducing a pool, a replenishment API, or any privileged launcher.
+
+| Decision | Enforcement in this tree |
+| --- | --- |
+| Which account? | The manager selects distinct non-root listener, monitor and login UIDs before startup. The listener uses the fixed `--login` for the certificate principal. The worker checks it against its own account at registration and rechecks its local account record before launch. |
+| Who may use it? | One paired device, one pinned user CA and one enrolled SHA256 subject fingerprint per listener. Check the verified subject even for the first inventory request. A different key signed by the same CA gets no access. |
+| What crosses the UID boundary? | Two inherited sequenced-packet socket pairs. Every receiver checks the sender UID and primary GID per record. The monitor generates the shared random instance ID. Only the listener sends FDs, exclusively to the worker. |
+| How is launch failure reported? | Consume the slot before dispatch. A timely, explicit command launch failure for that slot gives `LaunchFailed`. A missing or invalid reply leaves execution uncertain and gives `IoError`. The command deadline still takes precedence. Withhold shell success on any launch error. Never redispatch or fall back to a local worker. |
+| What survives detach? | The original job and its I/O remain with the same listener and worker. Fresh authorization can resume it. Neither a new attachment nor a rekey grants a second launch. |
+
+By default the manager sets `NoNewPrivileges=yes` and empties the
+capability bounding set. Linux `sgd` also sets the bit by default and
+checks the [configured policy](#privileges-of-retained-jobs) at startup.
+Privsep checks the bounding set, limits supplementary groups and
+disables dumping in all three services. They must share the host user,
+PID and time namespaces. The manager must enable `SO_PASSCRED` on both
+ends of each private channel before any send.
+
+For a PTY, the manager exposes the same private devpts instance at
+`/dev/pts` in the listener and worker. The listener checks the newly
+opened slave for exclusive owner access, sets its group to the pair's dedicated
+supplementary GID and sets mode `0660` on the open FD. This allows
+programs to reopen the slave by name. The VM verifies bidirectional
+traffic through that reopened descriptor while a sibling has a different
+slave with the same number. Never reuse that GID for other
+accounts or other resources. The worker receives only the slave.
+For a command, the listener creates all three pipes and sends only
+the child ends. It accepts no FDs from the login UID in either case.
+
+**Deployment limits.** The network listener still holds the
+keys, verifies logins, owns job I/O and runs the terminal parser.
+Compromising it gives control of its account's service. The test
+uses disposable service-owned keys and static pins. There is no
+independent authorizer, isolated renderer, online policy invalidation,
+external lookup or restart reconciliation. Stop all units and verify
+cleanup before changing enrollment or starting a fresh instance.
+
+#### Independent deadline monitor
+
+The [monitor](sgd/src/slot/monitor.rs) starts an absolute Linux
+`CLOCK_BOOTTIME` timer for its own lifetime ceiling and registers a fresh
+instance ID. The manager binds one worker to that monitor and to its
+listener. The monitor never receives a PID, service name, command,
+path or descriptor. It has no management privileges.
+
+1. After authentication, subject and occupancy checks, compute the
+   absolute command deadline once. If it exceeds the registered ceiling,
+   return `Unavailable` before `Welcome`. Keep the slot available. A
+   24-hour monitor cannot accommodate the default 24-hour command once
+   it has started. Allow for idle time when setting the ceiling.
+2. Charge argument transfer to the original deadline. After validation,
+   spend the slot and recheck the deadline before asking the monitor to
+   arm it. Shells use the monitor's absolute ceiling. An arm failure
+   leaves the slot spent. Recovery of an existing result needs no worker.
+3. The monitor installs the absolute timer before acknowledging the exact
+   instance ID and deadline. It accepts one request. Extra records, channel
+   closure or timer expiry end the service. Its timer loop also services
+   the manager's watchdog so a stalled loop loses the worker.
+4. Keep all child FDs until the acknowledgment arrives. Recheck the
+   certificate and the shorter launch limit before sending them. The
+   acknowledgment and launch share at most two seconds. The exec helper
+   rechecks the limit before each attempt. Never replay an uncertain launch.
+5. The manager stops the worker's entire control group on monitor or
+   listener loss. The VM checks the original service invocation and
+   cgroup with a stopped worker and descendants. It repeats expiry with
+   the listener running and stopped, then tests monitor watchdog failure.
+
+The listener is trusted to choose the correct deadline. The monitor
+bounds it but cannot validate the signed operation. The manager must
+install the [unit dependencies and watchdog](sgd/tests/privsep.md).
+An acknowledgment confirms timer installation only. It cannot attest to
+the manager configuration, ongoing health or completed teardown. Stop
+latency includes scheduling, watchdog detection on stalls and manager
+escalation. Jobs can outlive the nominal deadline. Systemd manages
+processes inside its unit, with no control over work an account arranged
+elsewhere. Only the fixture verifies cleanup. There is no slot reuse.
 
 ## Acceptance tests
 
@@ -930,6 +1065,9 @@ make progress after each rejected action.
 | --- | --- |
 | Log in as each account, then mix devices, subjects, accounts, and issuers. Try a known name, slot, and attachment ID from the other account | Only each complete rule works. No unauthorized PTY, helper invocation, inventory, collision, or occupancy result |
 | Inspect a real child and try to reach the other services from it | Exact IDs, groups, limits, environment, and standard FDs. No access to keys, service memory, channels, PTY masters, or unrelated slaves. Verify job control and slave reopen |
+| Inspect a shell, a descendant after exec, and a pipe command. Detach and resume the shell. Repeat with the explicit job opt-out | Jobs report `NoNewPrivs: 1` by default and `NoNewPrivs: 0` with the opt-out. Check the shell itself again after resume. The privsep listener and monitor always report 1. Privsep capability sets stay empty under both policies |
+| Request a longer timeout than the remaining monitor lifetime, then submit a shorter command | The first request gets `Unavailable` before `Welcome` or dispatch. The second command runs on the same slot |
+| Request a missing executable, run a program that exits 127, and lose a command startup reply in separate slots | Observe `LaunchFailed`, `Code(127)` and `IoError` respectively. None permits another dispatch |
 | Inherit a manager-created socket. Send a record from a wrong role, excess FDs, or a truncated control message | Reject it. Test the actual writer separately from the creator. FD count returns to baseline even on partial delivery |
 | Stop a worker before receipt, lose its launch reply, restart a slot, and send late records | At most one dispatch. No reuse on uncertainty. A stale channel cannot affect a replacement. A missing interpreter gives no shell welcome |
 | Delay the monitor acknowledgment. Report success or exit from the worker alone | No dispatch before the monitor is armed. Neither report permits slot reuse or establishes independent termination |
@@ -985,6 +1123,9 @@ IDs, proofs, and secrets, including from diagnostics and crash reports.
 [service]: https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html
 [cgroup]: https://docs.kernel.org/admin-guide/cgroup-v2.html
 [nnp]: https://docs.kernel.org/userspace-api/no_new_privs.html
+[sudo]: https://man7.org/linux/man-pages/man8/sudo.8.html
+[sudoers]: https://man7.org/linux/man-pages/man5/sudoers.5.html
+[systemd-exec]: https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html
 [pidfd]: https://man7.org/linux/man-pages/man2/pidfd_getfd.2.html
 [unix]: https://man7.org/linux/man-pages/man7/unix.7.html
 [recv]: https://man7.org/linux/man-pages/man2/recvmsg.2.html

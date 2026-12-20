@@ -291,9 +291,9 @@ All other decisions use `Login` with one `LoginReply` and no key.
 | 0 | `Sessions(Entry?[4])` | A listing or an ambiguous resume, in slot order. |
 | 1 | `Denied` | Authentication or authorization failed. |
 | 2 | `Full` | No shell slot is free. |
-| 3 | `Unavailable` | The job, requested offsets, or shell launch is unavailable. |
+| 3 | `Unavailable` | The job, runtime budget, requested offsets, or shell launch is unavailable. |
 | 4 | `Exists` | A shell already has the requested name. |
-| 5 | `Busy` | A conflicting attachment or command occupies the listener. |
+| 5 | `Busy` | A conflicting attachment, shell, or command occupies the listener. |
 
 `Entry` is `(slot: u8, name: Name?, attached: bool)`. An empty slot is
 absent. While a shell is listed as attached, `New` and `Resume` return
@@ -590,7 +590,11 @@ digest = BLAKE2s-256(argv)
 The digest is unkeyed and covers the trailing NUL. The length MUST be
 between 2 and 32,768. Sign `Exec(id, digest, length, seconds)` as the login
 request. The server starts the deadline at reservation, including time
-spent transferring arguments and collecting output.
+spent transferring arguments and collecting output. If the requested
+budget exceeds the listener's remaining worker lifetime, `sgd` replies
+`Unavailable` before reserving the job. It never shortens the signed
+timeout. This check applies to `Exec` only. A retained result can still
+be recovered after the deadline.
 
 **A welcome reserves the job.** Send `argv` as the first `length` bytes of
 the input stream, starting at offset zero. A frame MUST NOT straddle this

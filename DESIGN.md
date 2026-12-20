@@ -91,12 +91,19 @@ WireGuard authenticates the configured peer key. SSH certificate and signature
 verification establish the signing identity and the request it approved.
 The server decides whether that identity may perform the request.
 
-`sgd`, its shells, and piped commands currently share a Unix identity. The shell receives the
+In the default mode, `sgd` and its jobs share a Unix identity. The shell receives the
 account's file access, groups, process access, and any ambient authority.
 An authorized shell can read daemon files accessible to that account, including
 the default WireGuard private key, and can affect sibling processes. The child
 environment allowlist reduces accidental inheritance. Session ownership rules
 control remote protocol operations. Unix credentials enforce host isolation.
+
+By default, Linux `sgd` sets and verifies [`no_new_privs`](PRIVSEP.md#privileges-of-retained-jobs)
+before handling any requests. The local `--no-new-privs=false` option
+leaves the bit unset in the job lineage. It cannot clear an inherited bit.
+The [privsep listener](PRIVSEP.md#linux-privsep) runs under a separate UID,
+uses a fixed login principal and pins the signing key in addition to
+the device and CA. Its worker cannot be reassigned to another UID.
 
 The application signs a fresh server challenge, the WireGuard Noise handshake
 hash, the protocol marker, the local account name, the exact certificate, and
@@ -253,10 +260,12 @@ or fallback.
 
 ### Job retention and live access
 
-Up to four PTYs share one listener and one viewer. After 15 quiet
-seconds, a fresh authorized attachment may replace the viewer. An existing
-live viewer can continue on its approved channel until replacement. The 24-hour idle clock advances from
-attachment or newly accepted keyboard input. At expiry, a foreground job
+In ordinary mode up to four PTYs share one listener and one viewer.
+The privsep listener has a single launch for its lifetime.
+After 15 quiet seconds, a fresh authorized attachment may replace the
+viewer. A live viewer can continue on its approved channel until
+replacement. The 24-hour idle clock advances from attachment or newly
+accepted keyboard input. At expiry, a foreground job
 or unknown foreground group defers cleanup until the shell has the terminal
 again. After 48 hours without contact, the PTY closes regardless of the
 foreground group. These rules are identical for named and anonymous jobs.
@@ -290,14 +299,21 @@ BLAKE2s digest of the exact NUL-terminated Unix argument vector. The
 listener collects that bounded prefix on the authorized input stream,
 checks it against the signed request, and rechecks certificate validity
 before spawning. Only subsequent bytes can reach the child's stdin.
-The listener starts a same-UID copy of `sgd` with the shell environment
+The default listener starts a same-UID copy of `sgd` with the shell environment
 allowlist, without `TERM`. A private socket carries the signed description,
 the exact argument bytes, both certificate bounds, and an absolute
 monotonic deadline. The worker calls [`setsid`](https://man7.org/linux/man-pages/man2/setsid.2.html)
 without acquiring a controlling terminal. It checks the vector, validity
 interval, and deadline again before starting the program in its own
-process group. The listener receives the three pipe descriptors over
-[`SCM_RIGHTS`](https://man7.org/linux/man-pages/man7/unix.7.html).
+process group. By default the listener receives the three pipe descriptors
+over [`SCM_RIGHTS`](https://man7.org/linux/man-pages/man7/unix.7.html).
+With `sgd privsep` the listener compares the proposed absolute deadline
+with the registered monitor ceiling before committing the reservation.
+An overlong request receives `Unavailable` and leaves the worker free.
+At dispatch the listener creates the pipes and sends the three
+child ends to its preassigned worker after a separate monitor acknowledges
+the exact instance and deadline. Both Linux paths use one absolute
+`CLOCK_BOOTTIME` deadline from reservation, including time in suspend.
 The command never inherits a control socket. Closing the worker's
 copies lets each stream reach EOF independently.
 
@@ -307,19 +323,25 @@ calling `execv`. It arms [parent-death SIGKILL](https://man7.org/linux/man-pages
 then checks its parent against the socket pair's original peer credentials.
 If the worker died before the signal was armed, the parent check fails.
 The helper validates the signed vector, installs the three standard
-streams and sends their other ends to the worker. The worker checks for
+streams received from the worker and reports readiness. The worker checks for
 listener cancellation again before authorizing exec. Each exec attempt
 checks both certificate bounds and the original monotonic deadline.
 Using `execv` for each PATH candidate avoids the implicit shell fallback
 that `execvp` can perform on unrecognized executables.
 
-Before forwarding any pipes, the worker requires the ready record with
-all three descriptors and checks the private close-on-exec socket for a
-launch error. An explicit failure or early EOF fails startup. A fatal
+Before reporting startup, the worker requires the ready record and
+checks the private close-on-exec socket for a launch error. A fatal
 signal at the final exec boundary can look like a program terminated by
-that signal. Neither a startup record nor an exit code proves which
-side effects occurred. Other Unix targets use the normal Rust spawn
-path and its exec-error reporting.
+that signal. Other Unix targets use the normal Rust spawn path and its
+exec-error reporting.
+
+The worker reports a failed spawn or explicit exec refusal separately
+from a successful startup. Only the latter can lead to a program exit
+such as `Code(127)`. The client also maps `LaunchFailed` to 127. A lost,
+malformed or contradictory worker reply gives `IoError` unless the
+command deadline has expired. A privsep worker's report is scoped to the
+original slot. It cannot prove which side effects occurred, release the
+slot or authorize another launch.
 
 The worker watches for control socket closure and enforces the original
 deadline independently of the listener. Only the worker signals the
@@ -355,14 +377,14 @@ after cleanup can therefore repeat side effects.
 
 ### Launch and terminal handoff
 
-The server creates a fresh PTY and starts a same-UID copy of `sgd` with
-an inherited private Unix socket and the PTY slave. The worker establishes
+In default mode the server creates a fresh PTY and starts a same-UID
+copy of `sgd` with an inherited private Unix socket and the PTY slave. The worker establishes
 a session and controlling terminal. It marks unrelated descriptors
 close-on-exec before calling Rust's `Command::spawn`. This keeps descriptor
 cleanup out of the post-fork path and leaves the standard exec error channel
 intact. The child receives the PTY on all three standard streams.
 
-The worker writes a four-byte shell PID to the control socket only after
+The local worker writes a four-byte shell PID to the control socket only after
 successful spawn. The listener waits for the full record before assigning a
 session. An error, short record, or timeout fails the request. Startup uses
 a two-second socket read timeout and still runs synchronously. The worker
@@ -378,7 +400,7 @@ process waits for that child. A failed wait never authorizes a numeric
 signal. An `ECHILD` result releases a stale reaper slot. Timed startup
 socket operations retry interruption by a child's exit.
 
-Teardown closes the private socket and sends `SIGCONT` to a live worker
+Local teardown closes the private socket and sends `SIGCONT` to a live worker
 so a stopped worker can process EOF and clean up its job. The listener
 never resumes the command group. It defers unfinished workers to a
 per-listener queue. Each turn uses `try_wait` and signals workers still
@@ -760,10 +782,12 @@ platform guarantees as separate work.
 ## Future work on privilege separation
 
 The [privilege separation proposal](PRIVSEP.md) describes one independently
-provisioned V0.1 service per Unix account. The existing same-UID
-launcher confirms exec and manages a direct child. The listener still
-owns the PTY master and derives the login from its effective UID. Split
-account selection from service credentials before changing that UID.
+provisioned V0.1 service per Unix account. The Linux
+[implementation](PRIVSEP.md#linux-privsep) separates the worker, timer
+and listener UIDs. It keeps transport, authorization, terminal parsing and
+guard duties in the listener. The worker reports startup and exit over
+its private channel. The listener never signals a PID supplied by the
+worker. The following table describes the intended separation.
 
 | Component | Proposed authority |
 | --- | --- |
@@ -779,10 +803,17 @@ Close service endpoints and invalidate the old generation independently of
 process cleanup. Require fresh channels and manager reconciliation before
 reusing a slot.
 
+The [Linux default](PRIVSEP.md#privileges-of-retained-jobs) requires
+`no_new_privs` for services, workers, and their jobs. Ordinary setuid
+`sudo` elevation is unavailable. A fresh attachment authorizes access to
+an existing PTY. It cannot undo privilege changes in a running shell.
+An explicit host opt-out accepts this risk for every job the service runs.
+
 ### Optional setuid launcher
 
 Pre-enrolled accounts need no setuid executable. The following alternative
-would require a separate design and review.
+would require a separate design and review. A process with `no_new_privs`
+cannot gain privileges by executing a setuid helper.
 
 If arbitrary account switching becomes a requirement, design a small launcher
 with a fixed local interface. Prefer a service-manager-started launcher behind
@@ -845,8 +876,9 @@ establish process isolation or availability over a live tailnet.
    suspend, overlapping transports, and successful recovery on a real route.
 2. Extend the live certificate bound to explicit grant policy. Cover
    revocation, lease renewal and recovery of ambiguous launch results.
-3. Give the listener and login account distinct UIDs with a supervisor
-   responsible for job lifetime and escalation policy.
+3. Extend the [single-use timer](PRIVSEP.md#independent-deadline-monitor)
+   with trusted manager evidence for provisioning, cleanup and restart.
+   Quarantine uncertain slots before considering replenishment.
 4. Isolate emulator work by job with CPU and memory limits. Exercise
    malformed and ordinary output, slow readers, resize, and stalled writes
    without delaying sibling input or lease enforcement.

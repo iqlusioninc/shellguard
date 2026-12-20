@@ -1,8 +1,12 @@
 //! One authenticated, non-PTY command. Keep the pipes and the unacknowledged
 //! suffix of each stream across handovers. Never spool an unbounded result.
 
-use crate::{handshake::Validity, pipe_worker::Pipes, worker::Reaper};
-use anyhow::{Result, ensure};
+use crate::{
+    handshake::Validity,
+    pipe_worker::{self, Pipes, Startup},
+    worker::Reaper,
+};
+use anyhow::{Context, Result, ensure};
 use shellguard_protocol::{
     MAX_INPUT, SessionName,
     auth::Owner,
@@ -27,7 +31,7 @@ pub(crate) struct Job {
     fin: Option<u64>,
     child: Option<Pipes>,
     reaper: Reaper,
-    deadline: Instant,
+    deadline: Duration,
     output: [Sender; 2],
     eof: [Option<u64>; 2],
     exit: Option<Exit>,
@@ -35,11 +39,14 @@ pub(crate) struct Job {
 }
 
 impl Job {
-    pub fn new(owner: Owner, spec: pipe::Command, reaper: Reaper) -> Self {
-        let now = Instant::now();
-        Self {
+    pub fn new(owner: Owner, spec: pipe::Command, reaper: Reaper) -> Result<Self> {
+        // Charge argument transfer to the same absolute deadline as execution.
+        let deadline = pipe_worker::now()?
+            .checked_add(Duration::from_secs(spec.seconds.into()))
+            .context("command deadline overflow")?;
+        Ok(Self {
             owner,
-            contact: now,
+            contact: Instant::now(),
             spec,
             header: Zeroizing::default(),
             input: Receiver::default(),
@@ -47,12 +54,19 @@ impl Job {
             fin: None,
             child: None,
             reaper,
-            deadline: now + Duration::from_secs(spec.seconds.into()),
+            deadline,
             output: Default::default(),
             eof: [None; 2],
             exit: None,
             last: None,
-        }
+        })
+    }
+
+    // Use the same absolute deadline for admission and dispatch. Arming
+    // still requires a live grant, the complete argv and a fresh monitor ACK.
+    #[cfg(target_os = "linux")]
+    pub fn fits_slot(&self) -> bool {
+        self.reaper.allows_deadline(self.deadline)
     }
 
     pub fn abandoned(&self) -> bool {
@@ -142,23 +156,29 @@ impl Job {
         false
     }
 
-    fn launch(&mut self, grant: &Validity) -> Result<()> {
+    fn launch(&mut self, grant: &Validity) -> Result<(), Exit> {
         // Reject an invalid vector before allocating a worker. The worker
         // checks the same signed bytes and certificate bounds at exec.
-        let _ = self.spec.decode(&self.header)?;
-        self.child = Some(Pipes::start(
-            &self.reaper,
-            self.spec,
-            &self.header,
-            grant,
-            self.deadline,
-        )?);
+        let _ = self
+            .spec
+            .decode(&self.header)
+            .map_err(|_| Exit::LaunchFailed)?;
+        // Once dispatched, a lost reply cannot rule out execution, even
+        // for a local worker. Only an explicit refusal means launch failed.
+        let pipes = match Pipes::start(&self.reaper, self.spec, &self.header, grant, self.deadline)
+        {
+            Ok(Startup::Started(pipes)) => pipes,
+            Ok(Startup::Failed) => return Err(Exit::LaunchFailed),
+            Err(_) => return Err(Exit::IoError),
+        };
+        self.child = Some(pipes);
         self.header = Zeroizing::default();
         Ok(())
     }
 
     fn write(&mut self, grant: &Validity) -> Result<()> {
         while let Some(bytes) = self.input.front() {
+            ensure!(pipe_worker::now()? < self.deadline, "expired command");
             if !grant.live() {
                 return Ok(());
             }
@@ -168,8 +188,11 @@ impl Job {
                 ensure!(end <= self.spec.length.into(), "invalid argv boundary");
                 self.header.extend_from_slice(bytes);
                 self.input.advance();
-                if end == self.spec.length.into() {
-                    self.launch(grant)?;
+                if end == self.spec.length.into()
+                    && let Err(exit) = self.launch(grant)
+                {
+                    self.stop(self.deadline_failure().unwrap_or(exit));
+                    return Ok(());
                 }
                 continue;
             }
@@ -200,25 +223,32 @@ impl Job {
         Ok(())
     }
 
+    fn deadline_failure(&self) -> Option<Exit> {
+        match pipe_worker::now() {
+            Ok(now) if now < self.deadline => None,
+            Ok(_) => Some(Exit::TimedOut),
+            Err(_) => Some(Exit::IoError),
+        }
+    }
+
     pub fn poll(&mut self, grant: Option<&Validity>) {
         if self.exit.is_some() && self.eof.iter().all(Option::is_some) {
             return;
         }
-        if Instant::now() >= self.deadline {
-            self.stop(Exit::TimedOut);
+        if let Some(exit) = self.deadline_failure() {
+            self.stop(exit);
             return;
         }
         if let Some(grant) = grant
             && !self.status().input_closed
             && self.write(grant).is_err()
         {
-            self.stop(if Instant::now() >= self.deadline {
-                Exit::TimedOut
-            } else if self.child.is_some() {
+            let failure = if self.child.is_some() {
                 Exit::IoError
             } else {
                 Exit::LaunchFailed
-            });
+            };
+            self.stop(self.deadline_failure().unwrap_or(failure));
             return;
         }
         if self.drain().is_err() {
@@ -297,10 +327,10 @@ mod tests {
     fn a_short_timeout_does_not_extend_an_incomplete_launch() -> Result<()> {
         let name = "missing".parse().unwrap();
         let (spec, _) = pipe::Command::encode(name, &["true".into()], 1)?;
-        let mut job = Job::new(Owner::Sha256([1; 32]), spec, Reaper::default());
+        let mut job = Job::new(Owner::Sha256([1; 32]), spec, Reaper::default())?;
         // No confirmation or input arrived. Tick just after the 1-second timeout,
         // and then age the clock past the 15-second lost-Welcome limit.
-        job.deadline = Instant::now();
+        job.deadline = pipe_worker::now()?;
         job.poll(None);
         assert_eq!(job.exit, Some(Exit::TimedOut));
         assert!(!job.recover(name, [None; 2]));
@@ -314,6 +344,28 @@ mod tests {
     }
 
     #[test]
+    fn argument_transfer_does_not_restart_the_runtime_budget() -> Result<()> {
+        let name = "slow".parse().unwrap();
+        let (spec, argv) = pipe::Command::encode(name, &["true".into()], 60)?;
+        let mut job = Job::new(Owner::Sha256([1; 32]), spec, Reaper::default())?;
+        let grant = Validity(0..u64::MAX);
+        job.receive(Message::Input(0, &argv[..1]));
+        job.poll(Some(&grant));
+        assert_eq!(job.input.offset(), 1);
+
+        // The suspended interval consumes the remaining budget before the
+        // last fragment arrives. A fresh duration at dispatch would run it.
+        job.deadline = pipe_worker::now()?;
+        job.receive(Message::Input(1, &argv[1..]));
+        job.poll(Some(&grant));
+        assert_eq!(job.exit, Some(Exit::TimedOut));
+        assert!(job.child.is_none());
+        assert_eq!(job.input.offset(), 1);
+        assert!(!job.recover(name, [None; 2]));
+        Ok(())
+    }
+
+    #[test]
     fn deadline_wakes_a_stopped_command_worker() -> Result<()> {
         use crate::pipe_worker::tests::{expect_eof, stop_worker};
 
@@ -323,7 +375,7 @@ mod tests {
         crate::worker::executable()?;
         let (spec, argv) =
             pipe::Command::encode("clock".parse().unwrap(), &["sleep".into(), "10".into()], 20)?;
-        let mut job = Job::new(Owner::Sha256([1; 32]), spec, Reaper::default());
+        let mut job = Job::new(Owner::Sha256([1; 32]), spec, Reaper::default())?;
         let grant = Validity(0..u64::MAX);
         job.receive(Message::Input(0, &argv));
         job.write(&grant)?;
@@ -339,7 +391,7 @@ mod tests {
 
         // Expire only the listener's deadline. The stopped worker still has
         // its original budget, so it must wake up and act on control EOF.
-        job.deadline = Instant::now();
+        job.deadline = pipe_worker::now()?;
         job.poll(Some(&grant));
         assert_eq!(job.status().exit, Some(Exit::TimedOut));
 
@@ -377,7 +429,7 @@ mod tests {
             ],
             1,
         )?;
-        let mut job = Job::new(Owner::Sha256([1; 32]), spec, reaper.clone());
+        let mut job = Job::new(Owner::Sha256([1; 32]), spec, reaper.clone())?;
         job.receive(Message::Input(0, &argv));
         // Launch without draining. A full poll can already have moved
         // the first write into the retransmission window.
@@ -404,7 +456,7 @@ mod tests {
     fn launch_requires_a_live_grant_and_the_original_vector() -> Result<()> {
         let name = "task".parse().unwrap();
         let (spec, mut args) = pipe::Command::encode(name, &["true".into()], 10)?;
-        let mut job = Job::new(Owner::Sha256([0; 32]), spec, Reaper::default());
+        let mut job = Job::new(Owner::Sha256([0; 32]), spec, Reaper::default())?;
         args[0] ^= 1;
         job.receive(Message::Input(0, &args));
         job.poll(Some(&Validity(0..1)));
@@ -420,7 +472,7 @@ mod tests {
     fn both_output_cursors_must_be_recoverable_before_either_moves() -> Result<()> {
         let name = "task".parse().unwrap();
         let (spec, _) = pipe::Command::encode(name, &["true".into()], 10)?;
-        let mut job = Job::new(Owner::Sha256([0; 32]), spec, Reaper::default());
+        let mut job = Job::new(Owner::Sha256([0; 32]), spec, Reaper::default())?;
         for output in &mut job.output {
             output.push(b"data");
         }
@@ -431,7 +483,9 @@ mod tests {
         job.send(|_| Ok(true))?;
         assert!(!job.recover(name, [Some(2), Some(5)]));
         assert_eq!(job.status().base, [0, 0]);
+        let original_end = job.deadline;
         assert!(job.recover(name, [Some(2), Some(1)]));
+        assert_eq!(job.deadline, original_end);
         assert_eq!(job.status().base, [2, 1]);
         assert!(!job.receive(Message::Finish([4, 3])));
         assert!(job.receive(Message::Finish([4, 4])));

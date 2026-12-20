@@ -46,8 +46,14 @@ impl Emulator {
     }
 }
 
+enum ShellWorker {
+    Local(Worker),
+    #[cfg(target_os = "linux")]
+    Split(crate::slot::Slot),
+}
+
 pub struct Terminal {
-    worker: Worker,
+    worker: ShellWorker,
     reader: BufReader<File>,
     written: usize,
     emulator: Emulator,
@@ -86,7 +92,22 @@ pub(crate) fn configure(cmd: &mut Command) -> Result<()> {
 }
 
 impl Terminal {
-    pub fn spawn(cols: u16, rows: u16, reaper: &Reaper) -> Result<Self> {
+    pub fn spawn(
+        cols: u16,
+        rows: u16,
+        reaper: &Reaper,
+        _grant: &crate::handshake::Validity,
+    ) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if reaper.split() {
+            let (cols, rows) = dimensions(cols, rows)?;
+            let emulator = Emulator::new(rows, cols)?;
+            let slot = reaper.take_slot()?;
+            let (master, slave) = slot.open_pty()?;
+            Self::prepare(&master, cols, rows)?;
+            let worker = ShellWorker::Split(slot.shell(slave, _grant)?);
+            return Ok(Self::new(master, worker, emulator));
+        }
         let mut cmd = Worker::command()?;
         configure(&mut cmd)?;
         cmd.arg("--interactive").env("TERM", "xterm-256color");
@@ -101,20 +122,28 @@ impl Terminal {
             rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
         }
         let master = File::from(pair.master);
-        tcsetwinsize(&master, size(cols, rows))?;
+        Self::prepare(&master, cols, rows)?;
+        let worker = ShellWorker::Local(Worker::start(cmd, pair.slave, reaper)?);
+        Ok(Self::new(master, worker, emulator))
+    }
+
+    fn prepare(master: &File, cols: NonZeroU16, rows: NonZeroU16) -> Result<()> {
+        tcsetwinsize(master, size(cols, rows))?;
         let flags = OFlag::from_bits_retain(fcntl(master.as_raw_fd(), FcntlArg::F_GETFL)?);
         fcntl(
             master.as_raw_fd(),
             FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
         )?;
-        let worker = Worker::start(cmd, pair.slave, reaper)?;
+        Ok(())
+    }
 
-        Ok(Self {
+    fn new(master: File, worker: ShellWorker, emulator: Emulator) -> Self {
+        Self {
             worker,
             reader: BufReader::with_capacity(1024, master),
             written: 0,
             emulator,
-        })
+        }
     }
 
     /// Retry the same ordered input record until this returns true. A short
@@ -156,7 +185,12 @@ impl Terminal {
     /// the shell takes it back. Background jobs and builtins are invisible.
     pub fn shell_in_foreground(&self) -> Option<bool> {
         let group = tcgetpgrp(self.reader.get_ref()).ok()?.as_raw_pid();
-        Some(self.worker.owns_group(group.try_into().ok()?))
+        let group = group.try_into().ok()?;
+        Some(match &self.worker {
+            ShellWorker::Local(worker) => worker.owns_group(group),
+            #[cfg(target_os = "linux")]
+            ShellWorker::Split(slot) => slot.owns_group(group),
+        })
     }
 
     pub fn snapshot(&mut self) -> Result<Vec<u8>> {
@@ -173,7 +207,11 @@ impl Terminal {
     pub fn exited(&mut self) -> Result<bool> {
         // Check for exit *before* reading. If the child exits during a read,
         // one more turn will collect its last output before we report exit.
-        let exited = self.worker.exited()?;
+        let exited = match &mut self.worker {
+            ShellWorker::Local(worker) => worker.exited()?,
+            #[cfg(target_os = "linux")]
+            ShellWorker::Split(slot) => slot.try_wait()?.is_some(),
+        };
         let start = Instant::now();
         let drained = self
             .emulator
