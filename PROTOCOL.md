@@ -788,8 +788,11 @@ material.
 
 Using ML-DSA for the user or issuer changes authentication only. The
 WireGuard exchange remains classical and protects both the handover key
-and job traffic. The server depends on a trustworthy clock and checks
-certificate expiry during use. There is no online revocation check.
+and job traffic. See
+[future work on post-quantum key exchange](#future-work-on-post-quantum-key-exchange).
+
+The server depends on a trustworthy clock and checks certificate expiry
+during use. There is no online revocation check.
 
 Treat remote output as untrusted. Deliver literal pipe bytes to redirected
 destinations. `sg` escapes bytes other than printable ASCII, tab, and line
@@ -871,3 +874,63 @@ The MVP listener holds the key itself.
 * Bound the size, reassembly time, and verification work of fragmented
   proofs. Test exact retries, reordered fragments, and lost confirmations
   against the same recovery scenarios as the MAC.
+
+## Future work on post-quantum key exchange
+
+Suppose the server sends `Welcome` on binding `A` after a classical
+handshake. The peers then complete a post-quantum key exchange and
+the client moves to binding `B`. The [handover](#handover) retains the
+same handover key `K` sent on `A`. The new transport keys protect
+traffic on `B`, but cannot protect a recording of the original `Welcome`.
+Learning `K` later cannot revive a retired attachment. Recorded terminal
+input and pipe contents can remain sensitive for years.
+
+### WireGuard v2 and related designs
+
+In December 2026 the WireGuard project announced that it was investigating
+[WireGuard v2](https://lists.zx2c4.com/pipermail/wireguard/2026-December/009817.html).
+The announcement leaves the handshake and algorithms open. Three
+independent projects illustrate different approaches.
+
+* [Rosenpass](https://rosenpass.eu/about/) runs a separate authenticated
+  post-quantum exchange and supplies its result to WireGuard's existing
+  256-bit preshared key (PSK) input. The peers need to associate the
+  keys for both protocols with the same device.
+* [Tailscale v1.106](https://tailscale.com/blog/pqc-key-exchange) adds
+  ephemeral ML-KEM-768 alongside X25519 when both peers support it.
+  The goal is confidentiality against an observer who records traffic
+  today for later decryption.
+* The [PQ-WireGuard research protocol](https://cryptojedi.org/papers/pqwireguard-20210616.pdf)
+  uses key encapsulation mechanisms for both key establishment and
+  peer authentication.
+
+WireGuard v1 can also use a random PSK provisioned offline for each
+pair of devices. A fixed PSK adds protection for recorded traffic
+while it remains secret. It provides no post-quantum forward secrecy
+if the PSK is later disclosed. The
+[handshake](https://www.wireguard.com/protocol/) mixes the PSK into the
+response, after the initiator has sent its encrypted static public key.
+The PSK therefore adds no protection for that identity in the first
+message.
+
+### Implications for ShellGuard
+
+Protecting recorded traffic and authenticating a live peer are separate
+goals. Even when both the user and issuer use ML-DSA, the client relies
+on WireGuard to authenticate the server. A future revision would need
+to specify which device keys to pin and what each handshake guarantees.
+V0.1 defines no post-quantum transport or negotiation.
+
+* **Before login.** If a classical tunnel carries a separate key exchange,
+  wait for a fresh WireGuard handshake that incorporates the resulting
+  PSK before sending `Hello`. Installing a PSK leaves existing traffic
+  keys unchanged. Keep the PSK independent of the handover key.
+* **At each rekey.** Define a [binding](#transport) that commits to the
+  transport version and the complete handshake. Enforce the same peer
+  policy at login and on every handover, with no silent fallback. Check
+  the handshake that authenticated each packet and the one selected for
+  each reply. A delayed packet on `A` still belongs to `A` after the move.
+* **For an existing job.** To replace a handover key delivered on `A`,
+  use a fresh signed [login](#login) on `B`. A successful `Resume` or
+  `Recover` issues a new attachment ID and key. A transport rekey alone
+  grants no access to the job.
