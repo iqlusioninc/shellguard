@@ -163,6 +163,15 @@ distinguishes fixes in this tree from proposed deployment requirements.
   A panic guard cannot enforce a CPU budget or contain process aborts.
 - Stop a worker during teardown. Check that other jobs and timers still
   progress. A startup timeout cannot bound a blocking wait in `Drop`.
+  Stop the command's own worker too. Check the direct child independently
+  after cancellation, deadline expiry, and worker death. A client result
+  or an empty reaper queue cannot establish that the command stopped.
+- Keep child waits under one owner. An error from `try_wait` cannot
+  authorize a numeric signal. Test inherited `SIGCHLD` ignore and lost
+  wait ownership. Interrupt startup while a short-lived child exits.
+- Changing the spawn path can enable an implicit shell. Keep the
+  executable text fixture without a shebang and require a launch failure.
+  Check exact argv, independent EOFs and control descriptor isolation.
 
 ### 5. Validate data even after authenticating its source
 

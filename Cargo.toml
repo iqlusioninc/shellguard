@@ -27,6 +27,7 @@ rand = "0.10"
 rustix = "1"
 sanstun = { package = "iq-sanstun", version = "0.2.0", default-features = false, features = ["handshake-hash", "rust-crypto", "std", "precomputed-x25519-tables"] }
 serde = { version = "1", features = ["derive"] }
+signal-hook = { version = "0.4", default-features = false }
 ssh-key = { version = "0.7.1", default-features = false, features = ["std", "mldsa-standalone", "mldsa44-ed25519", "mldsa87-p384"] }
 tempfile = "3"
 # Source builds use PR 56 for bottom-row wrapping. Cargo drops the Git pin on publication.

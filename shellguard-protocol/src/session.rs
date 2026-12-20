@@ -92,6 +92,10 @@ pub enum SessionRequest {
     New(Option<SessionName>),
     Resume(Option<Selector>),
     List,
+    /// Authorize exactly one program, argument vector, and runtime budget.
+    Exec(crate::pipe::Command),
+    /// Reattach to the original job. Missing offsets select the first unacknowledged bytes.
+    Recover(SessionName, [Option<u64>; 2]),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]

@@ -31,7 +31,7 @@ impl Transfer {
     fn new(claim: Claim, target: Hash) -> Result<Self> {
         ensure!(
             claim.from.binding != target && claim.alternate != Some(target),
-            "ambiguous rekey, check sg sessions before reconnecting"
+            "ambiguous rekey, check the original job before reconnecting"
         );
         Ok(Self {
             claim,
@@ -49,7 +49,7 @@ impl Transfer {
             // predecessors to authorize. A third uncertain move needs a login.
             ensure!(
                 claim.alternate.is_none(),
-                "too many unconfirmed rekeys, check sg sessions before reconnecting"
+                "too many unconfirmed rekeys, check the original job before reconnecting"
             );
             claim.alternate = Some(self.target);
         }
@@ -82,7 +82,7 @@ impl Transfer {
     }
 }
 
-pub(super) fn handover(
+pub(crate) fn handover(
     link: &mut Link,
     id: Id,
     from: Point,
@@ -142,7 +142,7 @@ pub(super) fn handover(
         }
         thread::sleep(TURN);
     }
-    bail!("rekey unconfirmed, check sg sessions before reconnecting")
+    bail!("rekey unconfirmed, check the original job before reconnecting")
 }
 
 #[cfg(test)]

@@ -251,7 +251,7 @@ impl Handshake {
         }
 
         if let Msg::Hello(_, cols, rows, request) = msg {
-            if request == SessionRequest::List {
+            if !matches!(request, SessionRequest::New(_) | SessionRequest::Resume(_)) {
                 if (cols, rows) != (0, 0) {
                     return Ok(());
                 }

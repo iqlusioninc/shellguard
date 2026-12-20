@@ -23,6 +23,20 @@ The package installs the `sg` binary. On Linux, `/usr/bin/sg` may already
 be the system group utility. The examples use Cargo's default install path.
 For prereleases, pass the same `--version` to both install commands.
 
+## Stream a command
+
+Use `--` to pass literal arguments after the host. Use a shell with
+`pipefail` to check the remote program as well as the local reader.
+
+```sh
+set -o pipefail
+"$HOME/.cargo/bin/sg" alice@host.example -- tar -cf - project | tar -tf -
+```
+
+The client forwards stdin, keeps stdout and stderr separate, and waits
+for both output streams before returning the remote status. For deadlines
+and recovery, see [commands and pipes](https://github.com/iqlusioninc/shellguard#commands-and-pipes).
+
 ## Detach and resume
 
 Follow the [loopback setup](https://github.com/iqlusioninc/shellguard#open-a-terminal-by-hand)

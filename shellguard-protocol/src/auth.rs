@@ -474,6 +474,74 @@ mod tests {
     }
 
     #[test]
+    fn recovery_binds_both_offsets_including_absence() -> Result<()> {
+        let mut grant = builder()?;
+        grant
+            .valid_principal("alice")?
+            .extension("permit-pty", "")?;
+        let client = identity(grant)?;
+        let ca = authority(3);
+        let name = "export".parse().unwrap();
+        let request = SessionRequest::Recover(name, [Some(23), None]);
+        let proof = client.sign(&[4; 32], &[5; 32], "alice", request)?;
+        let verify = |op| ca.verify(&[4; 32], &[5; 32], "alice", &proof, op);
+        verify(request)?;
+        for offsets in [
+            [Some(24), None],
+            [Some(23), Some(0)],
+            [None, Some(23)],
+            [None, None],
+        ] {
+            assert!(verify(SessionRequest::Recover(name, offsets)).is_err());
+        }
+        assert!(
+            verify(SessionRequest::Recover(
+                "other".parse().unwrap(),
+                [Some(23), None]
+            ))
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn signature_binds_program_job_and_deadline() -> Result<()> {
+        let mut grant = builder()?;
+        grant
+            .valid_principal("alice")?
+            .extension("permit-pty", "")?;
+        let client = identity(grant)?;
+        let ca = authority(3);
+        let name = "build".parse().unwrap();
+        let (spec, _) = crate::pipe::Command::encode(name, &["true".into()], 60)?;
+        let request = SessionRequest::Exec(spec);
+        let proof = client.sign(&[4; 32], &[5; 32], "alice", request)?;
+        ca.verify(&[4; 32], &[5; 32], "alice", &proof, request)?;
+        for other in [
+            SessionRequest::Exec(crate::pipe::Command {
+                id: "test".parse().unwrap(),
+                ..spec
+            }),
+            SessionRequest::Exec(crate::pipe::Command {
+                digest: [0; 32],
+                ..spec
+            }),
+            SessionRequest::Exec(crate::pipe::Command {
+                seconds: 61,
+                ..spec
+            }),
+            SessionRequest::Recover(name, [None; 2]),
+            SessionRequest::New(Some(name)),
+        ] {
+            assert!(
+                ca.verify(&[4; 32], &[5; 32], "alice", &proof, other)
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn proof_binds_both_session_and_grant() -> Result<()> {
         let mut grant = builder()?;
         grant

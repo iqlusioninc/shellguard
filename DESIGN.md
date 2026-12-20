@@ -101,7 +101,7 @@ WireGuard authenticates the configured peer key. SSH certificate and signature
 verification establish the signing identity and the request it approved.
 The server decides whether that identity may perform the request.
 
-`sgd` and its shells currently share a Unix identity. The shell receives the
+`sgd`, its shells, and piped commands currently share a Unix identity. The shell receives the
 account's file access, groups, process access, and any ambient authority.
 An authorized shell can read daemon files accessible to that account, including
 the default WireGuard private key, and can affect sibling processes. The child
@@ -130,11 +130,12 @@ separately.
 The trust decisions have separate inputs. The subnet router supplies a route
 to the host's UDP socket. The peer pin admits a WireGuard device. The SSH CA
 pin, user certificate, and proof admit an operation. The current rule grants
-all three operations to an eligible user certificate naming the local account
-with an empty `permit-pty` extension and no critical options. While any shells
+shell creation, resume, listing, command execution, and result recovery to
+an eligible user certificate naming the local account with an empty
+`permit-pty` extension and no critical options. While any jobs
 exist, every operation must also use their original subject key. A fresh
 certificate for that same key works. Changing the signing key requires
-retiring all existing shells. There is no online revocation check.
+retiring all existing jobs. There is no online revocation check.
 
 The issuer and subject can each use any of the seven algorithms in the
 [key table](README.md#login-keys-and-user-cas).
@@ -165,7 +166,7 @@ wire format.
 | Pending challenge | One attempt ID and handshake hash. A repeated hello must match geometry and request. Fragments and ACKs stay on that hash. | Superseded, completed, or 15 seconds from issue |
 | Verification | One worker. The listener checks the original deadline, the reply binding and the certificate's half-open validity interval again at admission. | One decision or discard |
 | Login receipt | Only the same attempt, binding, and exact completing packet can recover a reply. | One slot for the current unconfirmed welcome and one for the latest other result. Both expire after 15 seconds. |
-| Attachment | Random 128-bit ID, monotonic epoch, approved handshake, live certificate, and independent MAC key. Only a proof can move it. | Expiry, detach, replacement after quiet time, or PTY removal |
+| Attachment | Random 128-bit ID, monotonic epoch, approved handshake, live certificate, and independent MAC key. Only a proof can move it. | Expiry, detach, replacement after quiet time, or job removal |
 | Handover | One challenge per pending attempt and target. Require a complete proof in one datagram. Verify off-thread, then recheck the current grant and actual sending channel. | One decision, displacement or 30 seconds |
 | Move receipt | Only the full exact proof on the approved successor can recover the same epoch. The successor must still be live. | Another commit, loss of authority or 30 seconds from commit |
 | Detach receipt | Same ID, epoch and original detach binding, within certificate validity. | Replaced, new attachment or 15 seconds |
@@ -178,7 +179,7 @@ authentication. It has no authority to operate that job.
 
 Earlier versions accepted an attachment ID on a different handshake.
 The same binding and scope checks apply here to normal input, resize,
-screen pulls, and teardown. Unknown and mismatched scopes get the same
+screen pulls, command streams, and teardown. Unknown and mismatched scopes get the same
 `Unavailable` response. Only a genuine close returns `Closed`.
 An unconfirmed detach is still ambiguous. Use a fresh signed listing.
 
@@ -198,7 +199,7 @@ checks the certified subject's signature using SHA-512 in the namespace
 `shellguard-auth@iqlusion.io`. The user's signing key is dropped when
 authentication returns.
 
-For a successful `New` or `Resume`, the server returns
+For a successful `New`, `Resume`, `Exec`, or `Recover`, the server returns
 `Welcome(attempt, attachment, slot, key)` on the authenticated login
 binding. The key is an independent 32-byte random value for this attachment.
 An inventory or refusal uses `Login(attempt, result)` and carries no key.
@@ -275,10 +276,87 @@ monotonic maximum lease remains future work.
 
 Closing the PTY and reaping the
 direct child can leave independent descendants running. The daemon waits
-indefinitely for its first shell. When the last attached job closes, it
+indefinitely for its first job. When the last attached job closes, it
 spends up to one second answering retries of the final ACK with new logins
 disabled, then exits.
 Closing one job no longer blocks the event loop for repeated sends.
+
+### Commands without a PTY
+
+`Exec` and `Recover` are distinct signed operations. Both use zero terminal
+dimensions and reserve slot zero in the welcome. The prototype requires
+the existing unrestricted shell grant. This is full account access, even
+if the caller is an automation tool. A dedicated restricted command policy
+would need its own authorization and process isolation.
+
+A welcome for `Exec` reserves one command. It does not report a successful
+launch. The signature covers the job name, timeout, byte length, and
+BLAKE2s digest of the exact NUL-terminated Unix argument vector. The
+listener collects that bounded prefix on the authorized input stream,
+checks it against the signed request, and rechecks certificate validity
+before spawning. Only subsequent bytes can reach the child's stdin.
+The listener starts a same-UID copy of `sgd` with the shell environment
+allowlist, without `TERM`. A private socket carries the signed description,
+the exact argument bytes, both certificate bounds, and an absolute
+monotonic deadline. The worker calls [`setsid`](https://man7.org/linux/man-pages/man2/setsid.2.html)
+without acquiring a controlling terminal. It checks the vector, validity
+interval, and deadline again before starting the program in its own
+process group. The listener receives the three pipe descriptors over
+[`SCM_RIGHTS`](https://man7.org/linux/man-pages/man7/unix.7.html).
+The command never inherits a control socket. Closing the worker's
+copies lets each stream reach EOF independently.
+
+On Linux the worker starts a private `sgd pipe-exec` in the command's
+process group. This single-threaded helper becomes the program by
+calling `execv`. It arms [parent-death SIGKILL](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html),
+then checks its parent against the socket pair's original peer credentials.
+If the worker died before the signal was armed, the parent check fails.
+The helper validates the signed vector, installs the three standard
+streams and sends their other ends to the worker. The worker checks for
+listener cancellation again before authorizing exec. Each exec attempt
+checks both certificate bounds and the original monotonic deadline.
+Using `execv` for each PATH candidate avoids the implicit shell fallback
+that `execvp` can perform on unrecognized executables.
+
+Before forwarding any pipes, the worker requires the ready record with
+all three descriptors and checks the private close-on-exec socket for a
+launch error. An explicit failure or early EOF fails startup. A fatal
+signal at the final exec boundary can look like a program terminated by
+that signal. Neither a startup record nor an exit code proves which
+side effects occurred. Other Unix targets use the normal Rust spawn
+path and its exec-error reporting.
+
+The worker watches for control socket closure and enforces the original
+deadline independently of the listener. Only the worker signals the
+command group, while its leader is still unreaped. It reaps the direct
+child and reports the exit reason on the private socket. The listener
+also bounds setup and output collection by the same deadline. A delayed
+listener can delay reporting the result. Scheduling and uninterruptible
+kernel operations can delay termination. Linux clears the parent-death
+setting on some credential changes and privileged execs. The command
+can also clear it itself. Other Unix targets have no equivalent guard
+here. In these cases worker death can leave even the direct command
+running. Descendants can escape the group or outlive its leader. A
+timeout never proves that a retry is safe.
+
+The attachment checks apply before every command operation and outbound
+datagram. A rekey preserves the queues, partial writes, deadline, and
+final status. Each receiver acknowledges contiguous local writes. The
+server holds only the unacknowledged output window and the process result.
+A blocked consumer can stall the child. Acknowledgments establish neither
+durable storage nor successful downstream processing.
+
+After 15 quiet seconds a fresh signed `Recover` can replace the attachment.
+Certificate expiry retires it immediately. Recovery checks ownership and
+both requested output offsets before releasing a prefix. It closes stdin,
+drops any unwritten input, and creates a new scope and handover key.
+The command is discarded after five minutes without contact, on explicit
+cancellation, or on confirmation of both output lengths and the result.
+Until the complete argument vector arrives, a reservation expires after
+15 seconds without contact, even if a shorter deadline has already fired.
+Recovery cannot extend an incomplete reservation.
+The listener keeps no durable record of completed names. A fresh `Exec`
+after cleanup can therefore repeat side effects.
 
 ### Launch and terminal handoff
 
@@ -298,13 +376,22 @@ control-channel closure, the worker stops and reaps its direct child. The
 listener still owns the PTY master, keys, and emulator. Worker failure and
 whole-job recovery still require supervisor policy.
 
-Teardown can stall other jobs. `Worker::drop` waits synchronously on the
-serving thread with no deadline. In a Linux worker test, stopping the
-worker with `SIGSTOP` held teardown for the full 1.5-second observation
-window. It finished after `SIGCONT`. The startup timeout does not cover
-this wait. A same-UID process can already signal the listener directly.
-Treat this as an availability and containment issue. Move reaping and
-bounded escalation into the supervisor and test a stalled sibling.
+Each daemon process installs a non-reaping `SIGCHLD` handler before
+spawning. An inherited ignore disposition could otherwise allow the
+kernel to reap a child between a wait and a signal. Only the owning
+process waits for that child. A failed wait never authorizes a numeric
+signal. An `ECHILD` result releases a stale reaper slot. Timed startup
+socket operations retry interruption by a child's exit.
+
+Teardown closes the private socket and sends `SIGCONT` to a live worker
+so a stopped worker can process EOF and clean up its job. The listener
+never resumes the command group. It defers unfinished workers to a
+per-listener queue. Each turn uses `try_wait` and signals workers still
+present after 500 ms. The listener refuses new launches while five or
+more workers await reaping. With four PTYs and one command, live and
+retiring workers together stay bounded. After the last session closes,
+shutdown allows up to one second for final cleanup. These limits apply
+to direct workers. Same-UID processes can still interfere with each other.
 
 The interactive client saves the input terminal settings and suppresses
 echo while waiting for login. It preserves the original line discipline
@@ -312,7 +399,9 @@ and signal handling flags until a welcome, then enters raw mode. A refusal
 or timeout used to leave queued input for the invoking shell. At handoff,
 including failed authentication, it uses [`TCSAFLUSH`](https://man7.org/linux/man-pages/man3/termios.3.html)
 to restore those settings and discard queued input together. This drops
-intentional typeahead too. A signal waiter asks the main loop to exit on
+intentional typeahead too. Foreground command recovery uses the same
+guard even though it never forwards stdin. A background recovery leaves
+the foreground group's terminal alone. A signal waiter asks the main loop to exit on
 `SIGHUP`, `SIGINT`, `SIGQUIT`, or `SIGTERM`. Cleanup is cooperative. Future
 input, a stuck write, suspension, abrupt termination, and restoration errors
 remain outside this guarantee.
