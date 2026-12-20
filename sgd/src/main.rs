@@ -6,6 +6,8 @@ mod handshake;
 mod pipe_worker;
 mod reply;
 mod server;
+#[cfg(target_os = "linux")]
+mod slot;
 mod terminal;
 mod worker;
 
@@ -19,7 +21,7 @@ use clap::{Parser, Subcommand};
 use nix::unistd::Uid;
 use shellguard_protocol::{Link, account, auth::Authority, config_dir, keys};
 
-/// Serve ShellGuard terminals and commands as the current unprivileged account.
+/// Serve ShellGuard terminals and commands under a fixed unprivileged account.
 #[derive(Parser)]
 #[command(name = "sgd", version)]
 struct Cli {
@@ -35,6 +37,14 @@ struct Cli {
     /// of the user key. Bare Ed25519 and P-384 CAs are not post-quantum secure.
     #[arg(long)]
     user_ca: Option<PathBuf>,
+    /// Prevent privilege gains through exec in Linux jobs.
+    ///
+    /// Set false only by local policy. An inherited restriction cannot be
+    /// cleared. Configure the privsep listener and worker identically. The
+    /// listener and monitor themselves always run with no_new_privs.
+    #[cfg(target_os = "linux")]
+    #[arg(long, global = true, action = clap::ArgAction::Set, default_value_t = true)]
+    no_new_privs: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -43,6 +53,47 @@ struct Cli {
 enum Command {
     /// Create local WireGuard keys, print the public key, and exit.
     Init,
+    /// Run a privilege-separated listener for one shell or command.
+    ///
+    /// The service manager must provision a worker on stdin and a
+    /// deadline monitor on stdout under separate unprivileged accounts.
+    #[cfg(target_os = "linux")]
+    Privsep {
+        /// Dedicated monitor account. Provide the private socket on stdout.
+        #[arg(long)]
+        monitor: String,
+        /// Canonical Unix account of the already running worker.
+        #[arg(long)]
+        login: String,
+        /// Enrolled OpenSSH SHA256 fingerprint of the user key.
+        #[arg(long)]
+        subject: shellguard_protocol::auth::Owner,
+        /// Dedicated supplementary group shared only with this worker.
+        #[arg(long)]
+        tty_gid: u32,
+    },
+    /// Wait for one launch from the provisioned listener on stdin.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    SlotWorker {
+        /// Canonical Unix account of the listener.
+        #[arg(long)]
+        listener: String,
+        /// Dedicated supplementary group shared only with this listener.
+        #[arg(long)]
+        tty_gid: u32,
+    },
+    /// Guard one preassigned unit by exiting when its absolute deadline expires.
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    SlotMonitor {
+        /// Listener account on the private socket passed as stdin.
+        #[arg(long)]
+        listener: String,
+        /// Lifetime ceiling from monitor startup, including idle time.
+        #[arg(long, value_parser=clap::value_parser!(u32).range(1..))]
+        max_seconds: u32,
+    },
     // Private entry point. The daemon supplies a socket and a PTY. Keep
     // the normal UID checks ahead of dispatch, even for local invocation.
     #[command(hide = true)]
@@ -57,8 +108,47 @@ enum Command {
     PipeExec,
 }
 
+// This is a per-thread, irreversible flag. Install it before creating any
+// threads or parsing requests, including on a freshly invoked worker.
+#[cfg(target_os = "linux")]
+fn restrict_exec(required: bool) -> Result<()> {
+    use nix::unistd::{getresgid, getresuid};
+    use rustix::thread::{capabilities, no_new_privs, set_no_new_privs};
+
+    if required {
+        set_no_new_privs(true).context("set no_new_privs")?;
+    }
+    ensure!(
+        no_new_privs()? == required,
+        "no_new_privs does not match local policy (an inherited flag cannot be cleared)"
+    );
+    let uid = getresuid()?;
+    let gid = getresgid()?;
+    ensure!(
+        uid.real == uid.effective
+            && uid.real == uid.saved
+            && gid.real == gid.effective
+            && gid.real == gid.saved,
+        "sgd refuses changed or saved credentials"
+    );
+    let caps = capabilities(None)?;
+    ensure!(
+        caps.effective.is_empty() && caps.permitted.is_empty() && caps.inheritable.is_empty(),
+        "sgd requires empty process capability sets"
+    );
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    #[cfg(target_os = "linux")]
+    restrict_exec(
+        cli.no_new_privs
+            || matches!(
+                cli.command,
+                Some(Command::Privsep { .. } | Command::SlotMonitor { .. } | Command::Init)
+            ),
+    )?;
     let uid = Uid::effective();
     ensure!(
         !uid.is_root() && Uid::current() == uid,
@@ -76,16 +166,122 @@ fn main() -> Result<()> {
     if matches!(cli.command, Some(Command::PipeExec)) {
         return pipe_worker::launch::exec();
     }
+    #[cfg(target_os = "linux")]
+    if let Some(Command::SlotMonitor {
+        listener,
+        max_seconds,
+    }) = &cli.command
+    {
+        return slot::monitor::run(listener, *max_seconds);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(Command::SlotWorker { listener, tty_gid }) = &cli.command {
+        return slot::run(listener, *tty_gid, cli.no_new_privs);
+    }
     let dir = config_dir(cli.config_dir)?;
     if matches!(cli.command, Some(Command::Init)) {
         return keys::init(&dir);
     }
     worker::close_on_exec()?;
+    #[cfg(target_os = "linux")]
+    let mode = if matches!(cli.command, Some(Command::Privsep { .. })) {
+        "privsep"
+    } else {
+        "ordinary"
+    };
+    let (user, sessions) = match cli.command {
+        #[cfg(target_os = "linux")]
+        Some(Command::Privsep {
+            monitor,
+            login,
+            subject,
+            tty_gid,
+        }) => {
+            ensure!(subject.is_sha256(), "expected a SHA256 subject fingerprint");
+            let slot = slot::Slot::connect(&login, tty_gid, cli.no_new_privs, &monitor)?;
+            (login, server::Sessions::split(subject, slot))
+        }
+        None => (account()?, server::Sessions::default()),
+        _ => anyhow::bail!("invalid listener mode"),
+    };
     let authority = Authority::load(&cli.user_ca.unwrap_or_else(|| dir.join("user_ca.pub")))?;
     let socket = UdpSocket::bind(cli.listen).with_context(|| format!("bind {}", cli.listen))?;
     let bound = socket.local_addr()?;
     let link = Link::new(socket, None, keys::secret(&dir)?, keys::peer(&dir)?)?;
-    let user = account()?;
+    #[cfg(target_os = "linux")]
+    eprintln!(
+        "Listening on {bound} for {user} (mode={mode}, job no_new_privs={})",
+        cli.no_new_privs
+    );
+    #[cfg(not(target_os = "linux"))]
     eprintln!("Listening on {bound} for {user}");
-    server::serve(link.into(), authority, &user)
+    server::serve(link.into(), authority, &user, sessions)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privsep_is_explicit_and_helpers_are_hidden() {
+        use clap::CommandFactory;
+
+        let cli = Cli::command();
+        let visible = cli
+            .get_subcommands()
+            .filter(|command| !command.is_hide_set())
+            .map(|command| command.get_name())
+            .collect::<Vec<_>>();
+        assert_eq!(visible, ["init", "privsep"]);
+        assert!(Cli::try_parse_from(["sgd"]).unwrap().command.is_none());
+        assert!(Cli::try_parse_from(["sgd", "privsep"]).is_err());
+        let subject = shellguard_protocol::auth::Owner::Sha256([1; 32]).to_string();
+        let cli = Cli::try_parse_from([
+            "sgd",
+            "privsep",
+            "--login",
+            "alice",
+            "--subject",
+            &subject,
+            "--tty-gid",
+            "42",
+            "--monitor",
+            "timer",
+        ])
+        .unwrap();
+        assert!(matches!(cli.command, Some(Command::Privsep { .. })));
+        assert!(cli.no_new_privs);
+    }
+
+    #[test]
+    fn no_new_privs_defaults_on_and_requires_an_explicit_value() {
+        assert!(Cli::try_parse_from(["sgd"]).unwrap().no_new_privs);
+        assert!(
+            Cli::try_parse_from(["sgd", "--no-new-privs=true"])
+                .unwrap()
+                .no_new_privs
+        );
+        assert!(
+            !Cli::try_parse_from(["sgd", "--no-new-privs=false"])
+                .unwrap()
+                .no_new_privs
+        );
+        for arg in ["--no-new-privs", "--no-new-privs=maybe"] {
+            assert!(Cli::try_parse_from(["sgd", arg]).is_err());
+        }
+        let args = [
+            "sgd",
+            "slot-worker",
+            "--listener",
+            "guard",
+            "--tty-gid",
+            "42",
+        ];
+        assert!(Cli::try_parse_from(args).unwrap().no_new_privs);
+        assert!(
+            !Cli::try_parse_from(args.into_iter().chain(["--no-new-privs=false"]))
+                .unwrap()
+                .no_new_privs
+        );
+    }
 }

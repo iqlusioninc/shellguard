@@ -262,22 +262,32 @@ pub fn run(
         },
         result: None,
     };
-    let (binding, session, key) =
-        match client::authenticate(&mut link, user, identity, (0, 0), request, Some(&shutdown))? {
-            Admission::Attached {
-                binding,
-                session,
-                key,
-                number: 0,
-            } => (binding, session, key),
-            Admission::Reply(LoginReply::Busy) => {
-                bail!("another attachment or retained command occupies this listener")
+    let (binding, session, key) = match client::authenticate(
+        &mut link,
+        user,
+        identity,
+        (0, 0),
+        request,
+        Some(&shutdown),
+    )? {
+        Admission::Attached {
+            binding,
+            session,
+            key,
+            number: 0,
+        } => (binding, session, key),
+        Admission::Reply(LoginReply::Busy) => bail!("listener busy with a shell or command"),
+        Admission::Reply(LoginReply::Unavailable) => {
+            if let SessionRequest::Exec(spec) = request {
+                bail!(
+                    "command reservation unavailable. Check certificate validity or try a shorter --timeout (requested {}s)",
+                    spec.seconds
+                );
             }
-            Admission::Reply(LoginReply::Unavailable) => {
-                bail!("command or requested offsets unavailable")
-            }
-            _ => bail!("command login refused"),
-        };
+            bail!("command or requested offsets unavailable")
+        }
+        _ => bail!("command login refused"),
+    };
     let mut approved = Point { binding, epoch: 0 };
     let mut last_reply = Instant::now();
     let mut next = last_reply;

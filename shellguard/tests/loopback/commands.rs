@@ -78,6 +78,134 @@ impl Pair {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn listener_and_pipe_command_have_no_new_privs() -> Result<()> {
+    if Uid::effective().is_root() {
+        return Ok(());
+    }
+    check_pipe_policy(true)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn no_new_privs_opt_out_reaches_pipe_and_shell() -> Result<()> {
+    if Uid::effective().is_root() || nix::sys::prctl::get_no_new_privs()? {
+        eprintln!("opt-out requires an unprivileged runner with NoNewPrivs initially clear");
+        return Ok(());
+    }
+    check_pipe_policy(false)?;
+    login_with_policy(Identity::MlDsa(Algorithm::MlDsa44), false)
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn inherited_no_new_privs_rejects_opt_out() -> Result<()> {
+    let mut cmd = listener_command(false);
+    // Set the irreversible bit on a disposable thread. Even with no
+    // credentials available, startup must fail specifically on policy.
+    let out = thread::spawn(move || -> Result<Output> {
+        nix::sys::prctl::set_no_new_privs()?;
+        Ok(cmd
+            .env_clear()
+            .args(["--config-dir", "/dev/null"])
+            .output()?)
+    })
+    .join()
+    .unwrap()?;
+    ensure!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("cannot be cleared"),
+        "{out:?}"
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_pipe_policy(enabled: bool) -> Result<()> {
+    let pair = Pair::new()?;
+    let (listener, addr) = pair.start_with(listener_command(enabled))?;
+    let pid = listener.0.process_id().context("listener PID")?;
+    check_no_new_privs(
+        "listener",
+        &fs::read_to_string(format!("/proc/{pid}/status"))?,
+        enabled,
+    )?;
+    // The command reads its own kernel state after the worker's final exec.
+    let result = pair
+        .client(&addr)
+        .args(["--", "cat", "/proc/self/status"])
+        .output()?;
+    ensure!(result.status.success(), "command exited {}", result.status);
+    check_no_new_privs("command", std::str::from_utf8(&result.stdout)?, enabled)
+}
+
+#[test]
+fn independent_listeners_keep_named_jobs_separate() -> Result<()> {
+    if Uid::effective().is_root() {
+        return Ok(());
+    }
+    // Both listeners run as the test UID. This covers V0.1 endpoint and
+    // issuer selection. Cross-UID isolation needs a separate deployment.
+    let first = Pair::new()?;
+    let second = Pair::new()?;
+    let (mut listener, a) = first.start()?;
+    let (_other, b) = second.start()?;
+    assert_ne!(a, b);
+    fs::write(first.server.join("endpoint"), b"A")?;
+    fs::write(second.server.join("endpoint"), b"B")?;
+
+    // The correct device pairing alone cannot authorize the other CA's
+    // certificate, even though both name the same local account.
+    let denied = Command::new(SG)
+        .env_clear()
+        .arg("--config-dir")
+        .arg(&first.client)
+        .args(["sessions", "-i"])
+        .arg(second.client.join(second.key))
+        .arg(&a)
+        .output()?;
+    assert!(!denied.status.success() && denied.stdout.is_empty());
+    assert!(String::from_utf8(denied.stderr)?.contains("login refused"));
+
+    // Wait for B's marker before starting A. Keep B's stdin open so the
+    // two commands named "build" necessarily overlap.
+    let mut job = second
+        .client(&b)
+        .args(["--job", "build", "--timeout", "30"])
+        .args(["--", "cat", "endpoint", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut output = job.stdout.take().unwrap();
+    let mut input = job.stdin.take().unwrap();
+    let mut job = Process(Box::new(job));
+    let mut marker = [0];
+    output.read_exact(&mut marker)?;
+    assert_eq!(&marker, b"B");
+
+    let result = first
+        .client(&a)
+        .args(["--job", "build", "--", "cat", "endpoint"])
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"A");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while listener.0.try_wait()?.is_none() {
+        ensure!(Instant::now() < deadline, "first listener did not exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(listener.0.wait()?.success());
+
+    // Exercise both directions again after A's listener has exited.
+    input.write_all(b"still running")?;
+    drop(input);
+    let mut rest = Vec::new();
+    output.read_to_end(&mut rest)?;
+    assert!(job.0.wait()?.success());
+    assert_eq!(rest, b"still running");
+    Ok(())
+}
+
 #[test]
 fn inherited_ignored_sigchld_preserves_the_real_exit_code() -> Result<()> {
     if Uid::effective().is_root() {

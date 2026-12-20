@@ -19,7 +19,7 @@ anyhow.workspace = true
 clap.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "signal", "term"] }
 postcard.workspace = true
-rustix = { workspace = true, features = ["fs", "net", "process", "stdio", "termios", "time"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "pty", "stdio", "termios", "thread", "time"] }
 shellguard-protocol.workspace = true
 signal-hook.workspace = true
 vt100.workspace = true
@@ -32,4 +32,9 @@ workspace = true
 [[example]]
 name = "authorization"
 path = "examples/authorization/main.rs"
+test = true
+
+[[example]]
+name = "privsep"
+path = "examples/privsep/main.rs"
 test = true

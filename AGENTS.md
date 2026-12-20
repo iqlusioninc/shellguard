@@ -62,6 +62,16 @@
 - Keep the listener unprivileged. Review credential storage, child credentials,
   inherited descriptors, and job teardown together. Every copy of a PTY
   master grants access until it closes.
+- Default Linux jobs to `no_new_privs`. Only explicit local service policy
+  may opt out. Test both settings through PTY and pipe exec, including
+  mismatched privsep units. Never let remote input or a retry set policy.
+- In Linux `sgd privsep` the manager assigns the UID and the listener supplies
+  the job descriptors. Reject an impossible `Exec` deadline before `Welcome`
+  without spending the slot. Recheck the original deadline at dispatch.
+  Never fall back to local spawn, retry an uncertain launch, or signal a
+  PID reported by the worker. Exercise the
+  [two-account test](sgd/tests/privsep.md) in a disposable VM when changing
+  that boundary.
 
 ## Review rules learned from the spike
 

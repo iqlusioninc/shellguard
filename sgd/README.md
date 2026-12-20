@@ -11,8 +11,24 @@ and runs interactive shells in pseudoterminals or a command with three
 pipes. It keeps the screen up to date while the client is detached.
 
 **Experimental.** Use disposable keys, a dedicated test CA, and an isolated
-Unix account. The daemon refuses to run as root. The shell runs under the
-daemon's UID and can read its keys.
+Unix account. The daemon refuses to run as root. In the default mode the
+shell shares the daemon's UID and can read its keys.
+
+Linux jobs run with `no_new_privs` by default. This prevents ordinary
+setuid `sudo` and file capability elevation through exec. An administrator
+may start `sgd --no-new-privs=false` to leave that bit unset. A manager
+that already set it makes this opt-out fail at startup. With `sgd privsep` set
+the same job policy on the listener and worker. The listener and timer
+remain restricted. The client cannot choose this policy. An elevated process
+can survive detach and accept input on resume. Use a separate account
+for administrative access.
+
+On Linux, `sgd privsep` opts into privilege separation. The service
+manager must supply two connected socket pairs, three fixed unprivileged
+accounts, service dependencies and a watchdog. The listener reports the
+mode and job `no_new_privs` policy at startup. Missing or mismatched
+services cannot trigger local execution. See the [VM test](tests/privsep.md)
+for the manager configuration and its limitations.
 
 ## Install
 
@@ -45,8 +61,9 @@ that will run the shells.
 sgd --config-dir "$demo/host" --listen 127.0.0.1:51821
 ```
 
-The default address is loopback. One [piped command](https://github.com/iqlusioninc/shellguard#commands-and-pipes)
-can run while shells are detached. It has the same account privileges
+The default address is loopback. In ordinary mode one [piped command](https://github.com/iqlusioninc/shellguard#commands-and-pipes)
+can run while shells are detached. Privsep allows one shell or one
+command per listener lifetime. A command has the same account privileges
 as a shell. The daemon exits after the last job closes. See the [design notes](https://github.com/iqlusioninc/shellguard/blob/main/DESIGN.md)
 for the deployment limits.
 

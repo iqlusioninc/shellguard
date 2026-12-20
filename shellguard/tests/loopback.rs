@@ -29,6 +29,26 @@ use support::{Process, run};
 const SG: &str = env!("CARGO_BIN_EXE_sg");
 const LOCAL: &str = "127.0.0.1:0";
 
+fn listener_command(no_new_privs: bool) -> Command {
+    let mut cmd = Command::new(support::server());
+    if !no_new_privs {
+        cmd.arg("--no-new-privs=false");
+    }
+    cmd
+}
+
+#[cfg(target_os = "linux")]
+fn check_no_new_privs(role: &str, status: &str, enabled: bool) -> Result<()> {
+    let flag = status
+        .lines()
+        .find_map(|line| line.strip_prefix("NoNewPrivs:"));
+    ensure!(
+        flag.map(str::trim) == Some(if enabled { "1" } else { "0" }),
+        "{role}: NoNewPrivs={flag:?}"
+    );
+    Ok(())
+}
+
 #[test]
 fn help_and_wireguard_key_pipeline() -> Result<()> {
     let help = Command::new(SG).env_clear().arg("--help").output()?;
@@ -272,6 +292,10 @@ fn mldsa87_p384_login_recovers_a_lost_fragment() -> Result<()> {
 }
 
 fn login(identity: Identity) -> Result<()> {
+    login_with_policy(identity, true)
+}
+
+fn login_with_policy(identity: Identity, no_new_privs: bool) -> Result<()> {
     let mldsa = matches!(identity, Identity::MlDsa(_));
     if Uid::effective().is_root() {
         eprintln!("requires a non-root user");
@@ -305,7 +329,7 @@ fn login(identity: Identity) -> Result<()> {
     relay.set_nonblocking(true)?;
     let target = UdpSocket::bind(LOCAL)?.local_addr()?;
     let mut listener = Process(Box::new(
-        Command::new(support::server())
+        listener_command(no_new_privs)
             .args(["--config-dir", ".", "--listen", &target.to_string()])
             .env_clear()
             .env("SHELL", "/bin/sh")
@@ -418,6 +442,9 @@ fn login(identity: Identity) -> Result<()> {
             // A mixed deployment can therefore warn about either role alone.
             let warnings = seen.matches("is not post-quantum secure").count();
             assert_eq!(warnings, if mldsa { 0 } else { 2 }, "{seen:?}");
+            // Inspect the interactive shell itself, independently of PTY echo.
+            #[cfg(target_os = "linux")]
+            input.write_all(b"cat /proc/$$/status > shell-status; ")?;
             // The command line itself never contains either expanded marker.
             input.write_all(
                 b"printf 'old-%s\\n' frame; sleep 1; \
@@ -460,6 +487,12 @@ fn login(identity: Identity) -> Result<()> {
             );
             ensure!(lost_exit_reply, "no reply dropped on logout");
             assert_eq!(fs::read(witness)?, b"xy", "input repeated or reordered");
+            #[cfg(target_os = "linux")]
+            check_no_new_privs(
+                "shell",
+                &fs::read_to_string(server.join("shell-status"))?,
+                no_new_privs,
+            )?;
             return Ok(());
         }
         thread::sleep(Duration::from_millis(3));
