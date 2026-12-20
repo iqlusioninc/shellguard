@@ -1,9 +1,12 @@
 [package]
 name = "sgd"
-version = "0.0.1"
+version = "0.1.0-pre"
 edition.workspace = true
 rust-version.workspace = true
-description = "Unprivileged ShellGuard terminal server"
+description = "Unprivileged ShellGuard daemon for resumable remote shells over WireGuard"
+readme = "README.md"
+keywords = ["ssh", "wireguard", "remote-shell", "terminal", "pty"]
+categories = ["command-line-utilities", "network-programming"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/iqlusioninc/shellguard"
 

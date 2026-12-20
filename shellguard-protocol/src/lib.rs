@@ -1,8 +1,4 @@
-//! ShellGuard's WireGuard link, SSH certificate login, and screen protocol.
-//!
-//! Only this crate talks to sanstun. Both endpoints share the message codec,
-//! proof fragmentation, and acknowledged screen state. Each binary owns its
-//! own terminal I/O and session policy.
+#![doc = include_str!("../README.md")]
 
 pub mod auth;
 pub mod display;

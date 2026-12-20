@@ -1,9 +1,13 @@
 [package]
 name = "shellguard-protocol"
-version = "0.0.1"
+version = "0.1.0-pre"
 edition.workspace = true
 rust-version.workspace = true
-description = "ShellGuard transport, authentication, and terminal synchronization"
+description = "ShellGuard transport, OpenSSH certificate authentication, and terminal synchronization"
+readme = "README.md"
+documentation = "https://docs.rs/shellguard-protocol"
+keywords = ["ssh", "wireguard", "shellguard", "authentication", "terminal"]
+categories = ["network-programming", "authentication"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/iqlusioninc/shellguard"
 

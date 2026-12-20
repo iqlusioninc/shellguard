@@ -1,0 +1,51 @@
+# Releasing ShellGuard
+
+Each tag publishes one crate. The [publish workflow](.github/workflows/publish.yml)
+matches the tag against Cargo metadata, runs the package tests, and does a
+dry run. Only the subsequent publish job can request a crates.io token.
+
+## Trusted Publishing
+
+Use the [GitHub environment](https://github.com/iqlusioninc/shellguard/settings/environments)
+named `publish`. Restrict deployments to release tags and limit who can
+create those tags. Configure a GitHub trusted publisher on crates.io for
+each package.
+
+| Package settings | Release tag pattern |
+| --- | --- |
+| [shellguard-protocol](https://crates.io/crates/shellguard-protocol/settings/new-trusted-publisher) | `shellguard-protocol/v*` |
+| [shellguard](https://crates.io/crates/shellguard/settings/new-trusted-publisher) | `shellguard/v*` |
+| [sgd](https://crates.io/crates/sgd/settings/new-trusted-publisher) | `sgd/v*` |
+
+All three entries use the same values.
+
+| Field | Value |
+| --- | --- |
+| Repository owner | `iqlusioninc` |
+| Repository name | `shellguard` |
+| Workflow filename | `publish.yml` |
+| Environment | `publish` |
+
+## Release order
+
+Update each affected manifest, the workspace's `shellguard-protocol`
+requirement, and `Cargo.lock`. Check the complete set before tagging.
+
+```sh
+cargo test --workspace --locked
+cargo publish --workspace --locked --dry-run
+```
+
+The workspace dry run builds dependent packages together. A tag build
+resolves its dependencies from crates.io, so publish the protocol first.
+The following sequence uses `0.1.0-pre`.
+
+1. Push `shellguard-protocol/v0.1.0-pre` from the reviewed release commit.
+2. Wait until `cargo info --registry crates-io shellguard-protocol@0.1.0-pre`
+   finds the new version.
+3. Push `shellguard/v0.1.0-pre` and `sgd/v0.1.0-pre` from that commit.
+   These two can run in parallel.
+
+Check the daemon archive's `Cargo.lock` when reviewing terminal changes.
+Cargo uses the registry version of `vt100` in the archive even when the
+source checkout tracks a Git revision.

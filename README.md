@@ -1,12 +1,18 @@
 # ShellGuard
 
+[![Crates.io](https://img.shields.io/crates/v/shellguard.svg)](https://crates.io/crates/shellguard)
+[![Workspace](https://github.com/iqlusioninc/shellguard/actions/workflows/workspace.yml/badge.svg?branch=main)](https://github.com/iqlusioninc/shellguard/actions/workflows/workspace.yml)
+[![Protocol docs](https://docs.rs/shellguard-protocol/badge.svg)](https://docs.rs/shellguard-protocol)
+[![MSRV](https://img.shields.io/crates/msrv/shellguard.svg)](Cargo.toml)
+[![License](https://img.shields.io/crates/l/shellguard.svg)](#license)
+
 ShellGuard is a Rust experiment in interactive remote login over WireGuard.
 The `sg` client and `sgd` server exchange UDP datagrams directly. The server
 runs an interactive shell in a PTY, consumes its output continuously, and
 sends the current screen on demand. A reconnect can skip the entire output
 history.
 
-This spike pairs one WireGuard peer with one unprivileged Unix account.
+ShellGuard pairs one WireGuard peer with one unprivileged Unix account.
 **Only use disposable keys, a dedicated test CA, and an isolated test account.**
 The shell runs under the daemon's UID and can read its keys. Certificate
 expiry ends live access. The job can survive for a fresh login. There is no
@@ -17,30 +23,42 @@ requirements. [The engineering notebook](NOTES.md) explains how we arrived at
 the CLI, the bastion deployment, and the wire protocol. See [AGENTS.md](AGENTS.md)
 for contributor conventions.
 
-**Run matching builds at both ends.** This comparison build speaks wire v5
-only. It uses a per-attachment MAC for handover. The separate r4 reference
-uses delegated SSH signatures on wire v4. Neither build negotiates the
-choice. Keep the builds separate when comparing them.
+**Run matching builds at both ends.** The client and daemon speak wire v5
+and use a per-attachment MAC for handover. There is no version negotiation.
+The [engineering notebook](NOTES.md#comparing-two-handover-designs)
+compares this protocol with the earlier wire v4 experiment.
 
 ## Workspace
 
-| Package | Output | Responsibilities |
-| --- | --- | --- |
-| `shellguard` | `sg` | Command line, keyboard input, and terminal display |
-| `sgd` | `sgd` | Unprivileged listener, PTYs, session selection, and cleanup |
-| `shellguard-protocol` | Rust library | sanstun wrapper, WireGuard keys, SSH proofs, packet format, and screen synchronization |
+| Package | Output | Responsibilities | Release |
+| --- | --- | --- | --- |
+| [shellguard](shellguard/README.md) | `sg` | Command line, keyboard input, and terminal display | [![shellguard](https://img.shields.io/crates/v/shellguard.svg)](https://crates.io/crates/shellguard) |
+| [sgd](sgd/README.md) | `sgd` | Unprivileged listener, PTYs, session selection, and cleanup | [![sgd](https://img.shields.io/crates/v/sgd.svg)](https://crates.io/crates/sgd) |
+| [shellguard-protocol](shellguard-protocol/README.md) | [Rust library](https://docs.rs/shellguard-protocol) | WireGuard transport, SSH proofs, packet format, and screen synchronization | [![shellguard-protocol](https://img.shields.io/crates/v/shellguard-protocol.svg)](https://crates.io/crates/shellguard-protocol) |
 
-Install just the client or just the server from the workspace root.
+## Installation
+
+Install the client on your laptop and the daemon on the destination host.
+
+```sh
+cargo install --locked shellguard
+cargo install --locked sgd
+```
+
+For a prerelease, pass the same version to both commands, for example
+`--version 0.1.0-pre`. On Linux, `/usr/bin/sg` may already be the system
+group utility. Use `"$HOME/.cargo/bin/sg"` with Cargo's default install path.
+
+To use this checkout, run the following from the workspace root.
 
 ```sh
 cargo install --locked --path shellguard
 cargo install --locked --path sgd
 ```
 
-The client package builds a single executable named `sg`. Registry installation
-with `cargo install shellguard` and `cargo install sgd` is a release goal.
-Publication remains disabled while the server pins the
-[vt100 wrapping fix](https://github.com/doy/vt100-rust/pull/56) by commit.
+The checkout pins a [vt100 wrapping fix](https://github.com/doy/vt100-rust/pull/56)
+for emoji at the bottom-right corner. Cargo strips Git pins when packaging.
+The registry build uses `vt100` 0.18.1, which lacks that fix.
 
 ## Try it
 
@@ -65,9 +83,6 @@ keeps a foreground job across detach, fills all four slots, and verifies
 that a different certified key cannot take over a session. It also checks
 that a missing interpreter leaves the inventory empty and that the same
 listener can launch a working shell afterward.
-
-On Linux, `/usr/bin/sg` may already be the system group utility.
-Invoke the ShellGuard binary by path to avoid the name collision.
 
 ### Open a terminal by hand
 
@@ -393,8 +408,8 @@ fixed timers. It has no local echo prediction or Mosh wire compatibility.
   and intentional typeahead. `SIGHUP`, `SIGINT`, `SIGQUIT`, and `SIGTERM`
   request orderly cleanup in the viewer. Abrupt termination, suspension,
   and blocked writes can prevent restoration.
-- The server pins the upstream Unicode wrapping fix and retires a failed
-  PTY on an unwinding emulator panic. The parser budget is cooperative.
+- The server retires the affected PTY on an unwinding emulator panic.
+  The parser budget is cooperative.
   A single slow operation can overrun it. The same-UID worker confirms
   shell startup. The emulator and PTY master still live in the listener.
 - Before deployment, give the network service its own UID, put a fixed-account
@@ -429,15 +444,12 @@ The integration tests run real `sg` and `sgd` processes on loopback with
 disposable keys. By default Cargo builds the server from the workspace.
 Set `SHELLGUARD_TEST_SGD` to an absolute executable path to test a prebuilt
 server. CI runs the per-crate tests and checks the Rust 1.91 MSRV on Linux.
+See [Releasing](RELEASING.md) for package checks and the tag order.
 
 ## License
 
-The Rust code is licensed under either of
-
-- Apache License, Version 2.0]
-- MIT License
-
-at your option.
+The Rust code is available under the [Apache License, Version 2.0](LICENSE-APACHE)
+or the [MIT License](LICENSE-MIT), at your option.
 
 ### Contribution
 

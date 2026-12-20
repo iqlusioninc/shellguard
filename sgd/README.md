@@ -1,0 +1,52 @@
+# ShellGuard daemon
+
+[![Crates.io](https://img.shields.io/crates/v/sgd.svg)](https://crates.io/crates/sgd)
+[![CI](https://github.com/iqlusioninc/shellguard/actions/workflows/sgd.yml/badge.svg?branch=main)](https://github.com/iqlusioninc/shellguard/actions/workflows/sgd.yml)
+[![MSRV](https://img.shields.io/crates/msrv/sgd.svg)](https://github.com/iqlusioninc/shellguard/blob/main/Cargo.toml)
+[![License](https://img.shields.io/crates/l/sgd.svg)](https://github.com/iqlusioninc/shellguard#license)
+
+`sgd` runs on the destination host. It accepts a paired [ShellGuard client](https://crates.io/crates/shellguard)
+over WireGuard, verifies an OpenSSH user certificate and login signature,
+and runs interactive shells in pseudoterminals. It keeps the screen up to
+date while the client is detached.
+
+**Experimental.** Use disposable keys, a dedicated test CA, and an isolated
+Unix account. The daemon refuses to run as root. The shell runs under the
+daemon's UID and can read its keys.
+
+## Install
+
+```sh
+cargo install --locked sgd
+sgd --help
+```
+
+Use a matching client and daemon. For prereleases, pass the same `--version`
+to both install commands. The source checkout pins a
+[terminal wrapping fix](https://github.com/doy/vt100-rust/pull/56)
+that the crates.io release of `vt100` 0.18.1 lacks.
+
+## Run on loopback
+
+Start with the [local demo](https://github.com/iqlusioninc/shellguard#open-a-terminal-by-hand).
+It creates separate key directories for the client and daemon. The daemon
+reads these files from its configuration directory.
+
+| File | Purpose |
+| --- | --- |
+| `private.key` and `public.key` | Server WireGuard key pair created by `sgd init` |
+| `peer.pub` | Paired client's WireGuard public key |
+| `user_ca.pub` | OpenSSH user CA public key |
+
+To run the listener with the demo's server directory, use the account
+that will run the shells.
+
+```sh
+sgd --config-dir "$demo/host" --listen 127.0.0.1:51821
+```
+
+The default address is loopback. The daemon exits after the last shell
+closes. See the [design notes](https://github.com/iqlusioninc/shellguard/blob/main/DESIGN.md)
+for the deployment limits.
+
+Licensed under Apache-2.0 or MIT, at your option.
