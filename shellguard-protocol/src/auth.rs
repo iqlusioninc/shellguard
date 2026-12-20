@@ -65,9 +65,8 @@ fn message(
     request: SessionRequest,
 ) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    // v3 and v5 have the same login fields but different handover rules.
-    // Signing the version keeps their authorizations distinct.
-    u32::from(crate::protocol::VERSION).encode(&mut bytes)?;
+    // Bind the login to V0.1 even if another protocol uses the same fields.
+    u32::from(crate::protocol::MARKER).encode(&mut bytes)?;
     binding.encode(&mut bytes)?;
     challenge.encode(&mut bytes)?;
     user.encode(&mut bytes)?;
@@ -260,18 +259,19 @@ mod tests {
     }
 
     #[test]
-    fn openssh_v5_login_proof() -> Result<()> {
+    fn openssh_login_proof() -> Result<()> {
         use base64ct::{Base64, Encoding};
 
         // OpenSSH 10.0p2 issued the Ed25519 user certificate for alice and
-        // signed an independently assembled v5 transcript with ssh-keygen
+        // signed an independently assembled V0.1 transcript with ssh-keygen
         // -Y sign -n shellguard-auth@iqlusion.io -O hashalg=sha512. The two
         // 32-byte fields are raw. The final SSH string holds the nine bytes
         // 01 01 00 05 followed by "build" (resume by name). The fixture is
         // the exact binary proof, including the OpenSSH SSHSIG, in base64.
-        let issuer = PublicKey::from_openssh(include_str!("../tests/data/openssh-v5-ca.pub"))?;
+        let issuer = PublicKey::from_openssh(include_str!("../tests/data/openssh-login-ca.pub"))?;
         let ca = Authority(issuer.fingerprint(HashAlg::Sha256));
-        let proof = Base64::decode_vec(include_str!("../tests/data/openssh-v5-proof.b64").trim())?;
+        let proof =
+            Base64::decode_vec(include_str!("../tests/data/openssh-login-proof.b64").trim())?;
         let request = SessionRequest::Resume(Some("build".parse().unwrap()));
         let owner = ca.verify(&[4; 32], &[5; 32], "alice", &proof, request)?;
         assert_eq!(
@@ -286,20 +286,21 @@ mod tests {
     }
 
     #[test]
-    fn earlier_openssh_login_proofs_are_rejected() -> Result<()> {
+    fn openssh_proofs_for_other_login_transcripts_are_rejected() -> Result<()> {
         use base64ct::{Base64, Encoding};
 
-        // Each fixture was valid for this binding and request with its own CA.
-        // v3 shares the v5 framing. v4 included a delegated public key.
+        // Both fixtures bind this request under their own CAs. One signs
+        // the same fields with a different protocol marker. The other
+        // includes a delegated public key. Neither authorizes a V0.1 login.
         let request = SessionRequest::Resume(Some("build".parse().unwrap()));
         for (issuer, proof) in [
             (
-                include_str!("../tests/data/openssh-v3-ca.pub"),
-                include_str!("../tests/data/openssh-v3-proof.b64"),
+                include_str!("../tests/data/openssh-other-domain-ca.pub"),
+                include_str!("../tests/data/openssh-other-domain-proof.b64"),
             ),
             (
-                include_str!("../tests/data/openssh-v4-ca.pub"),
-                include_str!("../tests/data/openssh-v4-proof.b64"),
+                include_str!("../tests/data/openssh-delegated-ca.pub"),
+                include_str!("../tests/data/openssh-delegated-proof.b64"),
             ),
         ] {
             let issuer = PublicKey::from_openssh(issuer)?;

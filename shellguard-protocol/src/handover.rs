@@ -1,8 +1,8 @@
-//! Wire v5 handover. The listener provisions one independent HMAC key per
+//! V0.1 handover. The listener provisions one independent HMAC key per
 //! successful interactive login. Its grant fixes the owner, device, service,
 //! and job. Each move authenticates the predecessor and target bindings.
 
-use crate::{Hash, Id, Msg, protocol::VERSION};
+use crate::{Hash, Id, Msg, protocol::MARKER};
 use anyhow::{Context, Result, ensure};
 use blake2::Blake2s256;
 use hmac::{KeyInit, Mac, SimpleHmac};
@@ -42,7 +42,7 @@ impl HandoverKey {
     }
 
     // RFC 2104 section 2 with BLAKE2s-256. The purpose and fixed-width
-    // version prefix separate this transcript from other protocol messages.
+    // protocol marker separate this transcript from other protocol messages.
     // The challenge selects a single attempt on the target transport. The
     // header binds the grant and its permitted predecessors.
     fn authenticator(
@@ -55,7 +55,7 @@ impl HandoverKey {
         let mut mac = SimpleHmac::<Blake2s256>::new_from_slice(&self.0[..])
             .map_err(|_| anyhow::anyhow!("invalid handover key length"))?;
         mac.update(PURPOSE);
-        mac.update(&u32::from(VERSION).to_be_bytes());
+        mac.update(&u32::from(MARKER).to_be_bytes());
         mac.update(&attempt);
         mac.update(&nonce);
         mac.update(&target);
@@ -193,7 +193,7 @@ pub fn fragments(attempt: Id, proof: &[u8]) -> impl Iterator<Item = Msg<'_>> {
         .into_iter()
 }
 
-/// A v5 proof must be complete in one part. The caller still checks the
+/// A V0.1 proof must be complete in one part. The caller still checks the
 /// tag and grant for a fresh move or exact proof equality for a receipt.
 pub fn accept(total: u16, index: u8, bytes: &[u8]) -> Option<&[u8]> {
     (index == 0 && usize::from(total) == bytes.len() && Claim::parse(bytes).is_some())
@@ -337,7 +337,7 @@ mod tests {
     fn handover_matches_openssl() -> Result<()> {
         // OpenSSL 3.5.10, openssl mac -digest BLAKE2s256 -macopt hexkey:<00..1f> HMAC.
         // Inputs assembled independently in wire order. After the NUL-terminated
-        // purpose and big-endian u32 version 5 come ATTEMPT, NONCE, C, ID,
+        // purpose and marker 00 00 00 05 come ATTEMPT, NONCE, C, ID,
         // big-endian u64 epoch 7, A, and either 00 or 01 followed by B.
         let key = HandoverKey::from_welcome(&std::array::from_fn::<_, 32, _>(|i| i as u8))?;
         for (alternate, expected) in [

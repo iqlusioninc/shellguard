@@ -24,10 +24,11 @@
 - Read [PROTOCOL.md](PROTOCOL.md) before changing the wire format or session
   state machines. Update the specification and its test vectors alongside
   changes to encodings, authentication, delivery, or recovery.
-- Keep the r4 delegated-signature reference and this r5 MAC candidate
-  separate. Each build accepts one wire version. Preserve the same grant
-  checks, epoch transitions, retransmission rules, and recovery tests
-  when comparing the two. Do not add negotiation or fallback.
+- Call the protocol **ShellGuard Protocol V0.1**. Keep the fixed header
+  and transcript encodings in [PROTOCOL.md](PROTOCOL.md) distinct from
+  the name. Describe alternatives by their design and tradeoffs. Preserve
+  grant checks, epoch transitions, retries, and recovery tests when
+  comparing proofs. Do not add negotiation or fallback.
 - Run `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
   --all-features --locked -- -D warnings`, `cargo test --workspace --locked`,
   and `typos`. Run interactive tests as an unprivileged user with ssh-keygen.
@@ -41,6 +42,9 @@
 
 - Use [DESIGN.md](DESIGN.md) when changing authentication, session policy, PTY
   handling, or the privilege model. Document any change to the trust model.
+- Consult [PRIVSEP.md](PRIVSEP.md) for the proposed fixed-UID services,
+  OpenSSH policy sources, and revocation rules. Keep proposed deployment
+  requirements separate from the wire protocol and shipped behavior.
 - Require an authorized operation before allocating a PTY or exposing session
   metadata. Treat successful login receipts and attachment IDs as sensitive.
   Keep the authenticated reply path with each operation through dispatch,
@@ -73,7 +77,7 @@ distinguishes fixes in this tree from proposed deployment requirements.
   happens to be current. Keep the receive path with deferred work and check
   the actual outgoing batch before encrypting every reply, including chunks.
   A shared router IP alone does not mean both clients receive a packet.
-- **The v3 frame carried enough authority to resize the PTY.** Require
+- **An attachment ID alone once allowed a PTY resize.** Require
   a live certificate, matching attachment ID, epoch, and approved
   binding before any session effect. Keep identifiers out of logs. Only
   a verified handover can change the binding. Preserve the granted role.
@@ -92,9 +96,10 @@ distinguishes fixes in this tree from proposed deployment requirements.
 - Give each successful `New`, `Resume`, `Exec`, or `Recover` an independent
   random handover secret. Issue none for `List`. The ID and handshake hash
   are public context. Never derive the secret from them or reuse a tunnel key.
-  Verify the full HMAC-BLAKE2s tag over the versioned, domain-separated
-  claim, attempt, challenge, and locally observed target. Reject split
-  handover proofs. Keep login fragmentation independent.
+  Verify the full HMAC-BLAKE2s tag over the V0.1 handover transcript,
+  including the purpose, marker, attempt, challenge, locally observed
+  target, and claim header. Reject split handover proofs. Keep login
+  fragmentation independent.
 - Anyone who can read the MAC verification key can also create proofs.
   Review changes to that set as changes to authorization policy. Keep
   the secret out of copyable receipts, logs, debug output, test traces,

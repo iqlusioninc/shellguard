@@ -69,25 +69,18 @@ lets us keep the ShellGuard login format out of the transport library.
 Switch back to upstream `sanstun` once it exposes the handshake hash
 for each batch.
 
-The earlier discussion of SecretConnection, Noise XX, and Merlin had the
-same question at its center. How can a signing key approve the channel the
-two peers actually share? Here the Noise handshake already has a transcript
+Why use the Noise handshake hash? Both peers already have this transcript
 hash. Use that hash inside a domain-separated SSHSIG with a fresh challenge
 and the full grant and request. A global "latest handshake" value can differ
 from the batch a delayed datagram used. This is why binding checks also
 belong in retransmission and outbound packet handling.
 
-### Comparing two handover designs
+### Why use a MAC for handover?
 
-In the r4 reference, wire v4 reuses SSHSIG for rekeying. The client
-generates a fresh signing key for each attachment. Its public key goes
-into the user-signed login. Someone who can read that public key can
-check a proposed handover without gaining the means to sign one.
-
-In this r5 candidate, wire v5 keeps the user-signed login and leaves out
-the delegated key. After authorizing a new attachment, the listener sends
-a fresh secret inside the encrypted `Welcome`. Subsequent handovers use
-HMAC-BLAKE2s. The client authenticates the attachment, attempt, challenge,
+In ShellGuard Protocol V0.1, the user signs the login. After authorizing
+a new attachment, the listener sends a fresh secret inside the encrypted
+`Welcome`. Subsequent handovers use HMAC-BLAKE2s. The client
+authenticates the attachment, attempt, challenge,
 target handshake, and allowed predecessors. Authenticating just the new
 handshake hash would leave out which attachment to move and from which
 epoch. Even the two-predecessor proof fits in a single packet.
@@ -100,29 +93,25 @@ reply. The receipt holds no copy of it. Once the handshake changes,
 use a fresh signed listing and explicitly resume a surviving job. A
 successful resume issues an independent secret.
 
-The tradeoff depends on who may create proofs. A listener that already
-controls admission and the PTY can also hold a shared handover secret
-if we trust everyone with access to that secret to create proofs. If
-we need independently verifiable evidence or a verifier that holds only
-public material, revisit r4. Both designs need trustworthy evidence of
-the actual transport batch. A supervisor cannot learn that from a
-handshake hash asserted by an untrusted frontend alone.
+The listener already controls admission and the PTY. Sharing a secret
+with that listener keeps handover small, but anyone who can read the
+secret can also create proofs. An alternative is to sign a fresh
+delegated public key into each login. A separate verifier could then
+check moves without acquiring the power to sign them. That benefit
+would justify revisiting delegation if we split verification from the
+trusted listener. Both designs require trustworthy evidence of the
+actual transport batch.
 
-Keep the candidates separate. Compare them with the same epoch rules,
-loss cases, and PTY behavior before choosing one for deployment. Neither
-build negotiates or falls back to the other. See [DESIGN.md](DESIGN.md)
-for the trust assumptions, wire costs, and executable authorization model.
+See [the comparison](DESIGN.md#comparing-handover-proofs) for the trust
+assumptions, wire costs, and executable authorization model.
 
 ### SSH identities
 
-The original client used Ed25519 files. We next wanted the ML-DSA composites
-already supported by `ssh-key`. Work on
-[standalone ML-DSA in RustCrypto/SSH](https://github.com/RustCrypto/SSH/pull/699)
-made standalone keys practical too. See the
-[format and algorithm table](README.md#login-keys-and-user-cas). The design
-uses the algorithms supplied by `ssh-key` 0.7.1. In particular, ML-DSA-65
-stands on its own. The two composites fix their classical partners. We do
-not synthesize new pairings or try a component after verification fails.
+ShellGuard accepts the keys in the [algorithm table](README.md#login-keys-and-user-cas).
+[Standalone ML-DSA support](https://github.com/RustCrypto/SSH/pull/699)
+lets an issuer or subject use ML-DSA directly. The two composites fix
+their classical partners. We do not synthesize new pairings or try a
+component after verification fails.
 
 A user can migrate before the CA, and the CA can migrate before the user.
 That is the reason for 7 x 7 tests. A classical issuer can still authorize

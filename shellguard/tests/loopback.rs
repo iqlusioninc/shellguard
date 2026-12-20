@@ -147,7 +147,7 @@ fn issue_certificate(
 }
 
 #[test]
-fn openssh_signs_the_v5_login_transcript() -> Result<()> {
+fn openssh_signs_the_login_transcript() -> Result<()> {
     use shellguard_protocol::{SessionRequest, auth::Authority};
 
     if Command::new("ssh-keygen").arg("-?").output().is_err() {

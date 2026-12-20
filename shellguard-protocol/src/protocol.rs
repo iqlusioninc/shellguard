@@ -1,5 +1,5 @@
-//! Version 5 of the private application protocol. Each message occupies one
-//! WireGuard data packet. Version the enum order and field order together.
+//! ShellGuard Protocol V0.1. Each message occupies one WireGuard data packet.
+//! The wire format fixes both the enum order and the field order.
 //! Variable-sized fields borrow the datagram until the handler returns.
 
 use anyhow::{Result, anyhow};
@@ -13,8 +13,11 @@ use crate::{
 
 pub type Id = [u8; 16];
 pub type Hash = [u8; 32];
-pub(crate) const VERSION: u8 = 5;
-pub(crate) const MAGIC: &[u8; 3] = &[b'S', b'G', VERSION];
+
+// V0.1 encodes this marker as one byte in the header and as a big-endian
+// u32 in both the signed login and authenticated handover transcripts.
+pub(crate) const MARKER: u8 = 0x05;
+pub(crate) const MAGIC: &[u8; 3] = &[b'S', b'G', MARKER];
 
 pub const MAX_INPUT: usize = 960;
 pub const MAX_COLS: u16 = 200;
@@ -173,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn reject_wrong_versions_and_trailing_bytes() {
+    fn reject_wrong_markers_and_trailing_bytes() {
         let mut wire = [0; MAX_PAYLOAD];
         wire[..3].copy_from_slice(MAGIC);
         let len = 3 + postcard::to_slice(&Msg::Proof([0; 16], &[3; 1050]), &mut wire[3..])
@@ -182,8 +185,8 @@ mod tests {
         assert!(matches!(parse(&wire[..len]), Some(Msg::Proof(..))));
         assert!(parse(&wire[..len - 1]).is_none());
         assert!(parse(&wire[..len + 1]).is_none());
-        for version in [3, 4, 6] {
-            wire[2] = version;
+        for marker in [0x03, 0x04, 0x06] {
+            wire[2] = marker;
             assert!(parse(&wire[..len]).is_none());
         }
     }
