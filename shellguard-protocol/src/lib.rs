@@ -4,6 +4,7 @@ pub mod auth;
 pub mod display;
 pub mod handover;
 pub mod keys;
+pub mod pipe;
 pub mod proof;
 mod protocol;
 mod session;

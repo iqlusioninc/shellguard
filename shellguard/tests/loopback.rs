@@ -2,6 +2,8 @@
 
 #![cfg(unix)]
 
+#[path = "loopback/commands.rs"]
+mod commands;
 mod support;
 
 use anyhow::{Context, Result, ensure};

@@ -1,17 +1,19 @@
-//! One paired peer, one attached client, and a bounded set of PTYs.
+//! One paired peer, one attachment, up to four PTYs, and one pipe command.
 //! A shell outlives its attachment. Reattaching requires a fresh login and
 //! gives the new client a new input sequence space and a full screen.
 
 use crate::{
+    exec::Job,
     handover::{Active, Handover},
     handshake::{Admission, Grant, Handshake, Validity},
     reply::{ReplyPath, ServerLink},
     terminal::Terminal,
+    worker::Reaper,
 };
 use anyhow::Result;
 use shellguard_protocol::{
-    Id, LoginReply, MAX_INPUT, MAX_SHELLS, Msg, Scope, Selector, SessionInfo, SessionList,
-    SessionName, SessionRequest,
+    Delivery, Id, LoginReply, MAX_INPUT, MAX_SHELLS, Msg, Scope, Selector, SessionInfo,
+    SessionList, SessionName, SessionRequest,
     auth::{Authority, Owner},
     display::Screens,
     handover::HandoverKey,
@@ -164,6 +166,7 @@ fn select(list: SessionList, request: SessionRequest) -> Decision {
             }
         }
         SessionRequest::List => Reply(LoginReply::Sessions(list)),
+        SessionRequest::Exec(_) | SessionRequest::Recover(..) => Reply(LoginReply::Denied),
     }
 }
 
@@ -172,9 +175,12 @@ fn select(list: SessionList, request: SessionRequest) -> Decision {
 #[derive(Default)]
 pub(crate) struct Sessions {
     shells: Vec<Shell>,
+    // A command occupies the sole attachment while any PTYs stay detached.
+    job: Option<Job>,
     active: Option<Attachment>,
     detached: Option<DetachReceipt>,
     closed: Option<CloseReceipt>,
+    reaper: Reaper,
 }
 
 /// The final ACK can be repeated without retaining a PTY, screen, or command.
@@ -204,6 +210,10 @@ struct DetachReceipt {
 }
 
 impl Sessions {
+    fn empty(&self) -> bool {
+        self.shells.is_empty() && self.job.is_none()
+    }
+
     fn handover_state(&self) -> Option<Active<'_>> {
         let active = self.active.as_ref().filter(|a| a.validity.live())?;
         Some(Active {
@@ -247,7 +257,9 @@ impl Sessions {
 
     fn retire(&mut self) -> Option<Attachment> {
         let previous = self.active.take()?;
-        if let Some(shell) = self.shells.last_mut() {
+        if let Some(job) = &mut self.job {
+            job.close_input();
+        } else if let Some(shell) = self.shells.last_mut() {
             shell.input.writing = None;
             shell.terminal.discard_input();
         }
@@ -288,7 +300,8 @@ impl Sessions {
     fn list(&self, now: Instant) -> SessionList {
         let mut list = [None; MAX_SHELLS];
         for (i, shell) in self.shells.iter().enumerate() {
-            let attached = self.active.is_some()
+            let attached = self.job.is_none()
+                && self.active.is_some()
                 && i + 1 == self.shells.len()
                 && now.duration_since(shell.activity.contact) < QUIET;
             list[usize::from(shell.number) - 1] = Some(SessionInfo {
@@ -314,11 +327,16 @@ impl Sessions {
             Admission::Welcome(id, number) => (id, number),
         };
         let active = self.active.as_ref()?;
+        let slot = if self.job.is_some() {
+            0
+        } else {
+            self.shells.last()?.number
+        };
         if active.confirmed
             || active.binding != binding
             || active.scope != (Scope { id, epoch: 0 })
             || !active.validity.live()
-            || self.shells.last()?.number != number
+            || number != slot
         {
             return None;
         }
@@ -331,6 +349,24 @@ impl Sessions {
     }
 
     pub(crate) fn login(&mut self, grant: Grant) -> Result<Admission> {
+        self.expire(SystemTime::now());
+        // A paired WireGuard key alone cannot list or resume a shell.
+        // Check the certified subject before revealing names or occupancy.
+        if self.shells.iter().any(|s| s.owner != grant.owner)
+            || self
+                .job
+                .as_ref()
+                .is_some_and(|job| job.owner != grant.owner)
+            || !grant.validity.live()
+        {
+            return Ok(Admission::Reply(LoginReply::Denied));
+        }
+        if matches!(
+            grant.request,
+            SessionRequest::Exec(_) | SessionRequest::Recover(..)
+        ) {
+            return self.login_job(grant);
+        }
         let Grant {
             owner,
             binding,
@@ -338,11 +374,8 @@ impl Sessions {
             request,
             validity,
         } = grant;
-        self.expire(SystemTime::now());
-        // A paired WireGuard key alone cannot list or resume a shell.
-        // Check the certified subject before revealing names or occupancy.
-        if self.shells.iter().any(|s| s.owner != owner) || !validity.live() {
-            return Ok(Admission::Reply(LoginReply::Denied));
+        if self.job.is_some() && request != SessionRequest::List {
+            return Ok(Admission::Reply(LoginReply::Busy));
         }
         let decision = select(self.list(Instant::now()), request);
         if let Decision::Reply(reply) = decision {
@@ -376,7 +409,7 @@ impl Sessions {
             }
             Decision::Start(number, name) => {
                 // Failure to allocate a PTY must leave other jobs intact.
-                let terminal = match Terminal::spawn(cols, rows) {
+                let terminal = match Terminal::spawn(cols, rows, &self.reaper) {
                     Ok(terminal) => terminal,
                     Err(error) => {
                         eprintln!("start session {number}: {error}");
@@ -410,8 +443,86 @@ impl Sessions {
         Ok(Admission::Welcome(id, number))
     }
 
+    fn login_job(&mut self, grant: Grant) -> Result<Admission> {
+        let Grant {
+            owner,
+            binding,
+            request,
+            validity,
+            ..
+        } = grant;
+        let id = random()?;
+        let key = Arc::new(HandoverKey::generate()?);
+        if !validity.live() {
+            return Ok(Admission::Reply(LoginReply::Denied));
+        }
+        match request {
+            SessionRequest::Exec(spec) => {
+                if self.active.is_some() || self.job.is_some() {
+                    return Ok(Admission::Reply(LoginReply::Busy));
+                }
+                if !spec.valid() {
+                    return Ok(Admission::Reply(LoginReply::Denied));
+                }
+                self.job = Some(Job::new(owner, spec, self.reaper.clone()));
+            }
+            SessionRequest::Recover(name, offsets) => {
+                let Some(job) = &mut self.job else {
+                    return Ok(Admission::Reply(LoginReply::Unavailable));
+                };
+                if self.active.is_some() && job.contact.elapsed() < QUIET {
+                    return Ok(Admission::Reply(LoginReply::Busy));
+                }
+                if !job.recover(name, offsets) {
+                    return Ok(Admission::Reply(LoginReply::Unavailable));
+                }
+            }
+            _ => return Ok(Admission::Reply(LoginReply::Denied)),
+        }
+        self.active = Some(Attachment {
+            scope: Scope { id, epoch: 0 },
+            binding,
+            key,
+            validity,
+            confirmed: false,
+            screens: Screens::default(),
+        });
+        // Slot zero is reserved for commands and cannot select a PTY.
+        Ok(Admission::Welcome(id, 0))
+    }
+
+    fn poll_job(&mut self, link: &mut ServerLink) -> Result<()> {
+        let Some(job) = &mut self.job else {
+            return Ok(());
+        };
+        if job.abandoned() {
+            self.active = None;
+            self.job = None;
+            return Ok(());
+        }
+        let live = self
+            .active
+            .as_ref()
+            .filter(|a| a.confirmed && a.validity.live());
+        job.poll(live.map(|a| &a.validity));
+        if let Some(active) = live
+            && job.contact.elapsed() < QUIET
+        {
+            job.send(|message| {
+                Ok(active.validity.live()
+                    && matches!(
+                        active
+                            .binding
+                            .send(link, Msg::Pipe(active.scope, message))?,
+                        Delivery::Sent(_)
+                    ))
+            })?;
+        }
+        Ok(())
+    }
+
     fn discard(&mut self, index: usize) {
-        if index + 1 == self.shells.len() {
+        if self.job.is_none() && index + 1 == self.shells.len() {
             self.active = None;
         }
         self.shells.remove(index);
@@ -420,6 +531,7 @@ impl Sessions {
     /// Advance the retained jobs independently. Return true only when the
     /// attached job needs a final close acknowledgment.
     fn poll(&mut self) -> bool {
+        self.reaper.poll();
         self.expire(SystemTime::now());
         let now = Instant::now();
         if self
@@ -440,7 +552,10 @@ impl Sessions {
         // left but cannot change whether it has a viewer.
         let mut i = 0;
         while i < self.shells.len() {
-            let attached = self.active.as_ref().filter(|_| i + 1 == self.shells.len());
+            let attached = self
+                .active
+                .as_ref()
+                .filter(|_| self.job.is_none() && i + 1 == self.shells.len());
             let shell = &mut self.shells[i];
             match shell.finished(now, attached.map(|a| &a.validity)) {
                 Ok(false) => {
@@ -459,11 +574,14 @@ impl Sessions {
     }
 
     fn finish(&mut self, link: &mut ServerLink) -> Result<()> {
-        if let Some(active) = self.active.take()
-            && let Some(shell) = self.shells.pop()
-        {
-            let accepted = shell.input.accepted;
-            drop(shell);
+        if let Some(active) = self.active.take() {
+            let accepted = if self.job.take().is_some() {
+                0
+            } else if let Some(shell) = self.shells.pop() {
+                shell.input.accepted
+            } else {
+                return Ok(());
+            };
             // Teardown may have crossed the deadline. Both the unsolicited
             // close and retries are restricted to the final live binding.
             if !active.validity.live() {
@@ -502,6 +620,7 @@ impl Sessions {
             Msg::Input(scope, ..)
             | Msg::Resize(scope, ..)
             | Msg::Pull(scope, _)
+            | Msg::Pipe(scope, _)
             | Msg::Close(scope)
             | Msg::Detach(scope) => scope,
             _ => return Ok(()),
@@ -523,6 +642,20 @@ impl Sessions {
             binding.send(link, reply)?;
             return Ok(());
         };
+        if let Msg::Pipe(_, message) = msg {
+            if let Some(job) = &mut self.job
+                && active.validity.live()
+            {
+                active.confirmed = true;
+                if job.receive(message) {
+                    self.finish(link)?;
+                }
+            }
+            return Ok(());
+        }
+        if self.job.is_some() {
+            return Ok(());
+        }
         let Some(shell) = self.shells.last_mut() else {
             return Ok(());
         };
@@ -604,26 +737,27 @@ pub fn serve(mut link: ServerLink, authority: Authority, user: &str) -> Result<(
         if sessions.poll() {
             sessions.finish(&mut link)?;
         }
+        sessions.poll_job(&mut link)?;
         if let Some(mv) = moves.poll(&mut link)
             && sessions.commit_handover(mv.id, mv.from, mv.epoch, mv.to)
         {
             moves.confirm(&mut link, mv)?;
         }
         handshake.expire(sessions.unconfirmed());
-        // Once the last PTY closes, service final ACK retries for the
+        // Once the last job closes, service final ACK retries for the
         // remaining receipt lifetime. Never commit another grant while draining.
-        let draining = started && sessions.shells.is_empty();
+        let draining = started && sessions.empty();
         if draining {
             if sessions.closed.is_none() {
                 return Ok(());
             }
         } else {
             handshake.poll(&mut link, &mut sessions)?;
-            started |= !sessions.shells.is_empty();
+            started |= !sessions.empty();
         }
         // Bound both the packet batch and each PTY read turn. A busy peer
         // cannot starve a quiet detached job of output processing or expiry.
-        for _ in 0..16 {
+        for _ in 0..64 {
             let Some((binding, packet)) = link.recv()? else {
                 break;
             };
@@ -636,7 +770,7 @@ pub fn serve(mut link: ServerLink, authority: Authority, user: &str) -> Result<(
                     moves.receive(&mut link, binding, msg, sessions.handover_state())?;
                 }
                 Msg::Hello(..) | Msg::Proof(..) | Msg::ProofPart(..) => {
-                    if draining || (started && sessions.shells.is_empty()) {
+                    if draining || (started && sessions.empty()) {
                         continue;
                     }
                     // Recheck after an earlier packet in this same batch
@@ -682,6 +816,7 @@ mod tests {
     fn test_sessions() -> Result<Sessions> {
         Ok(Sessions {
             shells: vec![test_shell(1)?, test_shell(2)?],
+            job: None,
             active: Some(Attachment {
                 scope: INITIAL,
                 binding: ReplyPath::fixture(3),
@@ -692,6 +827,7 @@ mod tests {
             }),
             detached: None,
             closed: None,
+            reaper: Reaper::default(),
         })
     }
 
@@ -760,6 +896,131 @@ mod tests {
         let receipt = sessions.closed.as_ref().unwrap();
         assert_eq!(receipt.ack(INITIAL, path, receipt.at), Some(7));
         assert!(sessions.active.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn pipe_and_pty_records_cannot_operate_on_each_other() -> Result<()> {
+        use shellguard_protocol::pipe::{Command, Message};
+        let mut sessions = test_sessions()?;
+        let mut link = test_link()?;
+        let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
+        let owner = Owner::Sha256([1; 32]);
+        let name = "test".parse().unwrap();
+        let (spec, _) = Command::encode(name, &["true".into()], 5)?;
+        let grant = |owner, request| Grant {
+            owner,
+            binding: a,
+            size: (0, 0),
+            request,
+            validity: Validity(0..u64::MAX),
+        };
+        let exec = SessionRequest::Exec(spec);
+        sessions.receive(&mut link, a, Msg::Pipe(INITIAL, Message::Cancel))?;
+        assert_eq!(sessions.unconfirmed(), Some(INITIAL.id));
+        assert_eq!(
+            sessions.login(grant(owner, exec))?,
+            Admission::Reply(LoginReply::Busy)
+        );
+        sessions.retire();
+        let Admission::Welcome(id, 0) = sessions.login(grant(owner, exec))? else {
+            panic!("missing pipe attachment");
+        };
+        let scope = Scope { id, epoch: 0 };
+        assert!(
+            sessions
+                .list(Instant::now())
+                .iter()
+                .flatten()
+                .all(|s| !s.attached)
+        );
+        assert_eq!(
+            sessions.login(grant(owner, exec))?,
+            Admission::Reply(LoginReply::Busy)
+        );
+        let recover = SessionRequest::Recover(name, [None; 2]);
+        assert_eq!(
+            sessions.login(grant(Owner::Sha256([2; 32]), recover))?,
+            Admission::Reply(LoginReply::Denied)
+        );
+        assert_eq!(
+            sessions.login(grant(owner, recover))?,
+            Admission::Reply(LoginReply::Busy)
+        );
+        sessions.receive(&mut link, a, Msg::Close(scope))?;
+        sessions.receive(&mut link, b, Msg::Pipe(scope, Message::Cancel))?;
+        assert_eq!(sessions.unconfirmed(), Some(id));
+        assert!(sessions.commit_handover(id, a, 0, b));
+        sessions.receive(&mut link, a, Msg::Pipe(scope, Message::Cancel))?;
+        sessions.receive(&mut link, b, Msg::Pipe(scope, Message::Cancel))?;
+        let moved = Scope { id, epoch: 1 };
+        sessions.receive(&mut link, b, Msg::Pipe(moved, Message::Finish([0, 0])))?;
+        assert!(sessions.job.is_some());
+        sessions.discard(1);
+        assert!(sessions.handover_state().is_some());
+        for _ in 0..2 {
+            sessions.receive(&mut link, b, Msg::Pipe(moved, Message::Cancel))?;
+        }
+        assert!(sessions.active.is_none() && sessions.job.is_none());
+        assert_eq!(sessions.shells.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_after_expiry_changes_attachment_and_preserves_owner() -> Result<()> {
+        use shellguard_protocol::pipe::{Command, Message};
+
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(());
+        }
+        let mut sessions = Sessions::default();
+        let mut link = test_link()?;
+        let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
+        let owner = Owner::Sha256([1; 32]);
+        let name = "retained".parse().unwrap();
+        let grant = |owner, binding, request| Grant {
+            owner,
+            binding,
+            size: (0, 0),
+            request,
+            validity: Validity(0..u64::MAX),
+        };
+        let (spec, argv) = Command::encode(name, &["/bin/cat".into()], 30)?;
+        let Admission::Welcome(id, 0) =
+            sessions.login(grant(owner, a, SessionRequest::Exec(spec)))?
+        else {
+            panic!("missing original attachment");
+        };
+        let old = Scope { id, epoch: 0 };
+        sessions.receive(&mut link, a, Msg::Pipe(old, Message::Input(0, &argv)))?;
+        sessions.poll_job(&mut link)?;
+        let previous = Arc::clone(&sessions.active.as_ref().unwrap().key);
+        sessions.active.as_mut().unwrap().validity = Validity(0..1);
+        assert!(!sessions.poll());
+        assert!(sessions.active.is_none());
+        assert!(sessions.job.is_some());
+
+        let recover = SessionRequest::Recover(name, [Some(0), Some(0)]);
+        assert_eq!(
+            sessions.login(grant(Owner::Sha256([2; 32]), b, recover))?,
+            Admission::Reply(LoginReply::Denied)
+        );
+        let Admission::Welcome(new_id, 0) = sessions.login(grant(owner, b, recover))? else {
+            panic!("missing recovery");
+        };
+        assert_ne!(new_id, id);
+        assert!(sessions.active.as_ref().unwrap().key.welcome_bytes() != previous.welcome_bytes());
+        let new = Scope {
+            id: new_id,
+            epoch: 0,
+        };
+        for (binding, scope) in [(a, old), (b, old), (a, new)] {
+            sessions.receive(&mut link, binding, Msg::Pipe(scope, Message::Cancel))?;
+            assert_eq!(sessions.unconfirmed(), Some(new_id));
+            assert!(sessions.job.is_some());
+        }
+        sessions.receive(&mut link, b, Msg::Pipe(new, Message::Cancel))?;
+        assert!(sessions.active.is_none() && sessions.job.is_none());
         Ok(())
     }
 

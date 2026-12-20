@@ -18,9 +18,12 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "signal", "term"] }
-rustix = { workspace = true, features = ["process", "termios"] }
+postcard.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "process", "stdio", "termios", "time"] }
 shellguard-protocol.workspace = true
+signal-hook.workspace = true
 vt100.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

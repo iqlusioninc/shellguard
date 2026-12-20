@@ -4,7 +4,7 @@
 //! every output byte updates a local terminal emulator. The network can skip
 //! any number of repaints without losing the effects of earlier escape codes.
 
-use crate::worker::Worker;
+use crate::worker::{Reaper, Worker};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::num::NonZeroU16;
@@ -53,40 +53,47 @@ pub struct Terminal {
     emulator: Emulator,
 }
 
-impl Terminal {
-    pub fn spawn(cols: u16, rows: u16) -> Result<Self> {
-        let uid = Uid::effective();
-        ensure!(
-            !uid.is_root() && Uid::current() == uid,
-            "expected an unprivileged user"
-        );
-        let user = User::from_uid(uid)?.context("no local account for this UID")?;
+/// Both PTYs and pipe commands run as the same local account, in its
+/// home directory, with an explicit environment.
+pub(crate) fn configure(cmd: &mut Command) -> Result<()> {
+    let uid = Uid::effective();
+    ensure!(
+        !uid.is_root() && Uid::current() == uid,
+        "expected an unprivileged user"
+    );
+    let user = User::from_uid(uid)?.context("no local account for this UID")?;
 
-        // Only the local account chooses the shell and its environment. In
-        // particular, keep inherited service credentials out of the child.
-        let shell = std::env::var_os("SHELL")
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| user.shell.into_os_string());
-        let home = std::env::var_os("HOME")
-            .filter(|path| !path.is_empty())
-            .unwrap_or_else(|| user.dir.into_os_string());
-        let mut cmd = Worker::command()?;
-        cmd.arg("--interactive").current_dir(&home);
-        cmd.env("SHELL", &shell);
-        cmd.env("USER", &user.name);
-        cmd.env("LOGNAME", &user.name);
-        cmd.env("HOME", home);
-        cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
-        cmd.env("TERM", "xterm-256color");
-        for key in ["LANG", "LC_CTYPE"] {
-            if let Some(value) = std::env::var_os(key) {
-                cmd.env(key, value);
-            }
+    // Only the local account chooses the shell and its environment. In
+    // particular, keep inherited service credentials out of the child.
+    let shell = std::env::var_os("SHELL")
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| user.shell.into_os_string());
+    let home = std::env::var_os("HOME")
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| user.dir.into_os_string());
+    cmd.env_clear().current_dir(&home);
+    cmd.env("SHELL", &shell);
+    cmd.env("USER", &user.name);
+    cmd.env("LOGNAME", &user.name);
+    cmd.env("HOME", home);
+    cmd.env("PATH", "/usr/local/bin:/usr/bin:/bin");
+    for key in ["LANG", "LC_CTYPE"] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
         }
-        Self::start(cols, rows, cmd)
+    }
+    Ok(())
+}
+
+impl Terminal {
+    pub fn spawn(cols: u16, rows: u16, reaper: &Reaper) -> Result<Self> {
+        let mut cmd = Worker::command()?;
+        configure(&mut cmd)?;
+        cmd.arg("--interactive").env("TERM", "xterm-256color");
+        Self::start(cols, rows, cmd, reaper)
     }
 
-    fn start(cols: u16, rows: u16, cmd: Command) -> Result<Self> {
+    fn start(cols: u16, rows: u16, cmd: Command, reaper: &Reaper) -> Result<Self> {
         let (cols, rows) = dimensions(cols, rows)?;
         let emulator = Emulator::new(rows, cols)?;
         let pair = nix::pty::openpty(None, None)?;
@@ -100,7 +107,7 @@ impl Terminal {
             master.as_raw_fd(),
             FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
         )?;
-        let worker = Worker::start(cmd, pair.slave)?;
+        let worker = Worker::start(cmd, pair.slave, reaper)?;
 
         Ok(Self {
             worker,
@@ -259,7 +266,7 @@ pub(crate) fn test_terminal(program: &str, args: &[&str]) -> Result<Terminal> {
     cmd.env("HOME", "/");
     cmd.env("SHELL", program);
     cmd.env("PATH", "/usr/bin:/bin");
-    Terminal::start(80, 24, cmd)
+    Terminal::start(80, 24, cmd, &Reaper::default())
 }
 
 #[cfg(test)]

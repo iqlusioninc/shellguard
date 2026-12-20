@@ -9,6 +9,8 @@
 #[allow(dead_code, unused_imports)]
 #[path = "../src/client.rs"]
 mod client;
+#[path = "../src/exec.rs"]
+mod exec;
 #[allow(dead_code, unused_imports)]
 #[path = "../src/render.rs"]
 mod render;
@@ -54,6 +56,7 @@ enum Run {
     Recovery(Case),
     PairedPeer,
     WelcomeBoundary,
+    Pipes,
 }
 
 #[derive(Default)]
@@ -354,11 +357,60 @@ fn welcome_boundary(target: SocketAddr) -> Result<()> {
     )
 }
 
+// Exercise the normal pipe loop, including retransmission of a dropped
+// input frame, an output gap spanning a real rekey, and a lost final ACK.
+fn pipes(target: SocketAddr) -> Result<()> {
+    use shellguard_protocol::pipe::{Command, Message, Output};
+    let (spec, header) = Command::encode(
+        "stream".parse().unwrap(),
+        &[
+            "sh".into(),
+            "-c".into(),
+            "printf x >> witness; cat; cat data >&2".into(),
+        ],
+        15,
+    )?;
+    let mut link = connect(target)?;
+    let observed = Arc::new(Mutex::new([false; 5]));
+    let events = Arc::clone(&observed);
+    link.test_filter(move |_, _, msg| {
+        let mut seen = events.lock().unwrap();
+        let step = match msg {
+            Msg::Pipe(_, Message::Input(n, _)) if *n == u64::from(spec.length) => 0,
+            Msg::Pipe(_, Message::Output(Output::Stdout, 0, _)) => 1,
+            Msg::Pipe(scope, Message::Output(Output::Stderr, 0, _)) if scope.epoch > 0 => 2,
+            Msg::Pipe(_, Message::Finish(_)) => 3,
+            Msg::Closed(..) => 4,
+            _ => return TestAction::Pass,
+        };
+        if std::mem::replace(&mut seen[step], true) {
+            TestAction::Pass
+        } else if step == 1 {
+            TestAction::DropAndRekey
+        } else {
+            TestAction::Drop
+        }
+    });
+    let identity = Identity::load(Path::new("subject"), Path::new("subject-cert.pub"))?;
+    let status = exec::run(
+        link,
+        &account()?,
+        identity,
+        SessionRequest::Exec(spec),
+        header,
+        None,
+    )?;
+    assert_eq!(status, 0);
+    assert_eq!(*observed.lock().unwrap(), [true; 5]);
+    Ok(())
+}
+
 fn interactive(target: SocketAddr, run: Run) -> Result<()> {
     let case = match run {
         Run::Recovery(case) => case,
         Run::PairedPeer => Case::LostProofBeforeC,
         Run::WelcomeBoundary => return welcome_boundary(target),
+        Run::Pipes => return pipes(target),
     };
     let probe = run == Run::PairedPeer;
     if probe {
@@ -453,6 +505,37 @@ fn exercise(case: Run) -> Result<()> {
         thread::sleep(Duration::from_millis(5));
     };
 
+    if case == Run::Pipes {
+        let bytes: Vec<u8> = (0..=255).cycle().take(256 * 1024 + 1).collect();
+        let data = server.join("data");
+        fs::write(&data, &bytes)?;
+        let output = Command::new(env::current_exe()?)
+            .args(["--client", &addr, "Pipes"])
+            .env_clear()
+            .env("HOME", &client)
+            .current_dir(&client)
+            .stdin(fs::File::open(&data)?)
+            .output()?;
+        // This fixture uses a classical issuer and subject. The local
+        // warnings precede the remote program's stderr.
+        let errors = output
+            .stderr
+            .splitn(3, |b| *b == b'\n')
+            .nth(2)
+            .context("missing stderr")?;
+        ensure!(
+            output.status.success(),
+            "pipe client failed: {}",
+            String::from_utf8_lossy(&errors[errors.len().saturating_sub(500)..])
+        );
+        ensure!(
+            output.stdout == bytes && errors == bytes,
+            "pipe contents changed"
+        );
+        assert_eq!(fs::read(server.join("witness"))?, b"x");
+        return Ok(());
+    }
+
     let pair = native_pty_system().openpty(PtySize::default())?;
     let mut cmd = CommandBuilder::new(env::current_exe()?);
     cmd.env_clear();
@@ -528,6 +611,7 @@ fn exercise(case: Run) -> Result<()> {
 
 fn main() -> Result<()> {
     let cases = [
+        Run::Pipes,
         Run::Recovery(Case::RetryOnB),
         Run::Recovery(Case::LostProofBeforeC),
         Run::Recovery(Case::LostAckBeforeC),

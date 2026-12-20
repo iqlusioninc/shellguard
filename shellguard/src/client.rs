@@ -31,11 +31,11 @@ use shellguard_protocol::{
 };
 
 #[path = "client/continuity.rs"]
-mod continuity;
+pub(crate) mod continuity;
 
 const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
-const RETRY: Duration = Duration::from_millis(180);
-const TURN: Duration = Duration::from_millis(3);
+pub(crate) const RETRY: Duration = Duration::from_millis(180);
+pub(crate) const TURN: Duration = Duration::from_millis(3);
 
 pub fn ping(mut link: Link, addr: SocketAddr) -> Result<()> {
     let id = random()?;
@@ -77,7 +77,7 @@ fn print_sessions(sessions: shellguard_protocol::SessionList) {
     }
 }
 
-enum Admission {
+pub(crate) enum Admission {
     Attached {
         binding: Hash,
         session: Id,
@@ -87,7 +87,7 @@ enum Admission {
     Reply(LoginReply),
 }
 
-fn authenticate(
+pub(crate) fn authenticate(
     link: &mut Link,
     user: &str,
     identity: Identity,
@@ -95,6 +95,15 @@ fn authenticate(
     request: SessionRequest,
     shutdown: Option<&Shutdown>,
 ) -> Result<Admission> {
+    let command = matches!(
+        request,
+        SessionRequest::Exec(_) | SessionRequest::Recover(..)
+    );
+    let changed = if command {
+        "WireGuard changed during command login"
+    } else {
+        "WireGuard changed during login, check sg sessions before retrying"
+    };
     let attempt = random()?;
     let start = Instant::now();
     let mut next = start;
@@ -123,10 +132,8 @@ fn authenticate(
                         && request != SessionRequest::List
                         && proof.as_ref().is_some_and(|(hash, _)| *hash == binding) =>
                 {
-                    ensure!(
-                        link.can_reply_on(binding),
-                        "WireGuard changed during login, check sg sessions before retrying"
-                    );
+                    ensure!(link.can_reply_on(binding), changed);
+                    ensure!(command == (number == 0), "unexpected attachment type");
                     let key = HandoverKey::from_welcome(secret)?;
                     return Ok(Admission::Attached {
                         binding,
@@ -150,7 +157,7 @@ fn authenticate(
                     // Never move an old signature or its fragments to new
                     // keys. A lost Welcome may already have created a shell.
                     if part.send_on(link, *binding)? == Delivery::BindingChanged {
-                        bail!("WireGuard changed during login, check sg sessions before retrying");
+                        bail!(changed);
                     }
                 }
                 next = Instant::now() + RETRY;
@@ -174,13 +181,13 @@ fn size() -> Result<(u16, u16)> {
 /// Block termination before changing terminal settings. The CLI has just one
 /// thread at this point. Its new waiter inherits the mask, so a process
 /// signal wakes sigwait and cleanup runs on the normal terminal owner.
-struct Shutdown {
+pub(crate) struct Shutdown {
     previous: SigSet,
     waiter: thread::JoinHandle<nix::Result<Signal>>,
 }
 
 impl Shutdown {
-    fn listen() -> Result<Self> {
+    pub(crate) fn listen() -> Result<Self> {
         use Signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 
         let signals = SigSet::from_iter([SIGHUP, SIGINT, SIGQUIT, SIGTERM]);
@@ -197,7 +204,7 @@ impl Shutdown {
         }
     }
 
-    fn check(&self) -> Result<()> {
+    pub(crate) fn check(&self) -> Result<()> {
         // A failed waiter must also restore the terminal.
         ensure!(!self.waiter.is_finished(), "terminal session interrupted");
         Ok(())
@@ -213,13 +220,13 @@ impl Drop for Shutdown {
     }
 }
 
-struct Tty<'a> {
+pub(crate) struct Tty<'a> {
     input: BorrowedFd<'a>,
     original: Termios,
 }
 
 impl<'a> Tty<'a> {
-    fn enter(input: BorrowedFd<'a>) -> Result<Self> {
+    pub(crate) fn enter(input: BorrowedFd<'a>) -> Result<Self> {
         let original = tcgetattr(input)?;
         // Typeahead during authentication belongs to this attempt. Suppress
         // echo but retain the caller's line discipline and Ctrl-C handling.

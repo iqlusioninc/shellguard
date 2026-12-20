@@ -7,8 +7,8 @@
 
 `sgd` runs on the destination host. It accepts a paired [ShellGuard client](https://crates.io/crates/shellguard)
 over WireGuard, verifies an OpenSSH user certificate and login signature,
-and runs interactive shells in pseudoterminals. It keeps the screen up to
-date while the client is detached.
+and runs interactive shells in pseudoterminals or a command with three
+pipes. It keeps the screen up to date while the client is detached.
 
 **Experimental.** Use disposable keys, a dedicated test CA, and an isolated
 Unix account. The daemon refuses to run as root. The shell runs under the
@@ -45,8 +45,9 @@ that will run the shells.
 sgd --config-dir "$demo/host" --listen 127.0.0.1:51821
 ```
 
-The default address is loopback. The daemon exits after the last shell
-closes. See the [design notes](https://github.com/iqlusioninc/shellguard/blob/main/DESIGN.md)
+The default address is loopback. One [piped command](https://github.com/iqlusioninc/shellguard#commands-and-pipes)
+can run while shells are detached. It has the same account privileges
+as a shell. The daemon exits after the last job closes. See the [design notes](https://github.com/iqlusioninc/shellguard/blob/main/DESIGN.md)
 for the deployment limits.
 
 Licensed under Apache-2.0 or MIT, at your option.

@@ -12,8 +12,8 @@ WireGuard datagrams, authenticate a user with an OpenSSH certificate, and
 synchronize a terminal across network changes.
 
 This crate wraps [iq-sanstun](https://crates.io/crates/iq-sanstun) and
-provides the message codec, proof fragmentation, and acknowledged screen
-state. Each binary owns its terminal I/O and session policy.
+provides the message codec, proof fragmentation, acknowledged screen
+state, and ordered byte streams. Each binary owns its I/O and session policy.
 
 ## Selecting a session
 
@@ -31,6 +31,14 @@ assert_ne!(start, resume);
 assert!("42".parse::<SessionName>().is_err());
 assert!(matches!("42".parse::<Selector>(), Ok(Selector::Number(_))));
 ```
+
+## Command streams
+
+The `pipe` module provides the argument encoding and bounded retransmission
+and reassembly queues for stdin, stdout, and stderr. `SessionRequest::Exec`
+binds the argument digest and runtime budget to the login. A separate
+`SessionRequest::Recover` selects retained output by job name and byte
+offset. It cannot start a new process.
 
 ## Compatibility
 

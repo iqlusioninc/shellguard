@@ -58,6 +58,8 @@ pub enum Msg<'a> {
     /// Only a live attachment can supply the final field. Borrow it for the
     /// duration of this datagram instead of copying it into a receipt.
     Welcome(Id, Id, u8, &'a [u8]),
+    /// Independent byte streams use the same live attachment checks as PTYs.
+    Pipe(Scope, #[serde(borrow)] crate::pipe::Message<'a>),
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]

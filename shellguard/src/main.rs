@@ -1,13 +1,17 @@
-//! Interactive ShellGuard client.
+//! ShellGuard terminal and command client.
 
 mod client;
+mod exec;
 mod render;
 
 use std::{
     env,
     ffi::OsString,
+    fs::{File, OpenOptions},
+    io,
     net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket},
     os::unix::process::CommandExt,
+    os::{fd::AsFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process,
 };
@@ -15,16 +19,17 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use shellguard_protocol::{
-    Link, PORT, Selector, SessionRequest, account, auth::Identity, config_dir, keys,
+    Link, PORT, Selector, SessionName, SessionRequest, account, auth::Identity, config_dir, keys,
+    pipe,
 };
 
-/// ShellGuard, an interactive terminal over WireGuard.
+/// ShellGuard, interactive terminals and piped commands over WireGuard.
 #[derive(Parser)]
 #[command(
     name = "sg",
     version,
     arg_required_else_help = true,
-    override_usage = "sg [OPTIONS] [USER@]HOST[:PORT]\n       sg [--config-dir DIR] <COMMAND>",
+    override_usage = "sg [OPTIONS] [USER@]HOST[:PORT] [-- PROGRAM [ARG]...]\n       sg [--config-dir DIR] <COMMAND>",
     subcommand_negates_reqs = true
 )]
 struct Cli {
@@ -47,6 +52,27 @@ struct Login {
     /// Name a new shell, or select an existing name or number with -r.
     #[arg(short = 'S', long, value_name = "NAME")]
     session: Option<Selector>,
+    /// Run an exact argument vector with pipes, without a PTY or implicit shell.
+    #[arg(num_args = 1.., value_name = "PROGRAM", conflicts_with_all = ["session", "resume", "recover"])]
+    argv: Vec<OsString>,
+    /// Append local command diagnostics to FILE, leaving stderr for remote bytes.
+    #[arg(long, value_name = "FILE")]
+    log_file: Option<PathBuf>,
+    /// Name this command for recovery after a disconnect (default random).
+    #[arg(long, requires = "argv", value_name = "NAME")]
+    job: Option<SessionName>,
+    /// Server runtime limit in seconds, including argv transfer (default 86400).
+    #[arg(long, requires = "argv", value_parser = clap::value_parser!(u32).range(1..=86400))]
+    timeout: Option<u32>,
+    /// Retrieve a retained command's remaining output and exit status. Closes stdin.
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["session", "resume"])]
+    recover: Option<SessionName>,
+    /// Resume at this absolute stdout byte offset (default first unacknowledged).
+    #[arg(long, requires = "recover")]
+    stdout_offset: Option<u64>,
+    /// Resume at this absolute stderr byte offset (default first unacknowledged).
+    #[arg(long, requires = "recover")]
+    stderr_offset: Option<u64>,
 }
 
 #[derive(Args, Default, PartialEq)]
@@ -82,13 +108,70 @@ impl Login {
     }
 
     fn run(self, dir: &Path) -> Result<()> {
-        let request = self.request()?;
-        self.destination.run(dir, request)
+        let (id, request, header) = if let Some(id) = self.recover {
+            (
+                id,
+                SessionRequest::Recover(id, [self.stdout_offset, self.stderr_offset]),
+                Vec::new(),
+            )
+        } else if !self.argv.is_empty() {
+            let id = match self.job {
+                Some(id) => id,
+                None => {
+                    let value = u128::from_be_bytes(keys::random()?) >> 8;
+                    format!("j{value:030x}").parse().expect("valid job name")
+                }
+            };
+            let (spec, header) =
+                pipe::Command::encode(id, &self.argv, self.timeout.unwrap_or(pipe::MAX_SECONDS))?;
+            (id, SessionRequest::Exec(spec), header)
+        } else {
+            ensure!(
+                self.log_file.is_none(),
+                "--log-file requires a command or --recover"
+            );
+            let request = self.request()?;
+            return self.destination.run(dir, request);
+        };
+        // Keep the original pipe exclusively for the remote program. Route
+        // diagnostics before loading the identity so key warnings stay local.
+        let remote_stderr = if let Some(path) = self.log_file {
+            let log = OpenOptions::new()
+                .append(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(nix::libc::O_NOFOLLOW)
+                .open(path)
+                .context("open diagnostic log")?;
+            let stderr = File::from(io::stderr().as_fd().try_clone_to_owned()?);
+            rustix::stdio::dup2_stderr(log)?;
+            Some(stderr)
+        } else {
+            None
+        };
+        let result = self
+            .destination
+            .open(dir)
+            .and_then(|(link, user, identity)| {
+                exec::run(link, &user, identity, request, header, remote_stderr)
+            });
+        match result {
+            Ok(code) => process::exit(code),
+            Err(error) => {
+                eprintln!("sg: job {id}: {error:#}");
+                process::exit(255)
+            }
+        }
     }
 }
 
 impl Destination {
     fn run(self, dir: &Path, request: SessionRequest) -> Result<()> {
+        let (link, user, identity) = self.open(dir)?;
+        client::login(link, &user, identity, request)
+    }
+
+    fn open(self, dir: &Path) -> Result<(Link, String, Identity)> {
         let target = self.target.context("missing host")?;
         let (user, host) = match target.rsplit_once('@') {
             Some((user, host)) => (user.to_owned(), host),
@@ -103,7 +186,7 @@ impl Destination {
             path.into()
         });
         let identity = Identity::load(&key, &cert)?;
-        client::login(connect(dir, addr)?, &user, identity, request)
+        Ok((connect(dir, addr)?, user, identity))
     }
 }
 
@@ -171,8 +254,30 @@ fn connect(dir: &Path, addr: SocketAddr) -> Result<Link> {
     Link::new(socket, Some(addr), keys::secret(dir)?, keys::peer(dir)?)
 }
 
+impl Cli {
+    fn invocation(args: &[OsString]) -> clap::error::Result<Self> {
+        // A bare "--" before the host still escapes a subcommand name
+        // (sg -- status). Clap's last positional mode would steal that host.
+        let cli = Self::try_parse_from(args)?;
+        let login = match &cli.command {
+            None => &cli.login,
+            Some(Command::Ssh(login)) => login,
+            _ => return Ok(cli),
+        };
+        if (!login.argv.is_empty() && args[args.len() - login.argv.len() - 1] != "--")
+            || (login.argv.is_empty() && args.last().is_some_and(|a| a == "--"))
+        {
+            return Err(clap::Error::raw(
+                clap::error::ErrorKind::InvalidValue,
+                "use sg [OPTIONS] HOST -- PROGRAM [ARG]...\n",
+            ));
+        }
+        Ok(cli)
+    }
+}
+
 fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::invocation(&env::args_os().collect::<Vec<_>>()).unwrap_or_else(|e| e.exit());
     // A global --config-dir is allowed on either side of a subcommand.
     // Never silently discard a login target or its options on a utility command.
     ensure!(
@@ -261,6 +366,42 @@ mod tests {
             Cli::try_parse_from(["sg", "ssh", "host"]).unwrap().command,
             Some(Command::Ssh(_))
         ));
+    }
+
+    #[test]
+    fn command_options() {
+        let parse =
+            |args: &[&str]| Cli::invocation(&args.iter().map(OsString::from).collect::<Vec<_>>());
+        let cli = parse(&[
+            "sg", "--job", "build", "host", "--", "tar", "-cf", "-", "a b", "", "--",
+        ])
+        .unwrap();
+        assert_eq!(
+            cli.login.argv,
+            ["tar", "-cf", "-", "a b", "", "--"].map(OsString::from)
+        );
+        assert_eq!(
+            parse(&["sg", "--", "status"])
+                .unwrap()
+                .login
+                .destination
+                .target
+                .as_deref(),
+            Some("status")
+        );
+        assert!(parse(&["sg", "--recover", "build", "--stdout-offset", "0", "host"]).is_ok());
+        for args in [
+            &["sg", "host", "tar"][..],
+            &["sg", "host", "--"],
+            &["sg", "host", "--job", "build"],
+            &["sg", "-r", "host", "--", "tar"],
+            &["sg", "-S", "build", "host", "--", "tar"],
+            &["sg", "host", "--recover", "build", "--", "tar"],
+            &["sg", "host", "--timeout", "0", "--", "tar"],
+            &["sg", "host", "--stdout-offset", "1"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]

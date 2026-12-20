@@ -6,11 +6,12 @@
 [![MSRV](https://img.shields.io/crates/msrv/shellguard.svg)](Cargo.toml)
 [![License](https://img.shields.io/crates/l/shellguard.svg)](#license)
 
-ShellGuard is a Rust experiment in interactive remote login over WireGuard.
+ShellGuard is a Rust experiment in remote shells and commands over WireGuard.
 The `sg` client and `sgd` server exchange UDP datagrams directly. The server
 runs an interactive shell in a PTY, consumes its output continuously, and
 sends the current screen on demand. A reconnect can skip the entire output
-history.
+history. For a [piped command](#commands-and-pipes), the server instead
+preserves each byte until the client acknowledges writing it.
 
 ShellGuard pairs one WireGuard peer with one unprivileged Unix account.
 **Only use disposable keys, a dedicated test CA, and an isolated test account.**
@@ -32,9 +33,9 @@ compares this protocol with the earlier wire v4 experiment.
 
 | Package | Output | Responsibilities | Release |
 | --- | --- | --- | --- |
-| [shellguard](shellguard/README.md) | `sg` | Command line, keyboard input, and terminal display | [![shellguard](https://img.shields.io/crates/v/shellguard.svg)](https://crates.io/crates/shellguard) |
-| [sgd](sgd/README.md) | `sgd` | Unprivileged listener, PTYs, session selection, and cleanup | [![sgd](https://img.shields.io/crates/v/sgd.svg)](https://crates.io/crates/sgd) |
-| [shellguard-protocol](shellguard-protocol/README.md) | [Rust library](https://docs.rs/shellguard-protocol) | WireGuard transport, SSH proofs, packet format, and screen synchronization | [![shellguard-protocol](https://img.shields.io/crates/v/shellguard-protocol.svg)](https://crates.io/crates/shellguard-protocol) |
+| [shellguard](shellguard/README.md) | `sg` | Command line, terminal display, and pipe I/O | [![shellguard](https://img.shields.io/crates/v/shellguard.svg)](https://crates.io/crates/shellguard) |
+| [sgd](sgd/README.md) | `sgd` | Unprivileged listener, PTYs, commands, and cleanup | [![sgd](https://img.shields.io/crates/v/sgd.svg)](https://crates.io/crates/sgd) |
+| [shellguard-protocol](shellguard-protocol/README.md) | [Rust library](https://docs.rs/shellguard-protocol) | WireGuard transport, SSH proofs, packet format, screens, and streams | [![shellguard-protocol](https://img.shields.io/crates/v/shellguard-protocol.svg)](https://crates.io/crates/shellguard-protocol) |
 
 ## Installation
 
@@ -162,12 +163,14 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg status` or `sg show` | Show local configuration and the peer pin. This reads files and does not query a running process. |
 | `sg ping HOST[:PORT]` | Measure an authenticated WireGuard round trip including setup. This does not test user authorization. |
 | `sg [USER@]HOST[:PORT]` | Start a new anonymous shell. The username defaults to the current account. |
+| `sg [USER@]HOST[:PORT] -- PROGRAM [ARG]...` | Run a program with separate stdin, stdout, and stderr pipes. |
+| `sg --recover NAME HOST` | Authenticate again to collect the rest of a retained command. |
 | `sg -S NAME HOST` | Start a named shell. An existing name is an error. |
 | `sg -r HOST` | Resume the sole detached shell. If several are detached, list the choices and exit with an error. |
 | `sg -r -S NAME HOST` | Resume a detached shell by exact name or number. A missing session is an error. |
 | `sg sessions [-i KEY] [-p PORT] [USER@]HOST[:PORT]` | Authenticate and list sessions without opening a PTY. |
 | `sgd init` | Create server keys and print the public key. |
-| `sgd [--listen IP:PORT]` | Listen as the current account until the last shell exits. The default is `127.0.0.1:51821`. |
+| `sgd [--listen IP:PORT]` | Listen as the current account until the last job closes. The default is `127.0.0.1:51821`. |
 | `sg serve` | Forward to `sgd` installed beside `sg` for compatibility with the original spike. |
 
 Use `-p PORT` or a port suffix, as in `sg -p 51821 alice@host` or
@@ -200,6 +203,85 @@ The client reads
 `id_ed25519` and `id_ed25519-cert.pub` unless overridden with `-i` and
 `--certificate`. The default certificate path appends `-cert.pub` to the
 identity path. The listener reads `user_ca.pub` or `--user-ca PATH`.
+
+## Commands and pipes
+
+Use `--` after the host to pass the remaining arguments directly to a
+program. For example, to extract a remote directory locally, run this in
+an empty directory you control, with a trusted archive source.
+
+```sh
+set -o pipefail
+sg alice@host -- tar -cf - project | tar -xf -
+```
+
+To send the directory the other way, use a fresh listener.
+
+```sh
+tar -cf - project | sg alice@host -- tar -xf -
+```
+
+The remote program starts in the account's home directory in a fresh
+session without a controlling terminal. It has the same account privileges
+as an interactive shell. The argument vector may contain up to 32 KiB
+including one NUL separator per argument.
+Shell metacharacters, empty arguments, and whitespace survive literally.
+Use `sg alice@host -- sh -c 'cd project && cargo test'` for shell syntax.
+
+- The three pipes are independent. Closing local stdin lets the remote
+  program finish and write a response. A slow reader applies backpressure.
+  A rekey preserves each byte position.
+- Redirected output is binary. Local terminal destinations escape bytes
+  outside printable ASCII, tab, and newline. Local diagnostics, including
+  warnings for classical keys, also use stderr. Use `--log-file sg.log`
+  to append those diagnostics to a local file and capture just the remote
+  bytes on stderr. Stdout contains only program output.
+- `sg` waits for both output streams and returns the remote exit code.
+  A signal maps to 128 plus its number. A deadline returns 124, launch
+  failure returns 127, and connection or I/O failure returns 255. Programs
+  can also return those codes. Check both sides of a pipeline.
+- Use `--timeout SECONDS` for a shorter server deadline. The default and
+  maximum are 86400 seconds, including argument transfer. A dedicated
+  worker watches the deadline independently of interactive shells. Ctrl-C
+  or a broken local output pipe requests cancellation. A disconnect can
+  prevent delivery. On Linux the direct command normally receives
+  `SIGKILL` if its worker dies. A program can clear this setting. Other
+  Unix hosts lack this fallback. Descendants can survive, and a timeout
+  cannot undo side effects or establish that a retry is safe.
+
+### Collect a command after a disconnect
+
+Give an invocation a unique name before starting it if you may need to
+recover the result. The following example assumes a fresh output file.
+
+```sh
+sg --job export-42 alice@host -- tar -cf - project >project.tar
+```
+
+After an interruption, wait for 15 seconds of silence and authenticate
+again with the same certified user key. Use the number of bytes already
+stored locally as the next offset.
+
+```sh
+sg --recover export-42 --stdout-offset "$(wc -c <project.tar | tr -d ' ')" alice@host >>project.tar
+```
+
+`--recover` closes the original stdin and retrieves only remaining output
+and status. It never runs the program again. Foreground recovery discards
+queued terminal input before returning to the local shell. Use `--stderr-offset` for
+a separately captured stderr stream, counting only remote bytes. An
+omitted offset starts at the first unacknowledged byte, which can repeat
+bytes written just before a disconnect. An offset outside the retained
+window fails. Automatic rekey within one client requires no offsets.
+
+Each listener supports one command at a time. Existing PTYs must be
+detached. They keep running, and `sg sessions` lists only those shells.
+An incomplete argument transfer expires after 15 seconds without contact.
+The server retains a launched job in memory until final acknowledgment,
+cancellation, or five minutes without contact. It exits once the last
+job closes. A name identifies a retained invocation only. Running the
+original command again after cleanup or a daemon restart may repeat its
+side effects.
 
 ## Detach, resume, and expiry
 
@@ -347,13 +429,13 @@ hop and packet loss. It does not exercise a real tailnet or its policy.
    A 32-bit ACK mask identifies the fragments already received.
    The client signs once and retries missing fragments every 180 ms.
    The listener allows 15 seconds for the exchange. On a successful
-   `New` or `Resume`, it sends a fresh 32-byte handover secret inside the
+   `New`, `Resume`, `Exec`, or `Recover`, it sends a fresh 32-byte handover secret inside the
    encrypted `Welcome`. A listing issues no secret. If the reply is lost,
    retrying the exact completing packet on the original attempt and
    handshake recovers the same secret while the attachment is unconfirmed,
    the certificate is valid, and the 15-second receipt is live. A rekey
    during login requires a fresh login. If the outcome is uncertain,
-   run `sg sessions HOST` before retrying a creation request.
+   use `sg sessions HOST` for shells or `sg --recover NAME HOST` for commands.
 3. **Continuity.** A change of UDP address with the same handshake needs
    no proof. On a new handshake the client pauses input and display. It
    authenticates the attempt, fresh challenge, new handshake, attachment ID,
@@ -381,6 +463,13 @@ hop and packet loss. It does not exercise a real tailnet or its policy.
    The client checks the full UTF-8 image, then generates a local repaint
    using a restricted set of cursor, color, erase, and mode operations.
    Unsupported terminal controls cause the client to reject the frame.
+6. **Commands.** The signed request commits to the name, runtime limit,
+   encoded argument length, and BLAKE2s digest. The server checks the
+   argument vector before spawning the process. Each pipe has an independent
+   32-packet window, 960-byte maximum payload per frame, and cumulative
+   byte acknowledgments. A final length can arrive before its last bytes.
+   The client confirms completion only after both lengths match local writes
+   and it has received the exit reason.
 
 [Mosh, section 2.3](https://mosh.org/mosh-paper.pdf) describes the state
 synchronization idea. This prototype uses a simpler pull protocol with

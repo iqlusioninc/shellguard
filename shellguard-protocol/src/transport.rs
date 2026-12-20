@@ -266,15 +266,24 @@ impl Link {
 
     /// Drop invalid packets silently and bound work before returning to the PTY.
     pub fn recv(&mut self) -> Result<Option<Message>> {
+        self.recv_with(UdpSocket::recv_from)
+    }
+
+    fn recv_with(
+        &mut self,
+        read: impl Fn(&UdpSocket, &mut [u8]) -> io::Result<(usize, SocketAddr)>,
+    ) -> Result<Option<Message>> {
         // The extra byte distinguishes an oversized datagram even if truncated.
         let mut buf = [0; MAX_DATAGRAM + 1];
         for _ in 0..8 {
-            let (len, src) = match self.socket.recv_from(&mut buf) {
+            let (len, src) = match read(&self.socket, &mut buf) {
                 Ok(packet) => packet,
                 Err(e) if transient(&e) => break,
                 Err(e) => return Err(e.into()),
             };
-            if len > MAX_DATAGRAM {
+            // Source port zero supplies no return address. Drop it before
+            // requesting a cookie reply or learning a new peer endpoint.
+            if src.port() == 0 || len > MAX_DATAGRAM {
                 continue;
             }
             let packet = &buf[..len];
@@ -401,6 +410,51 @@ fn unpack(from_client: bool, ip: &[u8]) -> Option<&[u8]> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    // Keep the real packet queued for a second pass with its actual port.
+    // Only the source metadata changes between the two receives.
+    fn zero_port(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let (len, mut src) = socket.peek_from(buf)?;
+        src.set_port(0);
+        Ok((len, src))
+    }
+
+    #[test]
+    fn zero_port_cannot_set_the_paired_endpoint() -> Result<()> {
+        let (peer, mut server) = pair()?;
+        wait_for_packet(&server.socket)?;
+        assert!(server.recv_with(zero_port)?.is_none());
+        assert_eq!(server.endpoint, None);
+
+        assert!(server.recv()?.is_none());
+        assert_eq!(server.endpoint, Some(peer.socket.local_addr()?));
+        wait_for_packet(&peer.socket)
+    }
+
+    #[test]
+    fn zero_port_cannot_trigger_a_cookie_reply() -> Result<()> {
+        let authorized = sanstun::StaticSecret::from(Zeroizing::new(rand::random()));
+        let mut server = Link::new(
+            UdpSocket::bind("127.0.0.1:0")?,
+            None,
+            Zeroizing::new(rand::random()),
+            PublicKey::from(&authorized).to_bytes(),
+        )?;
+        server.interface = server.interface.with_handshake_limit(0);
+        let unknown = Link::new(
+            UdpSocket::bind("127.0.0.1:0")?,
+            Some(server.socket.local_addr()?),
+            Zeroizing::new(rand::random()),
+            server.interface.static_public().to_bytes(),
+        )?;
+        wait_for_packet(&server.socket)?;
+        assert!(server.recv_with(zero_port)?.is_none());
+        assert_eq!(server.endpoint, None);
+
+        assert!(server.recv()?.is_none());
+        assert_eq!(server.endpoint, None);
+        wait_for_packet(&unknown.socket)
+    }
 
     #[test]
     fn recoverable_datagram_errors_are_loss() {
