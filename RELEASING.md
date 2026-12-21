@@ -14,10 +14,12 @@ each package.
 | Package settings | Release tag pattern |
 | --- | --- |
 | [shellguard-protocol](https://crates.io/crates/shellguard-protocol/settings/new-trusted-publisher) | `shellguard-protocol/v*` |
+| [shellguard-client](https://crates.io/crates/shellguard-client/settings/new-trusted-publisher) | `shellguard-client/v*` |
+| [shellguard-server](https://crates.io/crates/shellguard-server/settings/new-trusted-publisher) | `shellguard-server/v*` |
 | [shellguard](https://crates.io/crates/shellguard/settings/new-trusted-publisher) | `shellguard/v*` |
 | [sgd](https://crates.io/crates/sgd/settings/new-trusted-publisher) | `sgd/v*` |
 
-All three entries use the same values.
+All five entries use the same values.
 
 | Field | Value |
 | --- | --- |
@@ -28,8 +30,9 @@ All three entries use the same values.
 
 ## Release order
 
-Update each affected manifest, the workspace's `shellguard-protocol`
-requirement, and `Cargo.lock`. Check the complete set before tagging.
+Update each affected manifest, the corresponding version requirements in
+`[workspace.dependencies]`, and `Cargo.lock`. Check the complete set before
+tagging.
 
 ```sh
 cargo test --workspace --locked
@@ -43,7 +46,11 @@ The following sequence uses `0.1.0-pre`.
 1. Push `shellguard-protocol/v0.1.0-pre` from the reviewed release commit.
 2. Wait until `cargo info --registry crates-io shellguard-protocol@0.1.0-pre`
    finds the new version.
-3. Push `shellguard/v0.1.0-pre` and `sgd/v0.1.0-pre` from that commit.
+3. Push `shellguard-client/v0.1.0-pre` from the same commit. Wait for
+   `cargo info --registry crates-io shellguard-client@0.1.0-pre` to succeed.
+   The server's in-memory integration test uses this crate as a dev-dependency.
+4. Push `shellguard-server/v0.1.0-pre` and check it with `cargo info` as above.
+5. Push `shellguard/v0.1.0-pre` and `sgd/v0.1.0-pre` from that commit.
    These two can run in parallel.
 
 Check the daemon archive's `Cargo.lock` when reviewing terminal changes.

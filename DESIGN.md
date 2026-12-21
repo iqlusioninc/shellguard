@@ -82,6 +82,27 @@ shared proxies in the trust model. Use a distinct device key per
 enrollment. Verify real routing and recovery under rekey before drawing
 deployment conclusions.
 
+## Library and host responsibilities
+
+The two endpoint libraries share the transport and V0.1 codec in
+`shellguard-protocol`. They own the state that must survive a turn of the
+event loop. Each host decides when to poll, performs I/O, and supplies time.
+Elapsed durations use one monotonic origin per machine. WireGuard also
+needs a timestamp, and certificate checks need Unix time.
+
+| Operation | Library | Host |
+| --- | --- | --- |
+| WireGuard | `Peer` processes one datagram or timer and checks the actual send binding | Supply keys, randomness, time, source addresses, and UDP delivery results |
+| Login | Keep the attempt, challenge, requested operation, proof fragments, and receipts together | Sign or verify the proof, enforce local policy, and check the live reply path at dispatch |
+| Handover | Track retries, the predecessor, and the proposed new binding and epoch | Supply entropy, consult the live attachment, and apply a verified move |
+| Commands | Verify argv, retain stream windows, and track completion and recovery offsets | Authorize and start the operation, report real reads and writes, and cancel it on teardown |
+| Terminal | Select from authorized sessions, order input, and synchronize images | Create and own the PTY, emulate the terminal, render output, and restore the local TTY |
+
+The crate split creates no new process boundary. In particular, the
+listener remains responsible for checking the grant and attachment scope
+before forwarding a job message. The [privilege separation design](PRIVSEP.md)
+describes how the daemon provisions and supervises workers.
+
 ## Prototype trust model
 
 One `sgd` instance pairs one pinned WireGuard client with one preselected,

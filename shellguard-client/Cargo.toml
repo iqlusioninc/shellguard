@@ -1,0 +1,24 @@
+[package]
+name = "shellguard-client"
+version = "0.1.0-pre"
+edition.workspace = true
+rust-version.workspace = true
+description = "Sans-I/O client state machines for ShellGuard"
+readme = "README.md"
+documentation = "https://docs.rs/shellguard-client"
+keywords = ["ssh", "wireguard", "shellguard", "terminal", "no-std"]
+categories = ["network-programming", "no-std"]
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/iqlusioninc/shellguard"
+
+[features]
+default = ["terminal"]
+terminal = ["shellguard-protocol/terminal"]
+
+[dependencies]
+anyhow.workspace = true
+shellguard-protocol.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

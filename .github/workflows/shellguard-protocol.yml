@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - 'shellguard-protocol/**'
+      - 'shellguard-client/**'
+      - 'shellguard-server/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
@@ -12,6 +14,8 @@ on:
     branches: [main]
     paths:
       - 'shellguard-protocol/**'
+      - 'shellguard-client/**'
+      - 'shellguard-server/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.cargo/**'
@@ -40,4 +44,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
-      - run: cargo test -p shellguard-protocol --all-features --locked --release
+          targets: thumbv7em-none-eabi
+      - name: Test the protocol and both endpoints
+        run: |
+          cargo test --locked --release --all-features \
+            -p shellguard-protocol -p shellguard-client -p shellguard-server
+          cargo test --locked --release --no-default-features \
+            -p shellguard-protocol -p shellguard-client -p shellguard-server
+      # Exclude the binaries so their dependencies cannot enable std.
+      - name: Check pipes and optional terminal synchronization without std
+        run: |
+          cargo check --locked --target thumbv7em-none-eabi --no-default-features \
+            -p shellguard-protocol -p shellguard-client -p shellguard-server
+          cargo check --locked --target thumbv7em-none-eabi --no-default-features --features terminal \
+            -p shellguard-protocol -p shellguard-client -p shellguard-server

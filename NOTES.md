@@ -154,9 +154,11 @@ the exception. These are prototype defaults to revisit with real usage.
 The client package installs with `cargo install --locked shellguard`.
 Its executable is `sg`. The daemon package and
 binary are both `sgd`. `shellguard-protocol` owns the shared wire types,
-transport, login, and screen synchronization. The server owns PTYs and job
-policy. CI runs per-crate tests and checks the MSRV on Linux.
-The [release guide](RELEASING.md) covers publication of all three packages.
+transport, login transcript, and screen synchronization. The endpoint
+libraries let another host run the same login, handover, and job state
+machines without a Unix runtime. The daemon owns PTYs and job policy.
+CI checks the MSRV on Linux and builds the libraries for bare metal.
+The [release guide](RELEASING.md) covers publication of all five packages.
 
 The first review made the distinction between a device, an authorized
 operation, an active viewer, and a retained job especially important.

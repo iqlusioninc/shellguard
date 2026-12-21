@@ -12,8 +12,35 @@ WireGuard datagrams, authenticate a user with an OpenSSH certificate, and
 synchronize a terminal across network changes.
 
 This crate wraps [iq-sanstun](https://crates.io/crates/iq-sanstun) and
-provides the message codec, proof fragmentation, acknowledged screen
-state, and ordered byte streams. Each binary owns its I/O and session policy.
+provides the message codec, login transcript, proof fragmentation,
+handover, and ordered byte streams. The
+[client](https://docs.rs/shellguard-client) and
+[server](https://docs.rs/shellguard-server) libraries drive these operations.
+
+## Feature selection
+
+The default features are `std` and `terminal`. With both disabled, the
+protocol uses `core` and `alloc`. The V0.1 message layout stays the same in
+every build.
+
+- `std` adds the Unix UDP adapter, filesystem key handling, OpenSSH
+  certificate verification and signing, and local account lookup.
+- `terminal` adds the screen history and viewer. It works without `std`.
+
+## Driving WireGuard
+
+Use [`Peer`] for a single paired device. Supply static keys, an independent
+random seed, and the current [`Timestamp`]. Call [`Peer::connect`] on the
+client. Advance the transport with [`Peer::tick`] before processing traffic
+and on the next [`Peer::deadline`], even during silence. The emit callback
+receives a UDP datagram and its destination. Copy the datagram before
+returning if the network stack needs it later.
+
+Pass a complete UDP datagram to [`Peer::receive`]. Keep its returned binding
+with the plaintext through [`parse`] and any deferred work. Use that exact
+binding for [`Peer::transmit`] when replying. A binding change requires a new
+login or a confirmed handover, depending on the operation. The Unix
+`Link` adapter drives the same transport with a nonblocking UDP socket.
 
 ## Selecting a session
 

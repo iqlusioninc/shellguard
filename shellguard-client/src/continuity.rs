@@ -1,0 +1,282 @@
+//! Move a live attachment to a new, locally observed WireGuard handshake.
+//! Hold all application traffic until that exact transition is confirmed.
+
+use crate::RETRY;
+use alloc::vec::Vec;
+use anyhow::{Result, ensure};
+use core::time::Duration;
+use shellguard_protocol::{
+    Delivery, Hash, Id, Msg,
+    handover::{Claim, HandoverKey, Point, fragments},
+};
+use zeroize::Zeroizing;
+
+// Leave room for WireGuard's 10 + 5 second no-reply rekey timer and
+// handshake jitter. A second candidate never extends the overall budget.
+const HANDOVER_TIMEOUT: Duration = Duration::from_secs(30);
+
+struct Transfer {
+    claim: Claim,
+    target: Hash,
+    attempt: Id,
+    // Retain the same proof through loss. Its existence also records that
+    // the server may have committed this particular move.
+    proof: Option<(Hash, Zeroizing<Vec<u8>>)>,
+}
+
+impl Transfer {
+    fn new(claim: Claim, target: Hash, attempt: Id) -> Result<Self> {
+        ensure!(
+            claim.from.binding != target && claim.alternate != Some(target),
+            "ambiguous rekey, check the original job before reconnecting"
+        );
+        Ok(Self {
+            claim,
+            target,
+            attempt,
+            proof: None,
+        })
+    }
+
+    fn retarget(&self, target: Hash, attempt: Id) -> Result<Self> {
+        let mut claim = self.claim;
+        if self.proof.is_some() {
+            // Either A is still live or the lost ACK was for A -> B.
+            // Authorize both cases for C, without asking the peer which
+            // predecessors to authorize. A third uncertain move needs a login.
+            ensure!(
+                claim.alternate.is_none(),
+                "too many unconfirmed rekeys, check the original job before reconnecting"
+            );
+            claim.alternate = Some(self.target);
+        }
+        Self::new(claim, target, attempt)
+    }
+
+    fn confirm(&self, received: Hash, attempt: Id, nonce: Hash, epoch: u64) -> Option<Point> {
+        let (expected_nonce, _) = self.proof.as_ref()?;
+        (received == self.target
+            && attempt == self.attempt
+            && nonce == *expected_nonce
+            && self.claim.accepts(epoch))
+        .then_some(Point {
+            binding: received,
+            epoch,
+        })
+    }
+}
+
+/// One move, including any retargeting within its original timeout.
+pub struct Handover<'a> {
+    transfer: Transfer,
+    key: &'a HandoverKey,
+    start: Duration,
+    next: Duration,
+}
+
+impl<'a> Handover<'a> {
+    /// Start from the last confirmed point. Use a fresh random attempt ID
+    /// and the target observed on the local transport to the pinned peer.
+    pub fn new(
+        id: Id,
+        from: Point,
+        target: Hash,
+        attempt: Id,
+        key: &'a HandoverKey,
+        now: Duration,
+    ) -> Result<Self> {
+        let claim = Claim {
+            id,
+            from,
+            alternate: None,
+        };
+        Ok(Self {
+            transfer: Transfer::new(claim, target, attempt)?,
+            key,
+            start: now,
+            next: now,
+        })
+    }
+
+    /// Advance after receiving a packet or on a timer. Sample the local
+    /// sending binding after receive and check each actual send batch against
+    /// the requested binding. Supply fresh random IDs for probes and retries
+    /// on a different target. Only a confirmed point releases job traffic.
+    pub fn step(
+        &mut self,
+        now: Duration,
+        local: Option<Hash>,
+        incoming: Option<(Hash, Msg<'_>)>,
+        mut random: impl FnMut() -> Result<Id>,
+        mut send: impl FnMut(Hash, Msg<'_>) -> Result<Delivery>,
+    ) -> Result<Option<Point>> {
+        ensure!(
+            now.saturating_sub(self.start) < HANDOVER_TIMEOUT,
+            "rekey unconfirmed, check the original job before reconnecting"
+        );
+        let tx = &mut self.transfer;
+        let Some(local) = local else {
+            if now >= self.next {
+                send(tx.claim.from.binding, Msg::Ping(random()?))?;
+                self.next = now.saturating_add(RETRY);
+            }
+            return Ok(None);
+        };
+        if local != tx.target {
+            *tx = tx.retarget(local, random()?)?;
+            self.next = now;
+        }
+        if let Some((received, message)) = incoming
+            && received == local
+        {
+            match message {
+                Msg::MoveChallenge(attempt, nonce)
+                    if attempt == tx.attempt && tx.proof.is_none() =>
+                {
+                    let proof = tx.claim.sign(self.key, attempt, nonce, local)?;
+                    tx.proof = Some((nonce, Zeroizing::new(proof)));
+                    self.next = now;
+                }
+                Msg::Moved(attempt, nonce, epoch) => {
+                    if let Some(confirmed) = tx.confirm(received, attempt, nonce, epoch) {
+                        return Ok(Some(confirmed));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if now >= self.next {
+            if let Some((_, proof)) = &tx.proof {
+                for part in fragments(tx.attempt, proof) {
+                    if send(tx.target, part)? == Delivery::BindingChanged {
+                        break;
+                    }
+                }
+            } else {
+                send(tx.target, Msg::MoveHello(tx.attempt))?;
+            }
+            self.next = now.saturating_add(RETRY);
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    const A: Hash = [1; 32];
+    const B: Hash = [2; 32];
+    const C: Hash = [3; 32];
+    const NONCE: Hash = [7; 32];
+
+    fn initial() -> Result<Transfer> {
+        Transfer::new(
+            Claim {
+                id: [4; 16],
+                from: Point {
+                    binding: A,
+                    epoch: 8,
+                },
+                alternate: None,
+            },
+            B,
+            [8; 16],
+        )
+    }
+
+    #[test]
+    fn only_the_pending_transition_can_be_confirmed() -> Result<()> {
+        let mut tx = initial()?;
+        let attempt = tx.attempt;
+        assert!(tx.confirm(B, attempt, NONCE, 9).is_none());
+        tx.proof = Some((NONCE, Zeroizing::new(vec![1])));
+        for (received, id, nonce, epoch) in [
+            (A, attempt, NONCE, 9),
+            (C, attempt, NONCE, 9),
+            (B, [0; 16], NONCE, 9),
+            (B, attempt, [0; 32], 9),
+            (B, attempt, NONCE, 8),
+            (B, attempt, NONCE, 10),
+        ] {
+            assert!(tx.confirm(received, id, nonce, epoch).is_none());
+        }
+        assert!(tx.confirm(B, attempt, NONCE, 9).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_rekey_only_covers_the_two_locally_approved_outcomes() -> Result<()> {
+        let mut tx = initial()?;
+        assert!(tx.retarget(C, [9; 16])?.claim.alternate.is_none());
+        tx.proof = Some((NONCE, Zeroizing::new(vec![1])));
+        assert!(tx.retarget(A, [9; 16]).is_err());
+        let mut next = tx.retarget(C, [9; 16])?;
+        assert_eq!(next.claim.from, tx.claim.from);
+        assert_eq!(next.claim.alternate, Some(B));
+        assert!(next.proof.is_none());
+        next.proof = Some((NONCE, Zeroizing::new(vec![2])));
+        assert!(next.confirm(B, tx.attempt, NONCE, 9).is_none());
+        for epoch in [9, 10] {
+            assert!(next.confirm(C, next.attempt, NONCE, epoch).is_some());
+        }
+        assert!(next.confirm(C, next.attempt, NONCE, 11).is_none());
+        assert!(next.retarget([5; 32], [9; 16]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn proof_retries_and_new_targets_share_one_budget() -> Result<()> {
+        let start = Duration::from_secs(5);
+        let key = HandoverKey::from_welcome(&[6; 32])?;
+        let attempt = [8; 16];
+        let from = Point {
+            binding: A,
+            epoch: 8,
+        };
+        let mut tx = Handover::new([4; 16], from, B, attempt, &key, start)?;
+        let mut proofs = Vec::new();
+        let mut send = |binding, message: Msg<'_>| {
+            assert_eq!(binding, B);
+            let Msg::MovePart(id, _, 0, bytes) = message else {
+                panic!("expected a handover proof");
+            };
+            assert_eq!(id, attempt);
+            proofs.push(bytes.to_vec());
+            Ok(Delivery::Sent(binding))
+        };
+        let challenge = Some((B, Msg::MoveChallenge(attempt, NONCE)));
+        tx.step(start, Some(B), challenge, || unreachable!(), &mut send)?;
+        tx.step(start + RETRY, Some(B), None, || unreachable!(), send)?;
+        assert_eq!(proofs.len(), 2);
+        assert!(proofs[0] == proofs[1]);
+
+        // Receipt B arrives exactly when the transport has moved to C.
+        let late = Some((B, Msg::Moved(attempt, NONCE, 9)));
+        let deadline = start + HANDOVER_TIMEOUT;
+        let result = tx.step(
+            deadline - RETRY,
+            Some(C),
+            late,
+            || Ok([9; 16]),
+            |binding, msg| {
+                assert_eq!(binding, C);
+                assert!(matches!(msg, Msg::MoveHello(id) if id == [9; 16]));
+                Ok(Delivery::Sent(binding))
+            },
+        )?;
+        assert!(result.is_none());
+        assert!(
+            tx.step(
+                deadline,
+                Some(C),
+                None,
+                || unreachable!(),
+                |_, _| unreachable!()
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+}

@@ -51,7 +51,27 @@ a MAC over delegated signatures.
 | --- | --- | --- | --- |
 | [shellguard](shellguard/README.md) | `sg` | Command line, terminal display, and pipe I/O | [![shellguard](https://img.shields.io/crates/v/shellguard.svg)](https://crates.io/crates/shellguard) |
 | [sgd](sgd/README.md) | `sgd` | Unprivileged listener, PTYs, commands, and cleanup | [![sgd](https://img.shields.io/crates/v/sgd.svg)](https://crates.io/crates/sgd) |
+| [shellguard-client](shellguard-client/README.md) | [Rust library](https://docs.rs/shellguard-client) | Client login, handover, terminal input, and command streams | [![shellguard-client](https://img.shields.io/crates/v/shellguard-client.svg)](https://crates.io/crates/shellguard-client) |
+| [shellguard-server](shellguard-server/README.md) | [Rust library](https://docs.rs/shellguard-server) | Server admission, handover, session state, and command jobs | [![shellguard-server](https://img.shields.io/crates/v/shellguard-server.svg)](https://crates.io/crates/shellguard-server) |
 | [shellguard-protocol](shellguard-protocol/README.md) | [Rust library](https://docs.rs/shellguard-protocol) | WireGuard transport, SSH proofs, packet format, screens, and streams | [![shellguard-protocol](https://img.shields.io/crates/v/shellguard-protocol.svg)](https://crates.io/crates/shellguard-protocol) |
+
+### Embedding ShellGuard
+
+Both endpoint libraries use `no_std` and `alloc`. Supply the event loop,
+clock, random bytes, credential operations, and local I/O. The default
+`terminal` feature includes screen synchronization. For a device that
+only needs commands and pipes, disable default features on the endpoint
+you use. Each endpoint re-exports the shared library as `protocol`.
+
+```toml
+[dependencies]
+shellguard-client = { version = "0.1.0-pre", default-features = false }
+```
+
+Use `shellguard-server` for the other end. The
+[in-memory test](shellguard-server/tests/streams.rs) drives both ends
+through packet loss and short writes. The Unix daemon keeps `vt100` for
+interactive shells. Neither portable endpoint depends on a PTY or emulator.
 
 ## Installation
 

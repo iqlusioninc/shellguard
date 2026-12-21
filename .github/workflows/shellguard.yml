@@ -5,6 +5,8 @@ on:
     # The loopback tests exercise both binaries.
     paths:
       - 'shellguard/**'
+      - 'shellguard-client/**'
+      - 'shellguard-server/**'
       - 'shellguard-protocol/**'
       - 'sgd/**'
       - 'Cargo.toml'
@@ -15,6 +17,8 @@ on:
     branches: [main]
     paths:
       - 'shellguard/**'
+      - 'shellguard-client/**'
+      - 'shellguard-server/**'
       - 'shellguard-protocol/**'
       - 'sgd/**'
       - 'Cargo.toml'

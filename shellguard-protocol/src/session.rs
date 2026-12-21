@@ -1,8 +1,8 @@
 //! User-visible labels for authenticated session selection. Only a fresh
 //! random attachment ID addresses input and display traffic.
 
+use core::{fmt, num::NonZeroU8, str::FromStr};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::{fmt, num::NonZeroU8, str::FromStr};
 
 /// All four entries, even with maximum-length names, fit in one packet.
 pub const MAX_SHELLS: usize = 4;
@@ -17,7 +17,7 @@ pub struct SessionName {
 
 impl SessionName {
     pub fn as_str(&self) -> &str {
-        std::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("validated ASCII")
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("validated ASCII")
     }
 }
 
@@ -120,7 +120,7 @@ pub enum LoginReply {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Msg, transport::MAX_PAYLOAD};
+    use crate::{MAX_PAYLOAD, Msg};
 
     #[test]
     fn labels_are_validated_at_both_boundaries() {
@@ -150,7 +150,7 @@ mod tests {
     #[test]
     fn a_full_listing_fits_in_one_datagram() {
         let mut buf = [0; MAX_PAYLOAD];
-        let entries = std::array::from_fn(|i| {
+        let entries = core::array::from_fn(|i| {
             Some(SessionInfo {
                 number: (i + 1) as u8,
                 name: Some(format!("s{i:031}").parse().unwrap()),

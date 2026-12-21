@@ -4,14 +4,19 @@
 //! without resetting any of the three streams.
 
 use crate::{Hash, MAX_INPUT, SessionName};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    vec::Vec,
+};
 use anyhow::{Result, ensure};
 use blake2::{Blake2s256, Digest};
+use core::time::Duration;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "std")]
 use std::{
-    collections::{BTreeMap, VecDeque},
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
-    time::{Duration, Instant},
+    time::Instant,
 };
 use zeroize::Zeroizing;
 
@@ -31,15 +36,29 @@ pub struct Command {
 }
 
 impl Command {
+    #[cfg(feature = "std")]
     pub fn encode(id: SessionName, args: &[OsString], seconds: u32) -> Result<(Self, Vec<u8>)> {
-        ensure!(args.first().is_some_and(|v| !v.is_empty()), "empty program");
+        Self::encode_iter(id, args.iter().map(|arg| arg.as_bytes()), seconds)
+    }
+
+    /// Construct the signed command and the exact prefix to send on stdin.
+    pub fn encode_bytes(id: SessionName, args: &[&[u8]], seconds: u32) -> Result<(Self, Vec<u8>)> {
+        Self::encode_iter(id, args.iter().copied(), seconds)
+    }
+
+    fn encode_iter<'a>(
+        id: SessionName,
+        args: impl Iterator<Item = &'a [u8]>,
+        seconds: u32,
+    ) -> Result<(Self, Vec<u8>)> {
         let mut bytes = Vec::new();
         for arg in args {
-            ensure!(!arg.as_bytes().contains(&0), "NUL in argument");
+            ensure!(!arg.contains(&0), "NUL in argument");
             ensure!(arg.len() < MAX_ARGS - bytes.len(), "argv exceeds 32 KiB");
-            bytes.extend_from_slice(arg.as_bytes());
+            bytes.extend_from_slice(arg);
             bytes.push(0);
         }
+        ensure!(bytes.first().is_some_and(|&b| b != 0), "empty program");
         let command = Self {
             id,
             digest: Blake2s256::digest(&bytes).into(),
@@ -54,9 +73,14 @@ impl Command {
         (2..=MAX_ARGS as u32).contains(&self.length) && (1..=MAX_SECONDS).contains(&self.seconds)
     }
 
+    #[cfg(feature = "std")]
+    pub fn decode(self, bytes: &[u8]) -> Result<impl Iterator<Item = &OsStr>> {
+        Ok(self.decode_bytes(bytes)?.map(OsStr::from_bytes))
+    }
+
     /// Unix arguments may contain arbitrary bytes except NUL. Include the
     /// trailing separator in the digest to distinguish trailing empty args.
-    pub fn decode(self, bytes: &[u8]) -> Result<impl Iterator<Item = &OsStr>> {
+    pub fn decode_bytes(self, bytes: &[u8]) -> Result<impl Iterator<Item = &[u8]>> {
         ensure!(
             self.valid()
                 && bytes.len() == self.length as usize
@@ -65,9 +89,7 @@ impl Command {
                 && Hash::from(Blake2s256::digest(bytes)) == self.digest,
             "argument vector does not match login"
         );
-        Ok(bytes[..bytes.len() - 1]
-            .split(|b| *b == 0)
-            .map(OsStr::from_bytes))
+        Ok(bytes[..bytes.len() - 1].split(|b| *b == 0))
     }
 }
 
@@ -116,11 +138,13 @@ pub enum Message<'a> {
 struct Frame {
     offset: u64,
     bytes: Zeroizing<Vec<u8>>,
-    sent: Option<Instant>,
+    sent: Option<Duration>,
 }
 
 #[derive(Default)]
 pub struct Sender {
+    #[cfg(feature = "std")]
+    origin: Option<Instant>,
     queue: VecDeque<Frame>,
     end: u64,
     sent: u64,
@@ -178,19 +202,28 @@ impl Sender {
         }
     }
 
-    /// Bound each send turn so a second stream and control packets progress.
+    /// Use the same clock interface for the lifetime of this sender.
+    #[cfg(feature = "std")]
     pub fn pump(
         &mut self,
         now: Instant,
+        send: impl FnMut(u64, &[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        let elapsed = now.saturating_duration_since(*self.origin.get_or_insert(now));
+        self.pump_at(elapsed, send)
+    }
+
+    /// Bound each send turn so a second stream and control packets progress.
+    /// Supply monotonic time measured from a fixed origin.
+    pub fn pump_at(
+        &mut self,
+        now: Duration,
         mut send: impl FnMut(u64, &[u8]) -> Result<bool>,
     ) -> Result<()> {
         for frame in self
             .queue
             .iter_mut()
-            .filter(|f| {
-                f.sent
-                    .is_none_or(|at| now.saturating_duration_since(at) >= RETRY)
-            })
+            .filter(|f| f.sent.is_none_or(|at| now.saturating_sub(at) >= RETRY))
             .take(12)
         {
             if !send(frame.offset, &frame.bytes)? {
@@ -256,9 +289,10 @@ impl Receiver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Msg, Scope, protocol::MAGIC, transport::MAX_PAYLOAD};
+    use crate::{MAX_PAYLOAD, Msg, Scope, protocol::MAGIC};
 
     #[test]
+    #[cfg(feature = "std")]
     fn argument_boundaries_and_bytes_are_authenticated() -> Result<()> {
         let id = "task".parse().unwrap();
         let args = [
@@ -310,12 +344,12 @@ mod tests {
     fn loss_reorder_duplicates_and_short_recovery() -> Result<()> {
         let mut tx = Sender::default();
         let mut rx = Receiver::default();
-        let now = Instant::now();
+        let now = Duration::ZERO;
         tx.push(b"first");
         tx.push(b"second");
         tx.acknowledge(5);
         assert_eq!(tx.base(), 0);
-        tx.pump(now, |offset, bytes| {
+        tx.pump_at(now, |offset, bytes| {
             if offset != 0 {
                 rx.insert(offset, bytes);
             }
@@ -325,8 +359,8 @@ mod tests {
         rx.insert(4, b"overlap");
         rx.insert(u64::MAX, b"x");
         assert!(rx.front().is_none());
-        tx.pump(now, |_, _| panic!("premature retry"))?;
-        tx.pump(now + RETRY, |offset, bytes| {
+        tx.pump_at(now, |_, _| panic!("premature retry"))?;
+        tx.pump_at(now + RETRY, |offset, bytes| {
             rx.insert(offset, bytes);
             Ok(true)
         })?;
@@ -342,7 +376,7 @@ mod tests {
         tx.acknowledge(8);
         tx.resend();
         let mut resumed = Receiver::starting_at(8);
-        tx.pump(now + RETRY, |offset, bytes| {
+        tx.pump_at(now + RETRY, |offset, bytes| {
             resumed.insert(offset, bytes);
             Ok(true)
         })?;

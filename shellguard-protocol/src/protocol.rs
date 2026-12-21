@@ -4,15 +4,24 @@
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
-use crate::{
-    Delivery, LoginReply, SessionRequest,
-    transport::{Link, MAX_PAYLOAD},
-};
+#[cfg(feature = "std")]
+use crate::Link;
+use crate::{LoginReply, SessionRequest};
 
 pub type Id = [u8; 16];
 pub type Hash = [u8; 32];
+
+/// Maximum encoded message length, including the V0.1 marker.
+pub const MAX_PAYLOAD: usize = 1100;
+
+/// Outcome of a send constrained to one authenticated WireGuard batch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Delivery {
+    Sent([u8; 32]),
+    Retry,
+    BindingChanged,
+}
 
 // V0.1 encodes this marker as one byte in the header and as a big-endian
 // u32 in both the signed login and authenticated handover transcripts.
@@ -86,8 +95,25 @@ pub struct Chunk<'a> {
 }
 
 impl Msg<'_> {
+    /// Encode one message in caller-owned storage. The resulting plaintext
+    /// may contain a handover key. Wipe the buffer after use, including on error.
+    pub fn encode<'a>(&self, out: &'a mut [u8]) -> Result<&'a [u8]> {
+        let limit = out.len().min(MAX_PAYLOAD);
+        let (prefix, body) = out[..limit]
+            .split_at_mut_checked(MAGIC.len())
+            .ok_or_else(|| anyhow!("buffer too small for ShellGuard marker"))?;
+        prefix.copy_from_slice(MAGIC);
+        let len = postcard::to_slice(self, body)
+            .map_err(|e| anyhow!("encode ShellGuard message: {e}"))?
+            .len();
+        Ok(&out[..MAGIC.len() + len])
+    }
+}
+
+#[cfg(feature = "std")]
+impl Msg<'_> {
     pub fn send(&self, link: &mut Link) -> Result<Option<Hash>> {
-        Ok(match self.transmit(link, None)? {
+        Ok(match link.transmit(self, None)? {
             Delivery::Sent(hash) => Some(hash),
             _ => None,
         })
@@ -95,20 +121,14 @@ impl Msg<'_> {
 
     /// Send only if the outbound batch matches the authenticated request.
     pub fn send_on(&self, link: &mut Link, binding: Hash) -> Result<Delivery> {
-        self.transmit(link, Some(binding))
-    }
-
-    fn transmit(&self, link: &mut Link, binding: Option<Hash>) -> Result<Delivery> {
-        let mut wire = Zeroizing::new([0; MAX_PAYLOAD]);
-        wire[..MAGIC.len()].copy_from_slice(MAGIC);
-        let body = postcard::to_slice(self, &mut wire[MAGIC.len()..])
-            .map_err(|e| anyhow!("encode ShellGuard message: {e}"))?;
-        let len = MAGIC.len() + body.len();
-        link.send_for(&wire[..len], binding)
+        link.transmit(self, Some(binding))
     }
 }
 
 pub fn parse(packet: &[u8]) -> Option<Msg<'_>> {
+    if packet.len() > MAX_PAYLOAD {
+        return None;
+    }
     let body = packet.strip_prefix(MAGIC)?;
     let (msg, trailing) = postcard::take_from_bytes(body).ok()?;
     if matches!(&msg, Msg::Welcome(_, _, _, key) if key.len() != 32) {
@@ -124,6 +144,25 @@ pub fn valid_size(cols: u16, rows: u16) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encode_respects_both_limits_and_preserves_v01() -> Result<()> {
+        let mut buf = [0; MAX_PAYLOAD + 32];
+        let ping = Msg::Ping([42; 16]);
+        for len in 0..20 {
+            assert!(ping.encode(&mut buf[..len]).is_err());
+        }
+        let packet = ping.encode(&mut buf[..20])?;
+        assert_eq!(&packet[..4], b"SG\x05\x00");
+        assert_eq!(&packet[4..], &[42; 16]);
+        assert!(matches!(parse(packet), Some(Msg::Ping(id)) if id == [42; 16]));
+        assert!(
+            Msg::Proof([0; 16], &[0; MAX_PAYLOAD])
+                .encode(&mut buf)
+                .is_err()
+        );
+        Ok(())
+    }
 
     #[test]
     fn session_selection_round_trips() {

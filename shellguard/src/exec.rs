@@ -8,13 +8,14 @@ use nix::{
     poll::{PollFd, PollFlags, poll},
     unistd::read,
 };
+use shellguard_client::pipe::Streams;
 use shellguard_protocol::{
     Delivery, Hash, Link, LoginReply, MAX_INPUT, Msg, Scope, SessionRequest,
     auth::Identity,
     handover::Point,
     keys::random,
     parse,
-    pipe::{Exit, Message, OUTPUTS, Output, Receiver, Sender, Status, WINDOW},
+    pipe::{Exit, Message, OUTPUTS, Output, WINDOW},
 };
 use std::{
     fs::File,
@@ -29,16 +30,13 @@ use zeroize::Zeroizing;
 type Bytes = Zeroizing<Vec<u8>>;
 
 struct Sink {
-    pending: Receiver,
     queue: Option<SyncSender<Bytes>>,
     release_stdio: bool,
-    eof: Option<u64>,
     writes: mpsc::Receiver<io::Result<usize>>,
-    committed: u64,
 }
 
 impl Sink {
-    fn new(fd: impl AsFd, base: u64, stdio: bool) -> Result<Self> {
+    fn new(fd: impl AsFd, stdio: bool) -> Result<Self> {
         let mut file = File::from(fd.as_fd().try_clone_to_owned()?);
         let terminal = file.is_terminal();
         let (queue, data) = mpsc::sync_channel::<Bytes>(WINDOW);
@@ -59,23 +57,20 @@ impl Sink {
             }
         })?;
         Ok(Self {
-            pending: Receiver::starting_at(base),
             queue: Some(queue),
             release_stdio: stdio && !terminal,
-            eof: None,
             writes,
-            committed: base,
         })
     }
 
-    fn pump(&mut self, stream: Output) -> Result<()> {
+    fn pump(&mut self, streams: &mut Streams, stream: Output) -> Result<()> {
         let Some(queue) = &self.queue else {
             return Ok(());
         };
         for result in self.writes.try_iter() {
-            self.committed += result? as u64;
+            streams.written(stream, result?)?;
         }
-        if self.eof == Some(self.committed) {
+        if streams.output_closed(stream) {
             // The writer has its own duplicate. Release both descriptors
             // promptly so a downstream reader can observe EOF while the
             // remote process still waits on stdin or writes the other pipe.
@@ -89,14 +84,13 @@ impl Sink {
             }
             return Ok(());
         }
-        while let Some(bytes) = self.pending.front() {
+        streams.queue_output(stream, |bytes| {
             match queue.try_send(Zeroizing::new(bytes.to_vec())) {
-                Ok(()) => self.pending.advance(),
-                Err(TrySendError::Full(_)) => break,
+                Ok(()) => Ok(true),
+                Err(TrySendError::Full(_)) => Ok(false),
                 Err(TrySendError::Disconnected(_)) => bail!("output pipe closed"),
             }
-        }
-        Ok(())
+        })
     }
 }
 
@@ -111,104 +105,47 @@ fn terminal_text(bytes: &[u8]) -> Vec<u8> {
     safe
 }
 
-struct Streams {
-    header: Bytes,
-    input: Sender,
-    fin: Option<u64>,
-    closed: bool,
+struct Pipes {
+    streams: Streams,
     sinks: Option<[Sink; 2]>,
     remote_stderr: Option<File>,
-    requested: [Option<u64>; 2],
-    result: Option<([u64; 2], Exit)>,
 }
 
-impl Streams {
-    fn receive(&mut self, msg: Message<'_>) -> Result<()> {
-        match msg {
-            Message::Status(Status {
-                input,
-                input_closed,
-                base,
-                eof,
-                exit,
-            }) => {
-                // A recover request may start after a prefix written by the
-                // previous client. Learn the exact starting positions once.
-                let sinks = match &mut self.sinks {
-                    Some(sinks) => sinks,
-                    None => {
-                        ensure!(
-                            self.requested
-                                .iter()
-                                .zip(base)
-                                .all(|(n, start)| n.is_none_or(|n| n == start)),
-                            "server changed requested output position"
-                        );
-                        self.sinks.insert([
-                            Sink::new(io::stdout(), base[0], true)?,
-                            match self.remote_stderr.take() {
-                                Some(pipe) => Sink::new(pipe, base[1], false)?,
-                                None => Sink::new(io::stderr(), base[1], true)?,
-                            },
-                        ])
-                    }
-                };
-                for (sink, end) in sinks.iter_mut().zip(eof) {
-                    sink.eof = sink.eof.or(end);
-                }
-                self.input.acknowledge(input);
-                if input_closed && !self.closed {
-                    self.closed = true;
-                    self.input = Sender::default();
-                    if !io::stdin().is_terminal() {
-                        rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
-                    }
-                }
-                if let ([Some(out), Some(err)], Some(exit)) = (eof, exit) {
-                    self.result = Some(([out, err], exit));
-                }
-            }
-            Message::Output(stream, offset, bytes) => {
-                if let Some(sinks) = &mut self.sinks {
-                    let i = match stream {
-                        Output::Stdout => 0,
-                        Output::Stderr => 1,
-                    };
-                    sinks[i].pending.insert(offset, bytes);
-                }
-            }
-            _ => {}
+impl Pipes {
+    fn receive(&mut self, message: Message<'_>) -> Result<()> {
+        let closed = self.streams.input_closed();
+        self.streams.receive(message)?;
+        if self.sinks.is_none() && self.streams.outputs_ready() {
+            self.sinks = Some([
+                Sink::new(io::stdout(), true)?,
+                match self.remote_stderr.take() {
+                    Some(pipe) => Sink::new(pipe, false)?,
+                    None => Sink::new(io::stderr(), true)?,
+                },
+            ]);
+        }
+        if !closed && self.streams.input_closed() && !io::stdin().is_terminal() {
+            rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
         }
         Ok(())
     }
 
-    fn progress(&mut self) -> Result<[u64; 2]> {
-        if !self.closed && self.fin.is_none() {
+    fn progress(&mut self) -> Result<()> {
+        if self.streams.can_read() {
             self.fill()?;
         }
-        let Some(sinks) = &mut self.sinks else {
-            return Ok([0, 0]);
-        };
-        for (sink, stream) in sinks.iter_mut().zip(OUTPUTS) {
-            sink.pump(stream)?;
+        if let Some(sinks) = &mut self.sinks {
+            for (sink, stream) in sinks.iter_mut().zip(OUTPUTS) {
+                sink.pump(&mut self.streams, stream)?;
+            }
         }
-        Ok(sinks.each_ref().map(|s| s.committed))
+        Ok(())
     }
 
     fn fill(&mut self) -> Result<()> {
-        // Never read from a local pipeline until the server has accepted
-        // the complete signed argv. Keep the header on frame boundaries.
-        while !self.input.full() && self.input.end() < self.header.len() as u64 {
-            let rest = &self.header[self.input.end() as usize..];
-            self.input.push(&rest[..rest.len().min(MAX_INPUT)]);
-        }
-        if self.input.base() < self.header.len() as u64 {
-            return Ok(());
-        }
-        self.header = Zeroizing::default();
         let stdin = io::stdin();
         let mut buf = Zeroizing::new([0; MAX_INPUT]);
-        while !self.input.full() {
+        while self.streams.can_read() {
             let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
             match poll(&mut fds, 0u16) {
                 Ok(0) | Err(Errno::EINTR) => break,
@@ -216,11 +153,7 @@ impl Streams {
                 _ => {}
             }
             match read(stdin.as_raw_fd(), &mut buf[..]) {
-                Ok(0) => {
-                    self.fin = Some(self.input.end());
-                    break;
-                }
-                Ok(n) => self.input.push(&buf[..n]),
+                Ok(n) => self.streams.input(&buf[..n])?,
                 Err(Errno::EINTR | Errno::EAGAIN) => break,
                 Err(e) => return Err(e.into()),
             }
@@ -248,19 +181,10 @@ pub fn run(
     let _tty = (stdin.is_terminal() && !background_recovery)
         .then(|| client::Tty::enter(stdin.as_fd()))
         .transpose()?;
-    let mut streams = Streams {
-        header: Zeroizing::new(header),
-        input: Sender::default(),
-        closed: matches!(request, SessionRequest::Recover(..)),
-        fin: None,
+    let mut pipes = Pipes {
+        streams: Streams::new(request, header)?,
         sinks: None,
         remote_stderr,
-        requested: match request {
-            SessionRequest::Exec(_) => [Some(0); 2],
-            SessionRequest::Recover(_, offsets) => offsets,
-            _ => bail!("expected a command operation"),
-        },
-        result: None,
     };
     let (binding, session, key) = match client::authenticate(
         &mut link,
@@ -289,9 +213,8 @@ pub fn run(
         _ => bail!("command login refused"),
     };
     let mut approved = Point { binding, epoch: 0 };
-    let mut last_reply = Instant::now();
-    let mut next = last_reply;
-    let mut sent = None;
+    let start = Instant::now();
+    let mut last_reply = start;
     loop {
         let scope = Scope {
             id: session,
@@ -308,7 +231,7 @@ pub fn run(
             }
             match parse(&packet) {
                 Some(Msg::Pipe(s, message)) if s == scope => {
-                    if let Err(error) = streams.receive(message) {
+                    if let Err(error) = pipes.receive(message) {
                         close(&mut link, approved.binding, scope, Message::Cancel);
                         return Err(error);
                     }
@@ -323,16 +246,11 @@ pub fn run(
 
         // Only a local interruption or pipe error requests cancellation.
         // A connection error leaves the result available to a fresh login.
-        let acks = match shutdown.check().and_then(|_| streams.progress()) {
-            Ok(acks) => acks,
-            Err(error) => {
-                close(&mut link, approved.binding, scope, Message::Cancel);
-                return Err(error).context("command interrupted, requested cancellation");
-            }
-        };
-        if let Some((ends, exit)) = streams.result
-            && ends == acks
-        {
+        if let Err(error) = shutdown.check().and_then(|_| pipes.progress()) {
+            close(&mut link, approved.binding, scope, Message::Cancel);
+            return Err(error).context("command interrupted, requested cancellation");
+        }
+        if let Some((acks, exit)) = pipes.streams.finished() {
             close(&mut link, approved.binding, scope, Message::Finish(acks));
             return Ok(match exit {
                 Exit::Code(code) => code.into(),
@@ -347,32 +265,23 @@ pub fn run(
             last_reply.elapsed() < Duration::from_secs(60),
             "no reply for 60 seconds"
         );
+        let elapsed = now.duration_since(start);
         let Some(local) = link.sending_binding() else {
-            if now >= next {
+            if pipes.streams.ping_due(elapsed) {
                 Msg::Ping(random()?).send_on(&mut link, approved.binding)?;
-                next = now + RETRY;
             }
             thread::sleep(TURN);
             continue;
         };
         if local != approved.binding {
             approved = continuity::handover(&mut link, session, approved, local, &key, &shutdown)?;
-            streams.input.resend();
-            next = Instant::now();
+            pipes.streams.resend();
             continue;
         }
-        let poll = (acks, streams.fin);
-        if now >= next || sent != Some(poll) {
-            Msg::Pipe(scope, Message::Poll(acks, streams.fin)).send_on(&mut link, local)?;
-            sent = Some(poll);
-            next = now + RETRY;
-        }
-        if !streams.closed {
-            streams.input.pump(now, |offset, bytes| {
-                let msg = Msg::Pipe(scope, Message::Input(offset, bytes));
-                Ok(matches!(msg.send_on(&mut link, local)?, Delivery::Sent(_)))
-            })?;
-        }
+        pipes.streams.pump(elapsed, |message| {
+            let msg = Msg::Pipe(scope, message);
+            Ok(matches!(msg.send_on(&mut link, local)?, Delivery::Sent(_)))
+        })?;
         thread::sleep(TURN);
     }
 }

@@ -15,12 +15,13 @@ name = "sgd"
 path = "src/main.rs"
 
 [dependencies]
-anyhow.workspace = true
+anyhow = { workspace = true, features = ["std"] }
 clap.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "signal", "term"] }
 postcard.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "process", "pty", "stdio", "termios", "thread", "time"] }
-shellguard-protocol.workspace = true
+shellguard-protocol = { workspace = true, features = ["std", "terminal"] }
+shellguard-server = { workspace = true, features = ["terminal"] }
 signal-hook.workspace = true
 vt100.workspace = true
 zeroize.workspace = true

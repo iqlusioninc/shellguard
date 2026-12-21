@@ -7,7 +7,10 @@
 //! After verifying an interactive login, the server supplies a fresh handover
 //! secret in the Welcome on that same binding.
 
-use crate::{SessionRequest, proof::MAX_PROOF};
+use crate::{
+    SessionRequest,
+    proof::{MAX_PROOF, NAMESPACE, message},
+};
 
 use std::{
     fs::File,
@@ -26,8 +29,6 @@ use ssh_key::{
 
 /// Reissued certificates for the same subject key can resume its shells.
 pub type Owner = Fingerprint;
-
-const NAMESPACE: &str = "shellguard-auth@iqlusion.io";
 
 /// Check whether ShellGuard accepts the algorithm for a login key or its issuer.
 pub fn supported(algorithm: &Algorithm) -> Result<()> {
@@ -51,35 +52,6 @@ fn warn_classical(role: &str, algorithm: &Algorithm) {
     if matches!(algorithm, Algorithm::Ed25519 | Algorithm::Ecdsa { .. }) {
         eprintln!("sg: warning: {role} ({algorithm}) is not post-quantum secure");
     }
-}
-
-/// Construct the SSHSIG message using RFC 4251 section 5 encodings.
-/// OpenSSH's PROTOCOL.sshsig section 3 omits the signer's key from the signed
-/// fields. Include the entire certificate so another grant for the same key
-/// cannot replace the one that the client presented.
-fn message(
-    binding: &[u8; 32],
-    challenge: &[u8; 32],
-    user: &str,
-    certificate: &[u8],
-    request: SessionRequest,
-) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    // Bind the login to V0.1 even if another protocol uses the same fields.
-    u32::from(crate::protocol::MARKER).encode(&mut bytes)?;
-    binding.encode(&mut bytes)?;
-    challenge.encode(&mut bytes)?;
-    user.encode(&mut bytes)?;
-    certificate.encode(&mut bytes)?;
-
-    // Sign the same typed selection as Hello. The SSH string length
-    // separates this field from the grant. Changing the action, name, or
-    // slot changes the signed bytes, including when a selector is omitted.
-    let mut buf = [0; crate::transport::MAX_PAYLOAD];
-    let selection: &[u8] = postcard::to_slice(&request, &mut buf)
-        .map_err(|e| anyhow::anyhow!("encode session request: {e}"))?;
-    selection.encode(&mut bytes)?;
-    Ok(bytes)
 }
 
 /// The client's OpenSSH signing key and binary user certificate.

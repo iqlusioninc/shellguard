@@ -55,7 +55,6 @@ enum ShellWorker {
 pub struct Terminal {
     worker: ShellWorker,
     reader: BufReader<File>,
-    written: usize,
     emulator: Emulator,
 }
 
@@ -141,38 +140,18 @@ impl Terminal {
         Self {
             worker,
             reader: BufReader::with_capacity(1024, master),
-            written: 0,
             emulator,
         }
     }
 
-    /// Retry the same ordered input record until this returns true. A short
-    /// write commits a prefix, so replaying that prefix would duplicate keys.
-    pub fn input(&mut self, bytes: &[u8]) -> Result<bool> {
-        let suffix = bytes
-            .get(self.written..)
-            .context("input record changed during retry")?;
-        if !suffix.is_empty() {
-            match self.reader.get_mut().write(suffix) {
-                Ok(0) => bail!("PTY stopped accepting input"),
-                Ok(n) => self.written += n,
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
-                    return Ok(false);
-                }
-                Err(e) => return Err(e.into()),
-            }
+    /// Make one nonblocking write. The session retains the unwritten suffix.
+    pub fn input(&mut self, bytes: &[u8]) -> Result<usize> {
+        match self.reader.get_mut().write(bytes) {
+            Ok(0) => bail!("PTY stopped accepting input"),
+            Ok(n) => Ok(n),
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(0),
+            Err(e) => Err(e.into()),
         }
-        if self.written < bytes.len() {
-            return Ok(false);
-        }
-        self.written = 0;
-        Ok(true)
-    }
-
-    /// Discard a retired attachment's write cursor. Bytes already written
-    /// to the PTY cannot be recalled. A rekey keeps the same cursor.
-    pub fn discard_input(&mut self) {
-        self.written = 0;
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
@@ -318,12 +297,21 @@ mod tests {
 
     #[test]
     fn a_new_attachments_first_record_starts_at_byte_zero() -> Result<()> {
+        use shellguard_server::session::Session;
         let mut term = test_terminal("/bin/sh", &[])?;
         // Model a short write on the retired attachment. The first record
         // of the replacement can be shorter than the old prefix.
-        term.written = 4;
-        term.discard_input();
-        assert!(term.input(b"x")?);
+        let mut prior = Session::new(Duration::ZERO);
+        assert!(prior.queue(1, b"prefix"));
+        prior.written(4, Duration::ZERO)?;
+        prior.discard_input();
+        assert!(prior.pending().is_none());
+
+        let mut next = Session::new(Duration::ZERO);
+        assert!(next.queue(1, b"x"));
+        let count = term.input(next.pending().unwrap())?;
+        next.written(count, Duration::ZERO)?;
+        assert_eq!(next.accepted(), 1);
         Ok(())
     }
 
@@ -410,9 +398,9 @@ mod tests {
             Ok(())
         };
         await_group(&mut term, true)?;
-        assert!(term.input(b"sleep 10\r")?);
+        assert_eq!(term.input(b"sleep 10\r")?, b"sleep 10\r".len());
         await_group(&mut term, false)?;
-        assert!(term.input(b"\x03")?);
+        assert_eq!(term.input(b"\x03")?, 1);
         await_group(&mut term, true)?;
         Ok(())
     }
@@ -425,7 +413,7 @@ mod tests {
         while !term.exited()? {
             ensure!(Instant::now() < deadline, "PTY did not respond to Ctrl-C");
             if !interrupted && term.snapshot()?.contains(&b'y') {
-                interrupted = term.input(b"\x03")?;
+                interrupted = term.input(b"\x03")? == 1;
             }
             std::thread::sleep(Duration::from_millis(2));
         }
@@ -439,9 +427,8 @@ mod tests {
         term.resize(96, 32)?;
         // An interactive shell can print "exit" on shutdown. Replace it with
         // a noninteractive shell so the last bytes on the PTY are exactly "done".
-        assert!(
-            term.input(b"printf '\\033[2J\\033[H'; exec /bin/sh -c 'stty size; printf done'\r")?
-        );
+        let cmd = b"printf '\\033[2J\\033[H'; exec /bin/sh -c 'stty size; printf done'\r";
+        assert_eq!(term.input(cmd)?, cmd.len());
         let deadline = Instant::now() + Duration::from_secs(5);
         while !term.exited()? {
             ensure!(Instant::now() < deadline, "PTY did not exit");
