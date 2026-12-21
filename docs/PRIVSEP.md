@@ -989,8 +989,11 @@ These tests cover future policies beyond the current daemon.
 
 The [VM test](../sgd/tests/privsep.md) runs the real client against two
 independent listeners. Each listener has **one prestarted worker and
-one launch for its lifetime**. This tests the Unix boundary before
-introducing a pool, a replenishment API, or any privileged launcher.
+one launch for its lifetime**. The test stops and kills services, checks
+the original cgroups for surviving tasks and counts command executions
+across retries. A surviving listener can return buffered data even if it
+lost the worker's exit report. Killing the listener loses its in-memory
+results. The manager must still remove the worker and its descendants.
 
 | Decision | Enforcement in this tree |
 | --- | --- |

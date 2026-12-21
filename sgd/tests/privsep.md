@@ -3,13 +3,35 @@
 The [Rust test driver](../examples/privsep/vm.rs) runs the
 [Linux privsep implementation](../../docs/PRIVSEP.md#linux-privsep)
 against the real `sg` and `sgd` binaries on loopback. It mounts two devpts
-instances, starts transient system services, stops processes and kills
-one listener. **Use a fresh, isolated guest and discard it afterwards.**
-Never run this fixture on a workstation or a deployed host. It leaves
-test accounts and keys in the VM. Only the fixture and system manager
-need root. Every ShellGuard process runs under an unprivileged UID.
+instances, starts transient system services and injects service failures.
+**Run the Rust driver only inside a disposable guest.** It leaves test
+accounts and keys behind. Only the fixture and system manager need root
+inside the VM. Every ShellGuard process runs under an unprivileged UID.
 
-## Run it
+## Run the automated test
+
+On an x86-64 Linux build host with Rust, install `qemu-system-x86`,
+`qemu-utils`, `seabios`, `e2fsprogs`, `genisoimage`, `curl` and `jq`
+(Debian or Ubuntu package names). From the checkout as an ordinary user,
+run the same [script](privsep-vm.sh) as [CI](../../.github/workflows/privsep.yml).
+
+```sh
+bash sgd/tests/privsep-vm.sh
+```
+
+The script builds the release binaries, verifies a pinned Debian 13 cloud
+image against its SHA-512 digest and boots a temporary snapshot with a
+read-only test disk. Set `SG_VM_IMAGE` to the absolute path of a cached
+copy to skip the download. The digest check still applies. When updating
+the pin, verify the Debian checksum, partition offset and kernel filenames
+together.
+
+QEMU uses software emulation, no network adapter and no host mounts.
+The test uses the guest's own systemd, cgroup v2 and loopback. The host
+requires a successful QEMU exit and a completion line printed only after
+the driver succeeds. It stops the VM after eight minutes.
+
+## Run manually in a fresh guest
 
 Build the binaries as an unprivileged user in the source checkout.
 
@@ -39,14 +61,11 @@ for u in a b; do groupadd "sglab-tty-$u"; done
 /usr/local/bin/privsep vm
 ```
 
-Check the driver's exit status and the final report that the first
-account resumed its shell and that staged results survived worker teardown.
-The test deliberately mismatches the
-listener and worker policy in both directions, kills one listener and
-triggers a monitor watchdog failure.
-Systemd reports failures for these units. Start the driver with
-`no_new_privs` unset so it can test both policies. The driver refuses
-to reuse an existing `/run/sglab`.
+Check the driver's exit status and the final report that the sibling
+shell resumed after the staged failures. Systemd reports failed units
+for the deliberate policy mismatches, kills and watchdog expiry.
+Start the driver with `no_new_privs` unset so it can test both policies.
+The driver refuses to reuse an existing `/run/sglab`.
 
 ## What the fixture provisions
 
@@ -117,9 +136,10 @@ sgd slot-worker --listener "$guard" --tty-gid "$gid"
    command after private helper execs. Require an inherited restriction
    to defeat an opt-out on the ordinary listener and both worker paths.
 4. Stop the second worker, command and descendant, then kill only their
-   listener. Require the worker cgroup to disappear or report
-   `populated 0`. Retain the original invocation ID and open
-   cgroup directory through the check.
+   listener. Require the original listener, monitor and worker cgroups
+   to disappear or report `populated 0`. Retain the original invocation
+   IDs and open cgroup directories through the check. The listener's
+   in-memory results cannot be recovered after its death.
 5. Repeat with a seven-second command timeout and a healthy listener.
    Require the timer to fire, the original worker group to empty and the
    same listener to answer an authenticated inventory request. Repeat
@@ -129,15 +149,28 @@ sgd slot-worker --listener "$guard" --tty-gid "$gid"
 6. Stop the monitor and the worker group during a 50-second command.
    Require a manager watchdog failure and early cleanup while the
    listener remains healthy. Resume the first shell and read its variable.
-7. Run two fresh listeners with `--jobs` before `privsep`. Refuse the
-   default timeout with guidance to shorten it and reuse the unclaimed
-   operation for a short command. Enroll a status reader on each listener.
+7. Use a fresh listener with `--jobs` before `privsep` for each case
+   below. Require a refusal suggesting a shorter timeout and reuse the
+   unclaimed operation for a short command. Enroll a status reader.
    It must see `pending` before start and `complete` after collection ends,
    but cannot prepare, inspect or discard.
-   Check an explicit launch failure on one listener and stop a running job
-   with unread output on the other. Wait for the original worker cgroup to
-   empty before repeating Start and recovering the result. Expect 127 for
-   the missing executable and 255 with the retained prefix for the stop.
+
+| Staged command case | Launches | Recovered stdout | Client exit | Inspection |
+| --- | ---: | --- | ---: | --- |
+| Missing executable | 0 | Empty | 127 | Launch failed |
+| Owner stops a running command | 1 | `ready` | 255 | Stopped |
+| Kill only the worker with its subtree stopped | 1 | `ready` | 255 | I/O error, no exit status |
+| Kill only the monitor with the worker subtree stopped | 1 | `ready` | 255 | I/O error, no exit status |
+| Stop monitor before it can arm the deadline | 0 | Empty | 255 | I/O error, no exit status |
+| Stop worker before it can accept the command | 0 | Empty | 255 | I/O error, no exit status |
+
+Wait for the original worker and monitor cgroups to empty while the same
+listener remains active. Look up the operation, repeat `start` with the
+original ready token and recover the job. The test command appends one
+byte per execution to a file owned by the login UID. This lets the driver
+count launches independently of the listener's report. In particular,
+exit 255 alone cannot tell the client whether a command ran. Resume the
+other account's detached shell and check its saved state again.
 
 This fixture tests one manager configuration. It gives the client the
 disposable CA and uses service-owned test keys. Neither arrangement is
