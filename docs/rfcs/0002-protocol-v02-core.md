@@ -14,6 +14,30 @@
 
 ---
 
+## Overview: Goals and Strategy
+
+**Goals**
+- Decouple the core session control plane from terminal geometry and PTY
+  messages so new application profiles never require top-level protocol churn.
+- Support concurrent multi-attachment jobs (`Driver`, `Observer`, `Controller`)
+  with independent per-attachment handover and explicit `Takeover` semantics.
+- Sustain 60–120 fps remote surfaces and bulk artifact transfers without
+  starving control, interactive input, or handover packets.
+- Close V0.1's slot-reuse selector ambiguity and handle stateful GUI input
+  (held modifiers, buttons, and drags) safely across disconnects.
+
+**Strategy**
+- Introduce a clean, non-negotiated V0.2 marker (`53 47 06`, `BE32(6)`) with
+  immutable `JobRef { id, gen }` selectors and one `Msg::Lane(Scope,
+  LaneFrame)` data plane.
+- Compose every `AppKind` from four reusable lane classes (`ReliableOrdered`,
+  `StateSync`, `RealtimeFrame`, and `ByteStream`).
+- Add strict priority scheduling, delay/loss congestion control, safe DPLPMTUD,
+  and multi-packet `sanstun` batching while keeping outbound Noise binding
+  verification mandatory before every encrypted batch.
+- Model-check multi-attachment isolation, batched-send suppression, and
+  handover invariants before implementing wire code.
+
 ## 1. Status, Versioning & Wire Framing
 
 ShellGuard V0.1 ([shellguard-protocol/src/protocol.rs](../../shellguard-protocol/src/protocol.rs))

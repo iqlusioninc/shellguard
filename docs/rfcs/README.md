@@ -17,6 +17,27 @@ documentation at the repository root:
   delegation/sandbox specifications for generalizing ShellGuard beyond
   single-user PTYs and pipes.
 
+## Overview: Goals and Strategy
+
+**Goals**
+- Evolve ShellGuard from a single-user roaming shell and command prototype into
+  a verifiable remote execution and presentation substrate serving both
+  GPU-accelerated human surfaces and autonomous distributed agent fleets.
+- Preserve V0.1's core guarantees across that expansion: per-batch channel
+  binding, explicit non-ambient authorization, independent job and attachment
+  lifetimes, and strict distrust of remote output.
+
+**Strategy**
+- Keep shipped V0.1 (`0x05`) untouched with zero negotiation or silent
+  downgrade, separating V0.2 (`0x06`) cleanly across three decoupled pillars:
+  architecture (RFC 0001), wire kernel (RFC 0002), and delegation/isolation
+  (RFC 0003).
+- Reuse proven building blocks (`iq-sanstun` WireGuard, the seven allowed
+  classical and post-quantum SSH algorithms, and `sgd privsep` with its
+  out-of-tree `Slot Monitor`) rather than inventing parallel stacks.
+- Model-check state transitions in the executable authorization model before
+  writing V0.2 wire code.
+
 ## Reading Order
 
 | RFC | Title | Summary |

@@ -14,6 +14,27 @@
 
 ---
 
+## Overview: Goals and Strategy
+
+**Goals**
+- Demote PTY from a hardcoded wire assumption to one versioned `AppKind`
+  profile alongside other remote workloads.
+- Unlock native, GPU-accelerated human surfaces (`terminal.v2`, `scene.v1`,
+  `surface.v1`) with local responsiveness and zero trust in server output.
+- Enable N:M distributed agent fleets (`pipe.v1`, `actor.v1`, `cas.v1`) with
+  real-time human observation, step-up approval, and interactive takeover.
+
+**Strategy**
+- Unify human surfaces and autonomous agent compute on one `Job` +
+  multi-`Attachment` Session Kernel instead of maintaining separate remote
+  desktop and RPC protocols.
+- Mirror `sgd privsep` on the client (`Client Session Broker`, `Trusted Local
+  Chrome`, and sandboxed per-attachment renderers) so video decoders and
+  external local apps never touch keys or sibling attachments.
+- Favor bounded declarative and media rendering over unsandboxed raw GPU API
+  forwarding, and enforce honest failure reporting via a guard-owned Job
+  Journal kept strictly separate from worker exit reports.
+
 ## 1. Status & Scope
 
 ShellGuard V0.1 already contains two distinct application models riding on the

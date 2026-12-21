@@ -14,6 +14,30 @@
 
 ---
 
+## Overview: Goals and Strategy
+
+**Goals**
+- Contain prompt-injected agents and untrusted remote workloads to minimal
+  blast radius across hosts, binaries, networks, and compute resources.
+- Eliminate ambient human credentials from automated agent fleets while keeping
+  post-quantum and classical algorithm support consistent with V0.1.
+- Allow direct host-to-host artifact transfers without granting cross-host
+  execution authority.
+- Put cryptographic human oversight and fleet-wide kill-switches directly in
+  the execution path.
+
+**Strategy**
+- Build strictly monotonic, depth-bounded `DelegationChain`s over ShellGuard's
+  existing seven SSH algorithms, fitting inside the 32 KiB proof limit.
+- Extend `PRIVSEP.md`'s out-of-tree `Slot Monitor` across three isolation tiers
+  (Fixed-UID -> Ephemeral UID + namespaces -> MicroVM) with mandatory
+  manager-verified cleanup and quarantine on uncertainty.
+- Gate sensitive actions with digest-pinned `PeerTransfer` grants and
+  trusted-chrome human `ApproveJob` signatures bound to exact parameters and
+  `policy_generation`.
+- Default autonomous agent tiers to short offline leases, fail-closed stale
+  revocation feeds, and `KillOnRevoke` teardown.
+
 ## 1. Status & Threat Model
 
 In V0.1, any valid user certificate containing `permit-pty` grants the full
