@@ -206,6 +206,7 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg -r -S NAME HOST` | Resume a detached shell by exact name or number. A missing session is an error. |
 | `sg sessions [-i KEY] [-p PORT] [USER@]HOST[:PORT]` | Authenticate and list sessions without opening a PTY. |
 | `sg jobs HOST ACTION` | [Submit, inspect or recover one operation](#recover-one-operation) on a dedicated listener. |
+| `sg jobs -i KEY HOST status JOB [--json]` | [Read lifecycle status](#grant-status-access) with a separately enrolled key. |
 | `sgd --jobs` | Opt in to the one-operation experiment. Place `--jobs` before `privsep` when using a managed slot. |
 | `sgd init` | Create server keys and print the public key. |
 | `sgd [--listen IP:PORT]` | Listen as the current account until the last job closes. The default is `127.0.0.1:51821`. |
@@ -348,7 +349,7 @@ This example keeps them in the current shell.
 host=alice@host
 op=$(sg jobs "$host" prepare) &&
     job=$(sg jobs "$host" submit "$op" --job demo --timeout 120 -- /bin/echo hello) &&
-    sg jobs "$host" start "$job" &&
+    sg jobs "$host" start "$job" >/dev/null &&
     sg jobs "$host" recover "$job"
 ```
 
@@ -356,13 +357,18 @@ op=$(sg jobs "$host" prepare) &&
 job reference only once the command is ready. Retrying the same submission
 recovers an incomplete upload or a ready plan. A different intent conflicts.
 `start` reads the ready token and signs a separate request. If work has
-already been dispatched, inspect it and recover the result. The lower-level
+already been dispatched, bare `start` points you to `recover` without
+sending another start request. The lower-level
 `reserve`, `stage JOB GENERATION -- PROGRAM ...` and `start JOB READY`
 forms remain available for explicit retries.
 
 The command starts with stdin closed. The original timeout covers staging,
 execution and draining the pipes. Collect promptly. Bounded output can
-stall the child even if you have yet to attach a reader.
+stall the child even if you have yet to attach a reader. A privsep
+monitor may have less than the default 24 hours left. An explicit
+deadline refusal leaves the window unclaimed. Try a shorter `--timeout`
+with the same operation ID while the window is open. If a reply goes
+missing, look up the original operation before changing anything.
 
 For an interactive job, use a fresh listener and the same `host` variable.
 The shell starts detached. Press Ctrl-] to detach and repeat the last line
@@ -385,10 +391,65 @@ A new submission must arrive in the server's 60-second window. Lookup
 still works after it closes while the record survives. An `unseen` request
 could still arrive. An `unknown` outcome after restart may already have
 run. Never generate a replacement ID automatically. The CLI saves no
-journal on disk. If WireGuard rekeys during lookup or inspection, the
+journal on disk. If WireGuard rekeys during lookup, inspection or status, the
 client can sign one fresh query within the same 15-second login budget.
 A binding change during a launch, upload or recovery can still interrupt
 it. Check the original operation or job before retrying.
+
+### Grant status access
+
+A jobs listener can enroll a second signing key to check the lifecycle
+of one job. Give that reader the job reference separately.
+The reader can see `pending`, `dispatch-possible`, `complete`, `cancelled`
+or `retired`. Staging and ready both appear as `pending`. A dispatch can
+have an uncertain outcome. `complete` means the command's output lengths
+are final, even on error. It says nothing about exit success or cleanup.
+
+Use a dedicated key. On the CA host, sign its public key with exactly one
+principal for the target account and clear all extensions. For example,
+for account `alice` run
+
+```sh
+ssh-keygen -s user_ca -I build-status -n shellguard-status:alice -O clear -V +10m reader.pub
+```
+
+Provision the reader with `reader-cert.pub` next to its private key.
+Verify the owner's and reader's public key fingerprints independently
+with `ssh-keygen -E sha256 -lf FILE.pub`. Set `owner` and `reader` to the
+two `SHA256:...` fingerprints on the listener host. Start an ordinary jobs
+listener with a five-minute grant using
+
+```sh
+sgd --jobs --job-owner "$owner" --status-reader "$reader" --status-seconds 300
+```
+
+For privsep, omit `--job-owner` and use the existing `privsep --subject`
+as the owner pin. Place both reader options before `privsep`. The owner
+uses `inspect` as usual. From the paired device the reader runs
+
+```sh
+sg jobs -i ./reader alice@host status "$job" --json
+```
+
+The JSON object contains `version: 1`, `result: "summary"`, `job`
+and `state`. A missing job, wrong key, expired grant
+or revoked reader gives the same denial. A status reader cannot look up
+operations, see the ready token, read output, attach or change a job.
+
+The grant lasts 1 to 86,400 seconds from the first successful shell claim
+or command reservation. Queries and certificate renewal never reset it.
+Each query also requires a valid certificate. Send `SIGUSR1` **only to a
+listener configured with a status reader** to revoke access for the rest
+of that process, including cached replies. The owner keeps the job.
+Remove `--status-reader` and `--status-seconds` before restarting to
+prevent a grant on a future job. Keep `--job-owner` or `privsep --subject`
+to preserve the owner pin.
+
+This experiment uses separate SSH keys on **one trusted paired device**.
+Use them in sequence. Do not copy the device private key to another user
+or put the owner's credentials in the reader's reach. A second client
+can disrupt transport to an active driver. There is no simultaneous
+viewer or separate peer routing yet.
 
 ### Stopping and collecting
 
@@ -584,7 +645,9 @@ hop and packet loss. It does not exercise a real tailnet or its policy.
    and requested operation with its selector. The namespace is
    `shellguard-auth@iqlusion.io`. The server validates the pinned CA, validity
    period, user certificate type, explicit principal, `permit-pty` extension,
-   and signature. It rejects every critical option. Proofs up to 1,050 bytes
+   and signature. It rejects every critical option. Only the private
+   [status query](#grant-status-access) uses a dedicated principal with
+   no extensions. Proofs up to 1,050 bytes
    fit in one packet. Larger proofs use up to 32 fragments of 1,024 bytes.
    A 32-bit ACK mask identifies the fragments already received.
    The client signs once and retries missing fragments every 180 ms.

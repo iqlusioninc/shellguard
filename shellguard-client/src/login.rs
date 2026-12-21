@@ -77,9 +77,9 @@ impl Login {
             request,
             proof: None,
             query_retry: match request {
-                SessionRequest::Jobs(Request::Lookup(_) | Request::Inspect(_)) => {
-                    QueryRetry::FirstHello
-                }
+                SessionRequest::Jobs(
+                    Request::Lookup(_) | Request::Inspect(_) | Request::Status(_),
+                ) => QueryRetry::FirstHello,
                 _ => QueryRetry::Disabled,
             },
             start: now,
@@ -112,7 +112,9 @@ impl Login {
         ensure!(
             now.saturating_sub(self.start) < LOGIN_TIMEOUT,
             "{}",
-            if matches!(self.request, SessionRequest::Jobs(_)) {
+            if matches!(self.request, SessionRequest::Jobs(Request::Status(_))) {
+                "status query timed out"
+            } else if matches!(self.request, SessionRequest::Jobs(_)) {
                 "job login timed out, use lookup or inspect to check the outcome"
             } else {
                 "login timed out after 15 seconds"
@@ -131,7 +133,9 @@ impl Login {
     }
 
     fn changed(&self) -> &'static str {
-        if matches!(self.request, SessionRequest::Jobs(_)) {
+        if matches!(self.request, SessionRequest::Jobs(Request::Status(_))) {
+            "WireGuard changed during status query"
+        } else if matches!(self.request, SessionRequest::Jobs(_)) {
             "WireGuard changed during job login, use lookup or inspect to check the outcome"
         } else if self.command() {
             "WireGuard changed during command login"
@@ -206,6 +210,15 @@ impl Login {
             Msg::Login(id, reply) if id == self.attempt => {
                 if matches!(self.request, SessionRequest::Jobs(_)) {
                     ensure!(current() == Some(received), self.changed());
+                    if let SessionRequest::Jobs(Request::Status(job)) = self.request {
+                        match reply {
+                            LoginReply::Denied => (),
+                            LoginReply::Jobs(Reply::Summary(actual, _)) if actual == job => (),
+                            _ => return Ok(None),
+                        }
+                    } else if matches!(reply, LoginReply::Jobs(Reply::Summary(..))) {
+                        return Ok(None);
+                    }
                     if let LoginReply::Jobs(reply) = reply {
                         return Ok(Some(Admission::Jobs {
                             binding: received,
@@ -365,6 +378,35 @@ mod tests {
     }
 
     #[test]
+    fn a_status_query_only_accepts_the_selected_summary_or_denial() -> Result<()> {
+        use shellguard_protocol::jobs::{JobRef, State, Summary};
+        let job = JobRef(ID);
+        let mut login = Login::new(
+            ID,
+            (0, 0),
+            SessionRequest::Jobs(Request::Status(job)),
+            START,
+        )?;
+        login.accept(
+            START,
+            A,
+            Msg::Challenge(ID, B),
+            || Some(A),
+            |_, _, _| Ok(vec![1]),
+        )?;
+        let mut accept = |msg| login.accept(START, A, msg, || Some(A), |_, _, _| unreachable!());
+        let result = |r| Msg::Login(ID, LoginReply::Jobs(r));
+        assert!(accept(Msg::Welcome(ID, ID, 0, &A))?.is_none());
+        assert!(accept(result(Reply::Status(job, State::Ready(ID, 10))))?.is_none());
+        assert!(accept(result(Reply::Summary(JobRef([0; 16]), Summary::Pending)))?.is_none());
+        assert!(matches!(
+            accept(result(Reply::Summary(job, Summary::Pending)))?,
+            Some(Admission::Jobs { .. })
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn query_restarts_once_with_a_fresh_proof_and_original_deadline() -> Result<()> {
         use shellguard_protocol::jobs::JobRef;
         let job = JobRef(ID);
@@ -373,7 +415,7 @@ mod tests {
             nonce: ID,
         });
         let retry = [9; 16];
-        for query in [lookup, Request::Inspect(job)] {
+        for query in [lookup, Request::Inspect(job), Request::Status(job)] {
             let request = SessionRequest::Jobs(query);
             let mut login = Login::new(ID, (0, 0), request, START)?;
             login.transmit(START, |_, _| Ok(Delivery::Sent(A)))?;

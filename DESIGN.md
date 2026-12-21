@@ -152,9 +152,11 @@ pin, user certificate, and proof admit an operation. The current rule grants
 shell creation, resume, listing, command execution, and result recovery to
 an eligible user certificate naming the local account with an empty
 `permit-pty` extension and no critical options. While any jobs
-exist, every operation must also use their original subject key. A fresh
+exist, these operations must also use their original subject key. A fresh
 certificate for that same key works. Changing the signing key requires
-retiring all existing jobs. There is no online revocation check.
+retiring all existing jobs. There is no online certificate revocation
+check. The private [status reader](#one-operation-per-listener) has an
+independent local grant.
 
 The implementation checks for empty text. The current certificate
 decoder maps both a flag and a nested empty SSH string to that value.
@@ -189,7 +191,7 @@ wire format.
 | --- | --- | --- |
 | Pending challenge | One attempt ID and handshake hash. A repeated hello must match geometry and request. Fragments and ACKs stay on that hash. | Superseded, completed, or 15 seconds from issue |
 | Verification | One worker. The listener checks the original deadline, the reply binding and the certificate's half-open validity interval again at admission. | One decision or discard |
-| Login receipt | Only the same attempt, binding, and exact completing packet can recover a reply. | One slot for the current unconfirmed welcome and one for the latest other result. Both expire after 15 seconds. |
+| Login receipt | Only the same attempt, binding, and exact completing packet can recover a reply. | One unconfirmed welcome, one jobs reader decision and one other result. Each expires after 15 seconds or earlier on loss of authority. |
 | Attachment | Random 128-bit ID, monotonic epoch, approved handshake, live certificate, and independent MAC key. Only a proof can move it. | Expiry, detach, replacement after quiet time, or job removal |
 | Handover | One challenge per pending attempt and target. Require a complete proof in one datagram. Verify off-thread, then recheck the current grant and actual sending channel. | One decision, displacement or 30 seconds |
 | Move receipt | Only the full exact proof on the approved successor can recover the same epoch. The successor must still be live. | Another commit, loss of authority or 30 seconds from commit |
@@ -310,7 +312,7 @@ Closing one job no longer blocks the event loop for repeated sends.
 ### One operation per listener
 
 The opt-in [jobs experiment](README.md#recover-one-operation) implements
-the first recovery milestone in [JOBS.md](JOBS.md). The
+recovery and a restricted status grant from [JOBS.md](JOBS.md). The
 [guard](shellguard-server/src/jobs.rs) owns admission and dispatch.
 The [daemon adapter](sgd/src/server/jobs.rs) maps its decisions onto the
 existing PTY and pipe workers. A single event loop serializes claims.
@@ -318,14 +320,37 @@ Only the first successful claim for a shell or start for a command returns
 work to dispatch. Uncertain startup spends the decision too.
 
 Each action requires a signed login for the pinned peer, configured account
-and CA. The first window fixes the certified subject until the unused
-window expires or the listener exits. Privsep also checks the provisioned
-subject pin. A fresh certificate for the same key can recover the job.
-This assumes fixed enrollment and a single trusted listener. Every accepted
-subject has the existing full login authority, including permission to
-launch arbitrary programs. The ready value establishes ordering. It does
-not represent an independent approval. The host's shell, executable lookup
-and filesystem can still change between signing and execution.
+and CA. By default the first window fixes the owner until the unused
+window expires or the listener exits. Privsep always pins the owner.
+A fresh eligible certificate for that key can recover the job. The
+owner has full login authority, including arbitrary program execution.
+The ready value establishes ordering. Independent approval is outside
+this experiment. The shell, executable lookup and filesystem can still
+change between signing and execution.
+
+An administrator can [enroll a reader](README.md#grant-status-access).
+Pin the owner **before the first window** so even a full login certificate
+issued to the reader key cannot claim an empty listener. Require a
+separate, single-purpose certificate and a signed [Status request](PROTOCOL.md#restricted-status-query).
+The reader's only method takes an immutable window. It cannot obtain the
+owner guard. A dedicated summary type excludes the ready challenge,
+stream cursors, attachment state and exit details. A job reference is a
+selector and grants nothing by itself.
+
+The first claim starts the reader's lease on the command budget clock.
+The login cache retains an opaque receipt for the original observation.
+Resolve it against the same window, job and unexpired policy at delivery.
+SIGUSR1 sets a one-way flag, also checked within the receive batch.
+Revocation ends access even if no claim has been made. It cannot recall
+a reply already released. Neither expiry nor revocation alters the owner,
+job, worker deadline or retained output. Restart loses the record and
+reloads administrator policy.
+
+This tests two signing identities in sequence on one trusted paired
+device. The device can disrupt service, including by displacing the
+transport path. There is no isolation from a client that can use the
+owner's key or read the owner's process. Supporting separate devices or
+concurrent viewers requires independent peer and attachment routing.
 
 Inspection neither attaches nor refreshes the job. Only attach and recover
 issue fresh attachment secrets. Rekey moves an existing attachment as in
@@ -356,7 +381,7 @@ listener. A restarted listener rejects the old window. It cannot establish
 whether an earlier worker ran, or prove that its descendants are gone.
 Fence the old instance and reconcile effects before submitting replacement
 work. There is no durable journal, worker replenishment, account generation
-service, independent per-action policy or cross-host retry.
+service, general grant language or cross-host retry.
 
 The [schedule tests](shellguard-server/tests/jobs.rs) count dispatch
 rights and worker calls separately across all 32,768 length-five traces of

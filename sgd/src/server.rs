@@ -246,6 +246,9 @@ impl Sessions {
         reply: Admission,
     ) -> Option<Msg<'_>> {
         let (id, number) = match reply {
+            Admission::Status(receipt) => {
+                return Some(Msg::Login(attempt, self.status_reply(receipt)));
+            }
             Admission::Reply(result) => return Some(Msg::Login(attempt, result)),
             Admission::Welcome(id, number) => (id, number),
         };
@@ -281,6 +284,10 @@ impl Sessions {
     }
 
     pub(crate) fn login(&mut self, grant: Grant) -> Result<Admission> {
+        if let SessionRequest::Jobs(shellguard_protocol::jobs::Request::Status(job)) = grant.request
+        {
+            return Ok(self.status_login(&grant, job));
+        }
         self.expire(SystemTime::now());
         // A paired WireGuard key alone cannot list or resume a shell.
         // Check the certified subject before revealing names or occupancy.

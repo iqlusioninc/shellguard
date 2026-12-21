@@ -10,6 +10,7 @@ use anyhow::Result;
 use shellguard_protocol::{
     Delivery, Id, LoginReply, Msg, SessionRequest,
     auth::{Authority, Owner},
+    jobs::Request,
     keys::random,
 };
 pub(crate) use shellguard_server::login::Admission;
@@ -151,17 +152,22 @@ impl Handshake {
             Some(Action::Verify(proof)) => {
                 let authority = authority.clone();
                 let user = user.to_owned();
-                let task = thread::Builder::new()
-                    .name("sgd-verify".into())
-                    .spawn(move || {
-                        authority
-                            .verify_with_validity(
-                                &proof.binding.hash(),
-                                &proof.nonce,
-                                &user,
-                                &proof.bytes,
-                                proof.request,
-                            )
+                let task =
+                    thread::Builder::new()
+                        .name("sgd-verify".into())
+                        .spawn(move || {
+                            let binding = &proof.binding.hash();
+                            match proof.request {
+                                SessionRequest::Jobs(Request::Status(job)) => authority
+                                    .verify_status(binding, &proof.nonce, &user, &proof.bytes, job),
+                                request => authority.verify_with_validity(
+                                    binding,
+                                    &proof.nonce,
+                                    &user,
+                                    &proof.bytes,
+                                    request,
+                                ),
+                            }
                             .ok()
                             .map(|(owner, validity)| Grant {
                                 owner,
@@ -170,7 +176,7 @@ impl Handshake {
                                 binding: proof.binding,
                                 validity: Validity(validity),
                             })
-                    });
+                        });
                 match task {
                     Ok(task) => self.verifying = Some(task),
                     Err(_) => {

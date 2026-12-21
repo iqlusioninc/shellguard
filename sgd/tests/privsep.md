@@ -130,7 +130,10 @@ sgd slot-worker --listener "$guard" --tty-gid "$gid"
    Require a manager watchdog failure and early cleanup while the
    listener remains healthy. Resume the first shell and read its variable.
 7. Run two fresh listeners with `--jobs` before `privsep`. Refuse the
-   default timeout and reuse the unclaimed operation for a short command.
+   default timeout with guidance to shorten it and reuse the unclaimed
+   operation for a short command. Enroll a status reader on each listener.
+   It must see `pending` before start and `complete` after collection ends,
+   but cannot prepare, inspect or discard.
    Check an explicit launch failure on one listener and stop a running job
    with unread output on the other. Wait for the original worker cgroup to
    empty before repeating Start and recovering the result. Expect 127 for

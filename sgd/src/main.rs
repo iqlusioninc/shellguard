@@ -14,12 +14,17 @@ mod worker;
 use std::{
     net::{SocketAddr, UdpSocket},
     path::PathBuf,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use nix::unistd::Uid;
-use shellguard_protocol::{Link, account, auth::Authority, config_dir, keys};
+use shellguard_protocol::{
+    Link, account,
+    auth::{Authority, Owner},
+    config_dir, keys,
+};
 
 /// Serve ShellGuard terminals and commands under a fixed unprivileged account.
 #[derive(Parser)]
@@ -31,6 +36,16 @@ struct Cli {
     /// Run the opt-in jobs experiment for one operation instead of ordinary logins.
     #[arg(long)]
     jobs: bool,
+    /// Pin the job owner's SHA256 fingerprint even before the first window.
+    /// Required with --status-reader in ordinary mode. Privsep uses --subject.
+    #[arg(long, requires = "jobs", value_name = "FINGERPRINT")]
+    job_owner: Option<Owner>,
+    /// Allow this distinct certified key to read coarse job status only.
+    #[arg(long, requires_all = ["jobs", "status_seconds"], value_name = "FINGERPRINT")]
+    status_reader: Option<Owner>,
+    /// Status grant lifetime from job claim, in seconds (1..=86400).
+    #[arg(long, requires = "status_reader", value_parser = clap::value_parser!(u32).range(1..=86400))]
+    status_seconds: Option<u32>,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
     #[arg(long, default_value = "127.0.0.1:51821")]
     listen: SocketAddr,
@@ -70,7 +85,7 @@ enum Command {
         login: String,
         /// Enrolled OpenSSH SHA256 fingerprint of the user key.
         #[arg(long)]
-        subject: shellguard_protocol::auth::Owner,
+        subject: Owner,
         /// Dedicated supplementary group shared only with this worker.
         #[arg(long)]
         tty_gid: u32,
@@ -146,8 +161,54 @@ fn restrict_exec(required: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Default, Eq, PartialEq)]
+struct JobPolicy {
+    owner: Option<Owner>,
+    reader: Option<(Owner, Duration)>,
+}
+
+impl Cli {
+    fn job_policy(&self) -> Result<JobPolicy> {
+        let owner = match &self.command {
+            None => self.job_owner,
+            #[cfg(target_os = "linux")]
+            Some(Command::Privsep { subject, .. }) => {
+                ensure!(
+                    self.job_owner.is_none(),
+                    "privsep uses --subject for the job owner"
+                );
+                Some(*subject)
+            }
+            _ => {
+                ensure!(
+                    self.job_owner.is_none() && self.status_reader.is_none(),
+                    "job policy requires a listener"
+                );
+                None
+            }
+        };
+        ensure!(
+            owner.is_none_or(|key| key.is_sha256()),
+            "expected a SHA256 subject fingerprint"
+        );
+        let reader = if let Some(subject) = self.status_reader {
+            let pin = owner.context("--status-reader requires --job-owner")?;
+            ensure!(
+                subject.is_sha256() && subject != pin,
+                "expected a distinct SHA256 reader fingerprint"
+            );
+            let seconds = self.status_seconds.context("missing status lifetime")?;
+            Some((subject, Duration::from_secs(seconds.into())))
+        } else {
+            None
+        };
+        Ok(JobPolicy { owner, reader })
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    let policy = cli.job_policy()?;
     #[cfg(target_os = "linux")]
     restrict_exec(
         cli.no_new_privs
@@ -209,7 +270,6 @@ fn main() -> Result<()> {
             subject,
             tty_gid,
         }) => {
-            ensure!(subject.is_sha256(), "expected a SHA256 subject fingerprint");
             let slot = slot::Slot::connect(&login, tty_gid, cli.no_new_privs, &monitor)?;
             (login, server::Sessions::split(subject, slot))
         }
@@ -217,7 +277,14 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("invalid listener mode"),
     };
     if cli.jobs {
-        sessions.enable_jobs();
+        let reader = policy.reader;
+        sessions.enable_jobs(policy)?;
+        if let Some((_, lifetime)) = reader {
+            eprintln!(
+                "sgd: status reader enabled for {}s from claim, SIGUSR1 revokes",
+                lifetime.as_secs()
+            );
+        }
         eprintln!("sgd: experimental jobs listener, one operation per instance");
     }
     let authority = Authority::load(&cli.user_ca.unwrap_or_else(|| dir.join("user_ca.pub")))?;
@@ -237,6 +304,72 @@ fn main() -> Result<()> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_reader_requires_explicit_scoped_enrollment() {
+        let owner = Owner::Sha256([1; 32]).to_string();
+        let reader = Owner::Sha256([2; 32]).to_string();
+        let args = [
+            "sgd",
+            "--jobs",
+            "--status-reader",
+            &reader,
+            "--status-seconds",
+            "60",
+        ];
+        let parse =
+            |extra: &[&str]| Cli::try_parse_from(args.iter().copied().chain(extra.iter().copied()));
+        assert!(parse(&[]).unwrap().job_policy().is_err());
+        assert!(
+            parse(&["--job-owner", &reader])
+                .unwrap()
+                .job_policy()
+                .is_err()
+        );
+        assert!(
+            parse(&["--job-owner", &owner, "init"])
+                .unwrap()
+                .job_policy()
+                .is_err()
+        );
+        let ordinary = parse(&["--job-owner", &owner])
+            .unwrap()
+            .job_policy()
+            .unwrap();
+        assert!(ordinary.reader.is_some());
+        let solo = Cli::try_parse_from(["sgd", "--jobs", "--job-owner", &owner])
+            .unwrap()
+            .job_policy()
+            .unwrap();
+        assert_eq!(solo.owner, ordinary.owner);
+        assert!(solo.reader.is_none());
+        let privsep = [
+            "privsep",
+            "--login",
+            "alice",
+            "--subject",
+            &owner,
+            "--tty-gid",
+            "42",
+            "--monitor",
+            "watcher",
+        ];
+        assert_eq!(ordinary, parse(&privsep).unwrap().job_policy().unwrap());
+        assert!(
+            parse(&[&["--job-owner", &owner][..], &privsep].concat())
+                .unwrap()
+                .job_policy()
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(&args[..4]).is_err());
+        assert!(
+            Cli::try_parse_from(["sgd", "--status-reader", &reader, "--status-seconds", "60"])
+                .is_err()
+        );
+        for invalid in ["0", "86401"] {
+            assert!(Cli::try_parse_from(args[..5].iter().copied().chain([invalid])).is_err());
+        }
+    }
 
     #[test]
     fn privsep_is_explicit_and_helpers_are_hidden() {

@@ -9,6 +9,7 @@
 
 use crate::{
     SessionRequest,
+    jobs::{JobRef, Request},
     proof::{MAX_PROOF, NAMESPACE, message},
 };
 
@@ -148,6 +149,41 @@ impl Authority {
         proof: &[u8],
         request: SessionRequest,
     ) -> Result<(Owner, Range<u64>)> {
+        ensure!(
+            !matches!(request, SessionRequest::Jobs(Request::Status(_))),
+            "status requires a separate reader grant"
+        );
+        self.verify_proof(binding, challenge, user, proof, request)
+    }
+
+    /// Verify only a signed Status request. The returned subject still needs
+    /// an independent, live reader grant on this exact job. Never admit it
+    /// as an account login or use it to select an owner.
+    pub fn verify_status(
+        &self,
+        binding: &[u8; 32],
+        challenge: &[u8; 32],
+        user: &str,
+        proof: &[u8],
+        job: JobRef,
+    ) -> Result<(Fingerprint, Range<u64>)> {
+        self.verify_proof(
+            binding,
+            challenge,
+            user,
+            proof,
+            SessionRequest::Jobs(Request::Status(job)),
+        )
+    }
+
+    fn verify_proof(
+        &self,
+        binding: &[u8; 32],
+        challenge: &[u8; 32],
+        user: &str,
+        proof: &[u8],
+        request: SessionRequest,
+    ) -> Result<(Fingerprint, Range<u64>)> {
         ensure!(proof.len() <= MAX_PROOF, "oversized login proof");
         let mut reader = Decoder::from_bytes(proof)?;
         let certificate = Vec::<u8>::decode(&mut reader)?;
@@ -167,19 +203,28 @@ impl Authority {
             "expected a user certificate"
         );
         ensure!(
-            !user.is_empty() && cert.valid_principals().iter().any(|name| name == user),
-            "certificate does not name the requested account"
-        );
-        ensure!(
             cert.critical_options().is_empty(),
             "unsupported critical option"
         );
-        ensure!(
-            cert.extensions()
-                .get("permit-pty")
-                .is_some_and(String::is_empty),
-            "certificate does not permit a PTY"
-        );
+        ensure!(!user.is_empty(), "missing account");
+        if matches!(request, SessionRequest::Jobs(Request::Status(_))) {
+            ensure!(
+                cert.valid_principals() == [format!("shellguard-status:{user}")]
+                    && cert.extensions().is_empty(),
+                "expected a dedicated status certificate"
+            );
+        } else {
+            ensure!(
+                cert.valid_principals().iter().any(|name| name == user),
+                "certificate does not name the requested account"
+            );
+            ensure!(
+                cert.extensions()
+                    .get("permit-pty")
+                    .is_some_and(String::is_empty),
+                "certificate does not permit a PTY"
+            );
+        }
         let validity = cert.valid_after()..cert.valid_before();
         let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
         ensure!(
@@ -422,8 +467,78 @@ mod tests {
     }
 
     #[test]
+    fn status_requires_a_distinct_certificate_and_exact_selection() -> Result<()> {
+        let ca = authority(3);
+        let job = JobRef([9; 16]);
+        let status = SessionRequest::Jobs(Request::Status(job));
+        let mut cert = builder()?;
+        cert.valid_principal("shellguard-status:alice")?;
+        let reader = identity(cert)?;
+        let sign = |request| reader.sign(&[4; 32], &[5; 32], "alice", request);
+        let proof = sign(status)?;
+        let verify = |bytes: &[u8], job| ca.verify_status(&[4; 32], &[5; 32], "alice", bytes, job);
+        let (subject, validity) = verify(&proof, job)?;
+        assert_eq!(subject, key(2).public_key().fingerprint(HashAlg::Sha256));
+        assert_eq!(validity, 0..u64::MAX);
+        assert!(verify(&proof, JobRef([8; 16])).is_err());
+        assert!(
+            ca.verify_status(&[7; 32], &[5; 32], "alice", &proof, job)
+                .is_err()
+        );
+        assert!(
+            ca.verify_status(&[4; 32], &[6; 32], "alice", &proof, job)
+                .is_err()
+        );
+        assert!(
+            authority(8)
+                .verify_status(&[4; 32], &[5; 32], "alice", &proof, job)
+                .is_err()
+        );
+        for request in [
+            status,
+            SessionRequest::Jobs(Request::Inspect(job)),
+            SessionRequest::Jobs(Request::Window),
+            SessionRequest::New(None),
+        ] {
+            let bytes = sign(request)?;
+            assert!(
+                ca.verify(&[4; 32], &[5; 32], "alice", &bytes, request)
+                    .is_err()
+            );
+            if request != status {
+                assert!(verify(&bytes, job).is_err());
+            }
+        }
+
+        let mut normal = builder()?;
+        normal
+            .valid_principal("alice")?
+            .extension("permit-pty", "")?;
+        let mut mixed = builder()?;
+        mixed
+            .valid_principal("shellguard-status:alice")?
+            .valid_principal("alice")?;
+        let mut other = builder()?;
+        other.valid_principal("shellguard-status:bob")?;
+        let mut extra = builder()?;
+        extra
+            .valid_principal("shellguard-status:alice")?
+            .extension("permit-pty", "")?;
+        let mut forced = builder()?;
+        forced
+            .valid_principal("shellguard-status:alice")?
+            .critical_option("force-command", "true")?;
+        let mut expired = Builder::new([1; 16], key(2).public_key(), 0, 1)?;
+        expired.valid_principal("shellguard-status:alice")?;
+        for cert in [normal, mixed, other, extra, forced, expired] {
+            let bytes = identity(cert)?.sign(&[4; 32], &[5; 32], "alice", status)?;
+            assert!(verify(&bytes, job).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn start_proof_binds_the_job_and_ready_nonce() -> Result<()> {
-        use crate::jobs::{JobRef, Request};
         let mut grant = builder()?;
         grant
             .valid_principal("alice")?

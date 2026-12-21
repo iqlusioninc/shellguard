@@ -5,7 +5,7 @@ use anyhow::{Result, bail};
 use shellguard_client::jobs::Upload;
 use shellguard_protocol::{
     Delivery, Hash, Id, LoginReply, MAX_INPUT, Msg,
-    jobs::{JobRef, OperationId, Reply, Request, State},
+    jobs::{JobRef, OperationId, Reply, Request, State, Summary},
     pipe::{Command, Exit, MAX_ARGS, Output},
 };
 use shellguard_server::{
@@ -37,6 +37,130 @@ fn reserve(spec: Command) -> Window<u8, Hash> {
         Decision::Proceed(())
     ));
     window
+}
+
+#[test]
+fn status_is_scoped_to_the_claim_and_rechecked_on_delivery() -> Result<()> {
+    const READER: u8 = 8;
+    let ttl = Duration::from_secs(10);
+    let claim = Duration::from_secs(35);
+    let end = claim + ttl;
+    let make = Window::<u8, Hash>::with_status_reader;
+    assert!(make(OWNER, OP.window, ZERO, OWNER, ttl).is_none());
+    assert!(make(OWNER, OP.window, ZERO, READER, ZERO).is_none());
+    let mut w = make(OWNER, OP.window, ZERO, READER, ttl).unwrap();
+    assert!(w.authorize(&READER).is_none());
+    assert!(w.status(&READER, JOB, claim, || unreachable!()).is_none());
+    let (spec, argv) = Command::encode_bytes("demo".parse().unwrap(), &[b"true"], 90)?;
+    let reserve = |w: &mut Window<u8, Hash>, now| {
+        w.authorize(&OWNER)
+            .unwrap()
+            .claim(OP, JOB, Plan::Command(spec), now, Some(DEADLINE))
+    };
+    assert!(matches!(reserve(&mut w, claim), Decision::Proceed(())));
+    for key in [OWNER, 9] {
+        assert!(w.status(&key, JOB, claim, || unreachable!()).is_none());
+    }
+    assert!(
+        w.status(&READER, JobRef(READY), claim, || unreachable!())
+            .is_none()
+    );
+    assert!(w.status(&READER, JOB, ZERO, || unreachable!()).is_none());
+    let receipt = w.status(&READER, JOB, claim, || unreachable!()).unwrap();
+    let pending = Some(Reply::Summary(JOB, Summary::Pending));
+    assert_eq!(w.resolve_status(receipt, claim), pending);
+    let mut other = make(OWNER, [77; 16], ZERO, READER, ttl).unwrap();
+    let op = OperationId {
+        window: [77; 16],
+        ..OP
+    };
+    assert!(matches!(
+        other
+            .authorize(&OWNER)
+            .unwrap()
+            .claim(op, JOB, Plan::Command(spec), claim, Some(DEADLINE)),
+        Decision::Proceed(())
+    ));
+    assert!(other.resolve_status(receipt, claim).is_none());
+
+    w.authorize(&OWNER)
+        .unwrap()
+        .stage(claim, stage(spec), UPLOAD, PATH, 0..100)
+        .unwrap();
+    assert_eq!(
+        w.part(
+            Time {
+                elapsed: claim,
+                unix: Some(1)
+            },
+            PATH,
+            JOB,
+            UPLOAD,
+            (0, &argv),
+            || Some(READY)
+        ),
+        Some(spec.length)
+    );
+    assert_eq!(
+        w.status(&READER, JOB, claim, || unreachable!()),
+        Some(receipt)
+    );
+    let last = end - Duration::from_nanos(1);
+    assert!(matches!(
+        reserve(&mut w, last),
+        Decision::Reply(LoginReply::Jobs(Reply::Known(JOB)))
+    ));
+    assert!(matches!(
+        w.authorize(&OWNER).unwrap().start(last, JOB, READY),
+        Decision::Proceed(_)
+    ));
+    assert_eq!(w.resolve_status(receipt, last), pending);
+    let progress = w.status(&READER, JOB, last, || false).unwrap();
+    assert_eq!(
+        w.resolve_status(progress, last),
+        Some(Reply::Summary(JOB, Summary::DispatchPossible))
+    );
+    assert!(w.status(&OWNER, JOB, last, || unreachable!()).is_none());
+    let complete = w.status(&READER, JOB, last, || true).unwrap();
+    assert_eq!(
+        w.resolve_status(complete, last),
+        Some(Reply::Summary(JOB, Summary::Complete))
+    );
+    assert!(w.status(&READER, JOB, end, || unreachable!()).is_none());
+    assert!(w.resolve_status(complete, end).is_none());
+    w.revoke_status();
+    assert!(w.resolve_status(receipt, last).is_none());
+    assert!(w.status(&READER, JOB, last, || unreachable!()).is_none());
+    assert!(w.authorize(&READER).is_none());
+    assert_eq!(
+        w.authorize(&OWNER).unwrap().dispatched(JOB),
+        Some(Plan::Command(spec))
+    );
+    Ok(())
+}
+
+#[test]
+fn status_never_polls_the_worker_for_a_shell_or_cancelled_reservation() -> Result<()> {
+    let (spec, _) = Command::encode_bytes("demo".parse().unwrap(), &[b"true"], 90)?;
+    for (plan, deadline, expected) in [
+        (Plan::Command(spec), Some(DEADLINE), Summary::Cancelled),
+        (Plan::Shell(None, 80, 24), None, Summary::Retired),
+    ] {
+        let mut w =
+            Window::<u8, Hash>::with_status_reader(OWNER, OP.window, ZERO, 8, DEADLINE).unwrap();
+        let mut guard = w.authorize(&OWNER).unwrap();
+        assert!(matches!(
+            guard.claim(OP, JOB, plan, ZERO, deadline),
+            Decision::Proceed(())
+        ));
+        assert!(guard.stop(JOB).is_some());
+        let receipt = w.status(&8, JOB, ZERO, || unreachable!()).unwrap();
+        assert_eq!(
+            w.resolve_status(receipt, ZERO),
+            Some(Reply::Summary(JOB, expected))
+        );
+    }
+    Ok(())
 }
 
 fn stage(spec: Command) -> Request {

@@ -85,6 +85,8 @@ pub enum Request {
     Stop(JobRef),
     /// Relinquish a command's retained result without stopping live work.
     Discard(JobRef),
+    /// A separate credential and grant for coarse lifecycle queries only.
+    Status(JobRef),
 }
 
 /// Decisions without an attachment. Only a welcome carries a handover key.
@@ -97,6 +99,20 @@ pub enum Reply {
     Conflict,
     Upload(JobRef, Id, u32),
     Status(JobRef, State),
+    Summary(JobRef, Summary),
+    /// The reservation was refused before claim because its deadline cannot fit.
+    DeadlineRefused,
+}
+
+/// The entire disclosure to a status reader. No arguments, challenges,
+/// attachment state, exit details, offsets or output.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Summary {
+    Pending,
+    DispatchPossible,
+    Complete,
+    Cancelled,
+    Retired,
 }
 
 /// Local end of collection, independent of the worker's exit report.
@@ -174,7 +190,7 @@ mod tests {
             [5, 6],
             Some(Termination::Stopped),
         );
-        let vectors: [(Msg<'_>, &[&[u8]]); 5] = [
+        let vectors: [(Msg<'_>, &[&[u8]]); 8] = [
             (
                 Msg::Hello(attempt, 0, 0, SessionRequest::Jobs(Request::Window)),
                 &[b"SGK\x02", &attempt, &[0, 0, 5, 0]],
@@ -192,6 +208,21 @@ mod tests {
                     &JOB.0,
                     &[4, 4, 1, 0, 0, 0, 0, 0, 0, 0, 5, 6, 1, 2],
                 ],
+            ),
+            (
+                Msg::Hello(attempt, 0, 0, SessionRequest::Jobs(Request::Status(JOB))),
+                &[b"SGK\x02", &attempt, &[0, 0, 5, 11], &JOB.0],
+            ),
+            (
+                Msg::Login(
+                    attempt,
+                    LoginReply::Jobs(Reply::Summary(JOB, Summary::Pending)),
+                ),
+                &[b"SGK\x05", &attempt, &[6, 7], &JOB.0, &[0]],
+            ),
+            (
+                Msg::Login(attempt, LoginReply::Jobs(Reply::DeadlineRefused)),
+                &[b"SGK\x05", &attempt, &[6, 8]],
             ),
             (
                 Msg::JobPart(JOB, upload, 960, b"a\0"),
@@ -223,7 +254,11 @@ mod tests {
         common[2] = b'K';
         assert!(parse(&common).is_none() && parse_jobs(&common).is_none());
 
-        for (request, tag) in [(Request::Stop(JOB), 9), (Request::Discard(JOB), 10)] {
+        for (request, tag) in [
+            (Request::Stop(JOB), 9),
+            (Request::Discard(JOB), 10),
+            (Request::Status(JOB), 11),
+        ] {
             let selection = SessionRequest::Jobs(request);
             let hello = Msg::Hello(attempt, 0, 0, selection);
             let mut old = hello.encode(&mut buf)?.to_vec();
@@ -270,6 +305,7 @@ mod tests {
             Request::Recover(JOB, [Some(u64::MAX), None]),
             Request::Stop(JOB),
             Request::Discard(JOB),
+            Request::Status(JOB),
         ] {
             let (cols, rows) = if matches!(request, Request::Attach(_)) {
                 (80, 24)
@@ -312,6 +348,12 @@ mod tests {
             Reply::Unknown,
             Reply::Conflict,
             Reply::Upload(JOB, id, u32::MAX),
+            Reply::DeadlineRefused,
+            Reply::Summary(JOB, Summary::Pending),
+            Reply::Summary(JOB, Summary::DispatchPossible),
+            Reply::Summary(JOB, Summary::Complete),
+            Reply::Summary(JOB, Summary::Cancelled),
+            Reply::Summary(JOB, Summary::Retired),
         ];
         for reply in results
             .into_iter()
