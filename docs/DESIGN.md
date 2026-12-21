@@ -894,6 +894,13 @@ platform guarantees as separate work.
   Contain parser and PTY failures to the affected session. Treat remote terminal
   content as data on the client. Prefer a bounded, typed screen format and a
   local renderer that emits a small set of terminal controls.
+- Keep structured terminal signals (`OSC 7501`, `OSC 9`, and `OSC 7577`)
+  strictly bounded and parsed server-side alongside `vt100` without forwarding
+  raw OSC strings to the local TTY. Gate `OSC 7577` resume descriptors on a
+  constant-time HMAC-SHA256 tag over a per-PTY random `OSC7577_TOKEN` and an
+  explicit local `--resume-allow` program allowlist (deny-all by default).
+  Do not pass `OSC7577_TOKEN` into Linux privsep slots, and keep both the
+  token and raw OSC payloads out of logs, IPC, and disk.
 - Keep peer and CA pins in trusted storage. Verify ownership, permissions,
   and file type when reading trust material. Keep keys and trust configuration
   outside the login account's reach when using privilege separation. Load

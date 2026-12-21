@@ -15,6 +15,7 @@ pub mod pipe;
 pub mod proof;
 mod protocol;
 mod session;
+pub mod signals;
 mod transport;
 
 pub use protocol::*;

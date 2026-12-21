@@ -90,6 +90,10 @@ struct Cli {
     /// Status grant lifetime from job claim, in seconds (1..=86400).
     #[arg(long, requires = "status_reader", value_parser = clap::value_parser!(u32).range(1..=86400))]
     status_seconds: Option<u32>,
+    /// Allowlist program names/paths for `OSC 7577` resume descriptors.
+    /// Deny-all by default. Repeat for multiple allowed programs.
+    #[arg(long = "resume-allow", value_name = "PROGRAM")]
+    resume_allow: Vec<String>,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
     #[arg(long, default_value = "127.0.0.1:51821")]
     listen: SocketAddr,
@@ -359,6 +363,10 @@ fn main() -> Result<()> {
         None => (account()?, server::Sessions::default()),
         _ => anyhow::bail!("invalid listener mode"),
     };
+
+    if !cli.resume_allow.is_empty() {
+        sessions.set_resume_allow(cli.resume_allow);
+    }
 
     if cli.jobs {
         let reader = policy.reader;

@@ -52,11 +52,12 @@
 //! ```
 
 use crate::RETRY;
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use anyhow::{Context, Result, bail, ensure};
 use core::time::Duration;
 use shellguard_protocol::{
-    Delivery, Hash, Id, MAX_INPUT, Msg, Scope, display::Viewer, handover::Point, valid_size,
+    Delivery, Hash, Id, MAX_INPUT, Msg, Scope, display::Viewer, handover::Point,
+    signals::TerminalSignals, valid_size,
 };
 use zeroize::Zeroizing;
 
@@ -103,6 +104,8 @@ pub enum Event<'a> {
     /// Reconstructed repaint, borrowed until the next mutable use of the
     /// terminal. Check all control sequences before writing any of it.
     Screen(&'a [u8]),
+    /// Coalesced terminal attention/status/resume signals with newer revision.
+    Signals(Box<TerminalSignals>),
     /// The server closed this shell and accounted for outstanding input.
     Closed,
 }
@@ -115,6 +118,8 @@ pub struct Terminal {
     viewer: Viewer,
     seq: u64,
     pending: Option<Record>,
+    signal_rev: u64,
+    pending_signal_ack: Option<u64>,
     last_reply: Duration,
     next_pull: Duration,
     next_input: Duration,
@@ -129,6 +134,8 @@ impl Terminal {
             viewer: Viewer::default(),
             seq: 1,
             pending: None,
+            signal_rev: 0,
+            pending_signal_ack: None,
             last_reply: now,
             next_pull: now,
             next_input: now,
@@ -178,6 +185,16 @@ impl Terminal {
                 // The server still has our image. Poll less often while
                 // idle and let the next input ACK trigger an earlier pull.
                 self.next_pull = now.saturating_add(Duration::from_millis(50));
+            }
+            Msg::Signals(s, sigs) if s == scope && sigs.valid() => {
+                let rev = sigs.rev;
+                if rev >= self.signal_rev {
+                    self.pending_signal_ack = Some(rev);
+                }
+                if rev > self.signal_rev {
+                    self.signal_rev = rev;
+                    event = Event::Signals(Box::new(sigs));
+                }
             }
             Msg::Ack(s, ack) if s == scope && self.pending.is_some() && ack == self.seq => {
                 // Exactly one outstanding record means equality suffices.
@@ -244,6 +261,8 @@ impl Terminal {
         // so the server can finish its pending write or repeat its ACK.
         self.approved = confirmed;
         self.viewer = Viewer::default();
+        self.signal_rev = 0;
+        self.pending_signal_ack = None;
         self.last_reply = now;
         self.next_pull = now;
         self.next_input = now;
@@ -287,6 +306,13 @@ impl Terminal {
                 return Ok(());
             }
             self.next_input = now.saturating_add(RETRY);
+        }
+        if let Some(rev) = self.pending_signal_ack {
+            match send(binding, Msg::SignalsAck(scope, rev))? {
+                Delivery::Sent(_) => self.pending_signal_ack = None,
+                Delivery::BindingChanged => return Ok(()),
+                Delivery::Retry => {}
+            }
         }
         if now >= self.next_pull {
             send(binding, Msg::Pull(scope, self.viewer.request_at(now)))?;

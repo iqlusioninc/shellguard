@@ -440,6 +440,7 @@ pub fn login(
                     out.write_all(crate::render::screen(screen)?.as_bytes())?;
                     out.flush()?;
                 }
+                Event::Signals(_) => {}
                 Event::Closed => return Ok(()),
                 Event::None => {}
             }

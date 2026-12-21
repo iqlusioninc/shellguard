@@ -26,13 +26,60 @@ use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::num::NonZeroU16;
 use std::os::fd::AsRawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::unistd::{Uid, User};
 use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
+use shellguard_protocol::signals::{ResumeContext, SignalParser, TerminalSignals};
+use zeroize::Zeroizing;
+
+/// Local service allowlist for `OSC 7577` program resume descriptors.
+/// Empty by default (deny-all) so untrusted output or shells cannot register
+/// restart commands unless explicitly permitted by local daemon policy.
+#[derive(Clone, Debug, Default)]
+pub struct ResumePolicy {
+    allowed: Vec<String>,
+}
+
+impl ResumePolicy {
+    pub fn new(allowed: Vec<String>) -> Self {
+        Self { allowed }
+    }
+
+    pub fn allows(&self, argv: &[String], _cwd: Option<&str>) -> bool {
+        let Some(prog) = argv.first() else {
+            return false;
+        };
+        if self.allowed.is_empty() {
+            return false;
+        }
+        let base = Path::new(prog)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(prog.as_str());
+        self.allowed.iter().any(|rule| {
+            if rule.contains('/') {
+                rule == prog
+            } else {
+                rule == base
+            }
+        })
+    }
+}
+
+fn generate_osc7577_token() -> Result<Zeroizing<String>> {
+    let bytes = shellguard_protocol::keys::random::<32>()?;
+    let mut out = Zeroizing::new(String::with_capacity(64));
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut *out, "{b:02x}");
+    }
+    Ok(out)
+}
 
 const DRAIN_BUDGET: Duration = Duration::from_millis(2);
 
@@ -77,6 +124,9 @@ pub struct Terminal {
     worker: ShellWorker,
     reader: BufReader<File>,
     emulator: Emulator,
+    signals: SignalParser,
+    osc7577_token: Option<Zeroizing<String>>,
+    resume_policy: ResumePolicy,
 }
 
 /// Both PTYs and pipe commands run as the same local account, in its
@@ -114,7 +164,13 @@ pub(crate) fn configure(cmd: &mut Command) -> Result<()> {
 impl Terminal {
     /// Prepare a master and an emulator with the same dimensions, then
     /// obtain launch confirmation from a local or preassigned worker.
-    pub fn spawn(cols: u16, rows: u16, reaper: &Reaper, grant: &Validity) -> Result<Self> {
+    pub fn spawn(
+        cols: u16,
+        rows: u16,
+        reaper: &Reaper,
+        grant: &Validity,
+        resume_policy: ResumePolicy,
+    ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if reaper.split() {
             let (cols, rows) = dimensions(cols, rows)?;
@@ -123,16 +179,19 @@ impl Terminal {
             let (master, slave) = slot.open_pty()?;
             Self::prepare(&master, cols, rows)?;
             let worker = ShellWorker::Split(slot.shell(slave, grant)?);
-            return Ok(Self::new(master, worker, emulator));
+            return Ok(Self::new(master, worker, emulator, None, resume_policy));
         }
 
         // In ordinary mode the local PTY worker inherits the account's
         // environment as assembled by configure. It gets the slave when
         // we start it and can then establish a controlling terminal.
+        let token = generate_osc7577_token()?;
         let mut cmd = Worker::command()?;
         configure(&mut cmd)?;
-        cmd.arg("--interactive").env("TERM", "xterm-256color");
-        Self::start(cols, rows, cmd, reaper, grant)
+        cmd.arg("--interactive")
+            .env("TERM", "xterm-256color")
+            .env("OSC7577_TOKEN", token.as_str());
+        Self::start(cols, rows, cmd, reaper, grant, Some(token), resume_policy)
     }
 
     fn start(
@@ -141,6 +200,8 @@ impl Terminal {
         mut cmd: Command,
         reaper: &Reaper,
         grant: &Validity,
+        osc7577_token: Option<Zeroizing<String>>,
+        resume_policy: ResumePolicy,
     ) -> Result<Self> {
         let (cols, rows) = dimensions(cols, rows)?;
         let emulator = Emulator::new(rows, cols)?;
@@ -159,7 +220,13 @@ impl Terminal {
             .arg(grant.0.end.to_string());
         ensure!(grant.live(), "expired shell grant");
         let worker = ShellWorker::Local(Worker::start(cmd, pair.slave, reaper)?);
-        Ok(Self::new(master, worker, emulator))
+        Ok(Self::new(
+            master,
+            worker,
+            emulator,
+            osc7577_token,
+            resume_policy,
+        ))
     }
 
     /// Publish the initial size before the shell can query it. Only the
@@ -174,12 +241,25 @@ impl Terminal {
         Ok(())
     }
 
-    fn new(master: File, worker: ShellWorker, emulator: Emulator) -> Self {
+    fn new(
+        master: File,
+        worker: ShellWorker,
+        emulator: Emulator,
+        osc7577_token: Option<Zeroizing<String>>,
+        resume_policy: ResumePolicy,
+    ) -> Self {
         Self {
             worker,
             reader: BufReader::with_capacity(1024, master),
             emulator,
+            signals: SignalParser::new(),
+            osc7577_token,
+            resume_policy,
         }
+    }
+
+    pub fn signals(&self) -> &TerminalSignals {
+        self.signals.signals()
     }
 
     /// Make one nonblocking write. The session retains the unwritten suffix.
@@ -237,9 +317,28 @@ impl Terminal {
         // A process can finish with output waiting in the kernel. Delay
         // the final snapshot across as many read turns as that requires.
         let start = Instant::now();
-        let drained = self
-            .emulator
-            .with(|parser| drain(parser, &mut self.reader, || start.elapsed() >= DRAIN_BUDGET))??;
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let signals = &mut self.signals;
+        let token = self.osc7577_token.as_deref().map(String::as_str);
+        let policy = &self.resume_policy;
+        let drained = self.emulator.with(|parser| {
+            let allow = |argv: &[String], cwd: Option<&str>| policy.allows(argv, cwd);
+            let ctx = token.map(|tok| ResumeContext {
+                token: tok,
+                allow: &allow,
+            });
+            drain(
+                parser,
+                signals,
+                now_unix,
+                ctx.as_ref(),
+                &mut self.reader,
+                || start.elapsed() >= DRAIN_BUDGET,
+            )
+        })??;
         Ok(exited && drained)
     }
 }
@@ -249,6 +348,9 @@ impl Terminal {
 /// byte. One parser operation can still overrun this cooperative budget.
 fn drain(
     parser: &mut vt100::Parser,
+    signals: &mut SignalParser,
+    now_unix: u64,
+    resume_ctx: Option<&ResumeContext<'_>>,
     reader: &mut impl BufRead,
     mut should_yield: impl FnMut() -> bool,
 ) -> io::Result<bool> {
@@ -265,6 +367,7 @@ fn drain(
         let len = bytes.len();
         for (index, byte) in bytes.iter().enumerate() {
             parser.process(std::slice::from_ref(byte));
+            signals.feed_byte(*byte, now_unix, resume_ctx);
             if should_yield() {
                 // Leave the exact unread suffix buffered for the next turn.
                 reader.consume(index + 1);
@@ -332,7 +435,17 @@ pub(crate) fn test_terminal(program: &str, args: &[&str]) -> Result<Terminal> {
     cmd.env("HOME", "/");
     cmd.env("SHELL", program);
     cmd.env("PATH", "/usr/bin:/bin");
-    Terminal::start(80, 24, cmd, &Reaper::default(), &Validity(0..u64::MAX))
+    let token = generate_osc7577_token()?;
+    cmd.env("OSC7577_TOKEN", token.as_str());
+    Terminal::start(
+        80,
+        24,
+        cmd,
+        &Reaper::default(),
+        &Validity(0..u64::MAX),
+        Some(token),
+        ResumePolicy::new(vec!["claude".into()]),
+    )
 }
 
 #[cfg(test)]
@@ -342,7 +455,15 @@ mod tests {
     #[test]
     fn pty_setup_cannot_outlive_the_shell_grant() -> Result<()> {
         let cmd = Worker::command()?;
-        let result = Terminal::start(80, 24, cmd, &Reaper::default(), &Validity(0..1));
+        let result = Terminal::start(
+            80,
+            24,
+            cmd,
+            &Reaper::default(),
+            &Validity(0..1),
+            None,
+            ResumePolicy::default(),
+        );
         assert!(matches!(result, Err(e) if e.to_string() == "expired shell grant"));
         Ok(())
     }
@@ -386,7 +507,9 @@ mod tests {
             );
             let data = format!("{}{}\r\nz", "\r\n".repeat(usize::from(rows.get())), line);
             let mut reader = BufReader::with_capacity(3, data.as_bytes());
-            emulator.with(|parser| drain(parser, &mut reader, || false))??;
+            let mut signals = SignalParser::new();
+            emulator
+                .with(|parser| drain(parser, &mut signals, 0, None, &mut reader, || false))??;
 
             // Replaying a misplaced glyph can wrap it again. Check both
             // grids so a correct-looking repaint cannot hide a lost cell.
@@ -422,10 +545,25 @@ mod tests {
         expected.process(data);
         let mut actual = vt100::Parser::default();
         let mut reader = BufReader::with_capacity(7, data);
+        let mut signals = SignalParser::new();
         for _ in data {
-            assert!(!drain(&mut actual, &mut reader, || true)?);
+            assert!(!drain(
+                &mut actual,
+                &mut signals,
+                0,
+                None,
+                &mut reader,
+                || true
+            )?);
         }
-        assert!(drain(&mut actual, &mut reader, || unreachable!())?);
+        assert!(drain(
+            &mut actual,
+            &mut signals,
+            0,
+            None,
+            &mut reader,
+            || unreachable!()
+        )?);
         assert_eq!(
             actual.screen().state_formatted(),
             expected.screen().state_formatted()
@@ -516,6 +654,50 @@ mod tests {
         let mut client = vt100::Parser::default();
         client.process(&term.snapshot()?);
         assert_eq!(client.screen().contents(), "32 96\ndone");
+        Ok(())
+    }
+
+    #[test]
+    fn parses_osc7501_and_policy_gated_osc7577_from_pty() -> Result<()> {
+        use shellguard_protocol::signals::{BlockedKind, ProgramState, osc7577_mac_hex};
+
+        let mut term = test_terminal("/bin/sh", &[])?;
+        let token = term.osc7577_token.as_deref().unwrap().to_owned();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let ok_body = format!("pid=99:time={now}:argv=Y2xhdWRl,LS1yZXN1bWU=");
+        let ok_mac = osc7577_mac_hex(&ok_body, &token);
+        let denied_body = format!("pid=99:time={}:argv=c2g=", now + 1);
+        let denied_mac = osc7577_mac_hex(&denied_body, &token);
+
+        let script = format!(
+            "printf '\\033]7501;state=blocked:kind=permission:app=claude:msg=QXBwcm92ZT8=\\007'; \
+             printf '\\033]9;hello\\007'; \
+             printf '\\033]7577;{ok_body}:mac={ok_mac}\\033\\\\'; \
+             printf '\\033]7577;{denied_body}:mac={denied_mac}\\033\\\\'; \
+             printf '\\033]7577;{ok_body}:mac={}\\033\\\\'; \
+             exit 0\r",
+            "0".repeat(64)
+        );
+        assert_eq!(term.input(script.as_bytes())?, script.len());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !term.exited()? {
+            ensure!(Instant::now() < deadline, "PTY did not exit");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        let sigs = term.signals();
+        let st = sigs.status.as_ref().expect("OSC 7501 status parsed");
+        assert_eq!(st.state, ProgramState::Blocked);
+        assert_eq!(st.kind, Some(BlockedKind::Permission));
+        assert_eq!(st.app.as_deref(), Some("claude"));
+        assert_eq!(st.msg.as_deref(), Some("Approve?"));
+
+        let resume = sigs.resume.as_ref().expect("allowlisted OSC 7577 accepted");
+        assert_eq!(resume.pid, 99);
+        assert_eq!(resume.argv, ["claude", "--resume"]);
         Ok(())
     }
 }

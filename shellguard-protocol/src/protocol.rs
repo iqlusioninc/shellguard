@@ -165,6 +165,10 @@ pub enum Msg<'a> {
     JobPart(JobRef, Id, u32, &'a [u8]),
     /// Acknowledge the exclusive end of an accepted upload fragment.
     JobAck(JobRef, Id, u32),
+    /// Coalesced server-parsed terminal attention/status/resume signals.
+    Signals(Scope, crate::signals::TerminalSignals),
+    /// Acknowledge the highest received `TerminalSignals::rev`.
+    SignalsAck(Scope, u64),
 }
 
 /// A viewer's progress on a screen transfer. Start with [`Request::default`]
@@ -295,6 +299,9 @@ fn decode(packet: &[u8], jobs: bool) -> Option<Msg<'_>> {
     if matches!(&msg, Msg::Welcome(_, _, _, key) if key.len() != 32) {
         return None;
     }
+    if matches!(&msg, Msg::Signals(_, sigs) if !sigs.valid()) {
+        return None;
+    }
     trailing.is_empty().then_some(msg)
 }
 
@@ -423,5 +430,44 @@ mod tests {
                 size == 32
             );
         }
+    }
+
+    #[test]
+    fn signals_and_ack_round_trip_and_enforce_bounds() {
+        use crate::signals::{BlockedKind, ProgramState, ProgramStatus, TerminalSignals};
+
+        let scope = Scope {
+            id: [7; 16],
+            epoch: 3,
+        };
+        let sigs = TerminalSignals {
+            rev: 5,
+            status: Some(ProgramStatus {
+                state: ProgramState::Blocked,
+                kind: Some(BlockedKind::Permission),
+                app: Some("claude".into()),
+                msg: Some("Approve tool?".into()),
+                ..ProgramStatus::default()
+            }),
+            ..TerminalSignals::default()
+        };
+        let mut wire = [0; MAX_PAYLOAD];
+        let encoded = Msg::Signals(scope, sigs.clone()).encode(&mut wire).unwrap();
+        assert_eq!(&encoded[..4], b"SG\x05\x1b");
+        assert!(
+            matches!(parse(encoded), Some(Msg::Signals(s, decoded)) if s == scope && decoded == sigs)
+        );
+
+        let ack = Msg::SignalsAck(scope, 5).encode(&mut wire).unwrap();
+        assert_eq!(&ack[..4], b"SG\x05\x1c");
+        assert!(matches!(parse(ack), Some(Msg::SignalsAck(s, 5)) if s == scope));
+
+        let mut bad = sigs;
+        bad.status.as_mut().unwrap().progress = Some(101);
+        let len = 3 + postcard::to_slice(&Msg::Signals(scope, bad), &mut wire[3..])
+            .unwrap()
+            .len();
+        wire[..3].copy_from_slice(MAGIC);
+        assert!(parse(&wire[..len]).is_none());
     }
 }

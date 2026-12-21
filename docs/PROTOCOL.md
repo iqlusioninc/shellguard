@@ -140,6 +140,12 @@ In the message tables, C denotes the client and S the server.
 | 22 | S | `Unavailable(scope: Scope)` |
 | 23 | S | `Welcome(attempt: Id, attachment: Id, slot: u8, key: Bytes)` |
 | 24 | Both | `Pipe(scope: Scope, message: PipeMessage)` |
+| 27 | S | `Signals(scope: Scope, signals: TerminalSignals)` |
+| 28 | C | `SignalsAck(scope: Scope, rev: u64)` |
+
+Note: tags 25 and 26 (`JobPart` and `JobAck`) use the `SGK` envelope under
+[Experimental job operations](#experimental-job-operations). `Signals` and
+`SignalsAck` use the standard `SG\x05` envelope.
 
 The server echoes a `Ping` identifier in `Pong`. This exchange grants no
 access to jobs or inventory. Generate each new `Id`, challenge nonce, and
