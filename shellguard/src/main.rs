@@ -56,8 +56,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use shellguard_protocol::{
-    HandshakeProtocol, Link, PORT, Selector, SessionName, SessionRequest, TransportMode, account,
-    auth::Identity, config_dir, keys, pipe,
+    HandshakeProtocol, Link, PORT, Selector, SessionName, SessionRequest, account, auth::Identity,
+    config_dir, keys, pipe,
 };
 
 /// ShellGuard, interactive terminals and piped commands over WireGuard.
@@ -335,27 +335,19 @@ fn resolve(host: &str, port: Option<u16>) -> Result<SocketAddr> {
 // to select it explicitly. Routing over Tailscale does not select it.
 #[derive(Args, Default, PartialEq)]
 struct Transport {
-    /// Require the experimental X25519 + ML-KEM-768 handshake on both ends.
+    /// Require X25519 + ML-KEM-768 with ShellGuard framing on both ends.
     #[cfg(feature = "ml-kem")]
     #[arg(long)]
     ml_kem: bool,
-    /// Require hybrid key exchange with two-piece ShellGuard initiations on both ends.
-    #[cfg(feature = "ml-kem")]
-    #[arg(long, conflicts_with = "ml_kem")]
-    ml_kem_fragmented: bool,
 }
 
 impl Transport {
-    fn transport_mode(&self) -> TransportMode {
-        #[cfg(feature = "ml-kem")]
-        if self.ml_kem_fragmented {
-            return TransportMode::FragmentedHybrid;
-        }
+    fn protocol(&self) -> HandshakeProtocol {
         #[cfg(feature = "ml-kem")]
         if self.ml_kem {
-            return TransportMode::Native(HandshakeProtocol::TailscaleHybrid);
+            return HandshakeProtocol::TailscaleHybrid;
         }
-        TransportMode::Native(HandshakeProtocol::WireGuard)
+        HandshakeProtocol::WireGuard
     }
 
     fn connect(&self, dir: &Path, addr: SocketAddr) -> Result<Link> {
@@ -364,12 +356,12 @@ impl Transport {
         } else {
             "[::]:0"
         })?;
-        Link::new_with_mode(
+        Link::new_with_protocol(
             socket,
             Some(addr),
             keys::secret(dir)?,
             keys::peer(dir)?,
-            self.transport_mode(),
+            self.protocol(),
         )
     }
 }
@@ -430,7 +422,7 @@ fn main() -> Result<()> {
             client::ping(
                 transport.connect(&dir()?, addr)?,
                 addr,
-                transport.transport_mode(),
+                transport.protocol(),
             )
         }
         Some(Command::Serve { args }) => {
@@ -454,29 +446,14 @@ mod tests {
     fn handshake_selection() {
         let cli = Cli::try_parse_from(["sg", "host"]).unwrap();
         assert_eq!(
-            cli.login.destination.transport.transport_mode(),
-            TransportMode::Native(HandshakeProtocol::WireGuard)
-        );
-        assert!(Cli::try_parse_from(["sg", "--ml-kem", "--ml-kem-fragmented", "host"]).is_err());
-        #[cfg(feature = "ml-kem")]
-        assert_eq!(
-            Cli::try_parse_from(["sg", "--ml-kem-fragmented", "host"])
-                .unwrap()
-                .login
-                .destination
-                .transport
-                .transport_mode(),
-            TransportMode::FragmentedHybrid
+            cli.login.destination.transport.protocol(),
+            HandshakeProtocol::WireGuard
         );
         for args in [
             &["sg", "--ml-kem", "host"][..],
             &["sg", "ping", "--ml-kem", "host"],
             &["sg", "sessions", "--ml-kem", "host"],
             &["sg", "jobs", "--ml-kem", "host", "prepare"],
-            &["sg", "--ml-kem-fragmented", "host", "--", "true"],
-            &["sg", "ping", "--ml-kem-fragmented", "host"],
-            &["sg", "sessions", "--ml-kem-fragmented", "host"],
-            &["sg", "jobs", "--ml-kem-fragmented", "host", "prepare"],
         ] {
             assert_eq!(
                 Cli::try_parse_from(args).is_ok(),

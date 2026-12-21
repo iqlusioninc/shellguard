@@ -64,8 +64,9 @@ has 96 bytes. Replace 20 with the [maximum message length](PROTOCOL.md#wire-form
 of 1,100 and the same arithmetic gives 1,184 bytes of UDP payload, or
 1,232 with the last row included. Handshakes have their own sizes.
 The [experimental hybrid initiation](../README.md#experimental-hybrid-key-exchange)
-occupies 1,348 bytes. With [ShellGuard framing](PROTOCOL.md#fragmented-hybrid-initiations)
-each half travels with a 21-byte header. Then the largest packet is
+occupies 1,348 bytes before [ShellGuard framing](PROTOCOL.md#fragmented-hybrid-initiations).
+Each half travels with a 21-byte header, giving two 695-byte UDP
+payloads. The largest packet is
 the response, 1,196 + 48 = 1,244 bytes. Extra tunnels also have overhead.
 
 Why put a second IP packet inside? WireGuard carries IP traffic.

@@ -885,18 +885,17 @@ Neither peer negotiates a mode or falls back to another handshake.
 
 The [binding](#transport) is the final Noise hash of the selected
 handshake. In hybrid mode this includes the encrypted ephemeral ML-KEM-768
-encapsulation key and ciphertext. The initiation and response occupy
-1,348 and 1,196 UDP payload bytes respectively. Data packet limits, login
-transcripts, and handover rules are unchanged. Device authentication and
-protection of the initiator's static identity still depend on X25519.
+encapsulation key and ciphertext. Data packet limits, login transcripts,
+and handover rules are unchanged. Device authentication and protection
+of the initiator's static identity still depend on X25519.
 
 ### Fragmented hybrid initiations
 
-This optional UDP envelope is private to ShellGuard. Select it before
-connecting, independently of the network route. A native hybrid peer
-sends the 1,348-byte initiation directly. A framed peer MUST send and
-accept initiations only in the form below. This applies in both directions
-to initial exchange, cookie retries, rekeys and tunnel recreation.
+ShellGuard hybrid peers MUST send and accept initiations only in the
+two-datagram form below. This applies in both directions to the initial
+exchange, cookie retries, rekeys and tunnel recreation. There is no
+negotiation or fallback to a single 1,348-byte UDP payload. The envelope
+is specific to ShellGuard and leaves the handshake bytes intact.
 Responses (1,196 bytes), cookies (64), keepalives (32) and application
 data (at most 1,184) retain their original UDP representation.
 

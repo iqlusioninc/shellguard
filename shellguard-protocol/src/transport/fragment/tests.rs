@@ -1,4 +1,4 @@
-use super::super::{Peer, TransportMode};
+use super::super::Peer;
 use super::*;
 use zeroize::Zeroizing;
 
@@ -115,17 +115,17 @@ fn endpoint_id_deadline_and_global_capacity_are_independent() {
     assert_eq!(rx.receive(addr(1000), &last, t + LIFETIME), Some(&init[..]));
 }
 
-fn peer(client: bool, mode: TransportMode) -> Peer {
+fn peer(client: bool) -> Peer {
     let (local, remote) = if client { (1, 2) } else { (2, 1) };
     let key = |i| Zeroizing::new([i; 32]);
     let public = sanstun::PublicKey::from(&sanstun::StaticSecret::from(key(remote)));
-    Peer::new_with_mode(
+    Peer::new_with_protocol(
         client.then(|| addr(2)),
         key(local),
         public.to_bytes(),
         key(local + 2),
         now(),
-        mode,
+        HandshakeProtocol::TailscaleHybrid,
     )
     .unwrap()
 }
@@ -158,18 +158,20 @@ fn receive(server: &mut Peer, src: SocketAddr, bytes: &[u8]) -> Vec<Vec<u8>> {
 
 #[test]
 fn framing_never_substitutes_for_handshake_authentication() {
-    let fragmented = TransportMode::FragmentedHybrid;
-    let native = TransportMode::Native(HandshakeProtocol::TailscaleHybrid);
-    let raw = start(&mut peer(true, native)).remove(0);
-    let pair = start(&mut peer(true, fragmented));
+    // Bypass only ShellGuard's framing on a second deterministic pair.
+    // Compare both directions with iq-sanstun's native wire format.
+    let raw = peer(true)
+        .tunnel
+        .initiate_handshake(now())
+        .unwrap()
+        .to_vec();
+    let pair = start(&mut peer(true));
+    assert_eq!(raw.len(), 1348);
     assert_eq!(pair, frames(&raw));
-    assert_eq!(fragmented.max_datagram(), 1196);
-    assert_eq!(native.max_datagram(), 1348);
-    let mut server = peer(false, fragmented);
-    let mut normal = peer(false, native);
+    let mut server = peer(false);
     assert!(receive(&mut server, addr(1), &raw).is_empty());
+    assert!(server.fragments.as_ref().unwrap().pending.is_empty());
     for part in &pair {
-        assert!(receive(&mut normal, addr(1), part).is_empty());
         assert!(receive(&mut server, addr(0), part).is_empty());
     }
     // Corrupt the original handshake and recompute a consistent public ID.
@@ -178,7 +180,7 @@ fn framing_never_substitutes_for_handshake_authentication() {
     for part in frames(&corrupt) {
         assert!(receive(&mut server, addr(1), &part).is_empty());
     }
-    assert!(server.endpoint.is_none() && normal.endpoint.is_none());
+    assert!(server.endpoint.is_none());
     assert!(receive(&mut server, addr(1), &pair[1]).is_empty());
     assert_eq!(server.deadline(), Some(now() + LIFETIME));
     server
@@ -192,8 +194,17 @@ fn framing_never_substitutes_for_handshake_authentication() {
     let reply = receive(&mut server, addr(1), &pair[1]);
     assert_eq!(reply.len(), 1);
     assert_eq!(reply[0].len(), 1196);
-    // Identical native handshakes, including MACs and sender index.
-    assert_eq!(reply, receive(&mut normal, addr(1), &raw));
+    let mut native = peer(false);
+    let sanstun::Received::Message(sanstun::ReceivedMessage::HandshakeInitiation(init)) =
+        native.interface.receive(addr(1), &raw, server.now).unwrap()
+    else {
+        panic!("expected native hybrid initiation");
+    };
+    let expected = native
+        .tunnel
+        .handle_handshake_initiation(init, server.now)
+        .unwrap();
+    assert_eq!(reply[0], &*expected);
     for part in &pair {
         assert!(receive(&mut server, addr(3), part).is_empty());
     }
@@ -202,8 +213,8 @@ fn framing_never_substitutes_for_handshake_authentication() {
 
 #[test]
 fn only_a_complete_pair_can_get_a_cookie_and_the_retry_stays_fragmented() {
-    let mut client = peer(true, TransportMode::FragmentedHybrid);
-    let mut server = peer(false, TransportMode::FragmentedHybrid);
+    let mut client = peer(true);
+    let mut server = peer(false);
     server.interface = server.interface.with_handshake_limit(0);
     let original = start(&mut client);
     assert!(receive(&mut server, addr(1), &original[0]).is_empty());
@@ -237,8 +248,8 @@ fn only_a_complete_pair_can_get_a_cookie_and_the_retry_stays_fragmented() {
 
 #[test]
 fn a_listener_can_initiate_a_framed_rekey_after_silence() -> Result<()> {
-    let mut client = peer(true, TransportMode::FragmentedHybrid);
-    let mut server = peer(false, TransportMode::FragmentedHybrid);
+    let mut client = peer(true);
+    let mut server = peer(false);
     let parts = start(&mut client);
     assert!(receive(&mut server, addr(1), &parts[0]).is_empty());
     let reply = receive(&mut server, addr(1), &parts[1]);

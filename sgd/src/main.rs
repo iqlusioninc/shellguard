@@ -61,7 +61,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use nix::unistd::Uid;
 use shellguard_protocol::{
-    HandshakeProtocol, Link, TransportMode, account,
+    Link, account,
     auth::{Authority, Owner},
     config_dir, keys,
 };
@@ -73,14 +73,10 @@ struct Cli {
     /// Directory containing local keys and the peer pin [default: ~/.config/shellguard].
     #[arg(long, global = true, env = "SHELLGUARD_DIR", value_name = "DIR")]
     config_dir: Option<PathBuf>,
-    /// Require the experimental X25519 + ML-KEM-768 handshake on both ends.
+    /// Require X25519 + ML-KEM-768 with ShellGuard framing on both ends.
     #[cfg(feature = "ml-kem")]
     #[arg(long)]
     ml_kem: bool,
-    /// Require hybrid key exchange with two-piece ShellGuard initiations on both ends.
-    #[cfg(feature = "ml-kem")]
-    #[arg(long, conflicts_with = "ml_kem")]
-    ml_kem_fragmented: bool,
     /// Run the opt-in jobs experiment for one operation instead of ordinary logins.
     #[arg(long)]
     jobs: bool,
@@ -118,16 +114,14 @@ struct Cli {
 impl Cli {
     /// Select one transport before reading any network data. Compiling in
     /// the hybrid handshake still leaves the ordinary handshake as default.
-    fn transport_mode(&self) -> TransportMode {
-        #[cfg(feature = "ml-kem")]
-        if self.ml_kem_fragmented {
-            return TransportMode::FragmentedHybrid;
-        }
+    fn protocol(&self) -> shellguard_protocol::HandshakeProtocol {
+        use shellguard_protocol::HandshakeProtocol;
+
         #[cfg(feature = "ml-kem")]
         if self.ml_kem {
-            return TransportMode::Native(HandshakeProtocol::TailscaleHybrid);
+            return HandshakeProtocol::TailscaleHybrid;
         }
-        TransportMode::Native(HandshakeProtocol::WireGuard)
+        HandshakeProtocol::WireGuard
     }
 }
 
@@ -335,7 +329,7 @@ fn main() -> Result<()> {
         return slot::run(listener, *tty_gid, cli.no_new_privs);
     }
 
-    let transport = cli.transport_mode();
+    let protocol = cli.protocol();
     let dir = config_dir(cli.config_dir)?;
     if matches!(cli.command, Some(Command::Init)) {
         return keys::init(&dir);
@@ -384,12 +378,12 @@ fn main() -> Result<()> {
     let authority = Authority::load(&cli.user_ca.unwrap_or_else(|| dir.join("user_ca.pub")))?;
     let socket = UdpSocket::bind(cli.listen).with_context(|| format!("bind {}", cli.listen))?;
     let bound = socket.local_addr()?;
-    let link = Link::new_with_mode(
+    let link = Link::new_with_protocol(
         socket,
         None,
         keys::secret(&dir)?,
         keys::peer(&dir)?,
-        transport,
+        protocol,
     )?;
 
     #[cfg(target_os = "linux")]
@@ -404,27 +398,18 @@ fn main() -> Result<()> {
 
 #[test]
 fn handshake_selection() {
+    use shellguard_protocol::HandshakeProtocol;
+
     let cli = Cli::try_parse_from(["sgd"]).unwrap();
-    assert_eq!(
-        cli.transport_mode(),
-        TransportMode::Native(HandshakeProtocol::WireGuard)
-    );
-    assert!(Cli::try_parse_from(["sgd", "--ml-kem", "--ml-kem-fragmented"]).is_err());
+    assert_eq!(cli.protocol(), HandshakeProtocol::WireGuard);
     let hybrid = Cli::try_parse_from(["sgd", "--ml-kem"]);
-    let fragmented = Cli::try_parse_from(["sgd", "--ml-kem-fragmented"]);
     #[cfg(feature = "ml-kem")]
-    {
-        assert_eq!(
-            hybrid.unwrap().transport_mode(),
-            TransportMode::Native(HandshakeProtocol::TailscaleHybrid)
-        );
-        assert_eq!(
-            fragmented.unwrap().transport_mode(),
-            TransportMode::FragmentedHybrid
-        );
-    }
+    assert_eq!(
+        hybrid.unwrap().protocol(),
+        HandshakeProtocol::TailscaleHybrid
+    );
     #[cfg(not(feature = "ml-kem"))]
-    assert!(hybrid.is_err() && fragmented.is_err());
+    assert!(hybrid.is_err());
 }
 
 #[cfg(all(test, target_os = "linux"))]
