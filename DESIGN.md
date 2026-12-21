@@ -14,6 +14,7 @@ isolation changes remain proposals.
 | Should the MVP use signatures or a MAC? | [Comparing handover proofs](#comparing-handover-proofs) |
 | Who owns each key, process, and terminal? | [Proposed privilege separation](#future-work-on-privilege-separation) |
 | How can one host serve multiple accounts with OpenSSH policy? | [Fixed-UID services and authorization](PRIVSEP.md) |
+| How can I find out whether a request ran without starting it again? | [Jobs, authority, and recovery (draft)](JOBS.md) |
 | Which guarantees still need tests? | [Verification priorities](#verification-priorities) |
 
 ## Security goal and deployment
