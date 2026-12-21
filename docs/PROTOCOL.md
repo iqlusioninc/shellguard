@@ -890,6 +890,57 @@ encapsulation key and ciphertext. The initiation and response occupy
 transcripts, and handover rules are unchanged. Device authentication and
 protection of the initiator's static identity still depend on X25519.
 
+### Fragmented hybrid initiations
+
+This optional UDP envelope is private to ShellGuard. Select it before
+connecting, independently of the network route. A native hybrid peer
+sends the 1,348-byte initiation directly. A framed peer MUST send and
+accept initiations only in the form below. This applies in both directions
+to initial exchange, cookie retries, rekeys and tunnel recreation.
+Responses (1,196 bytes), cookies (64), keepalives (32) and application
+data (at most 1,184) retain their original UDP representation.
+
+Let `I` be the complete 1,348-byte hybrid initiation produced by the
+transport, including both MACs and the original little-endian type
+`0x00000001` or `0x80000001`. Define `id` as the first 16 bytes of the
+32-byte unkeyed BLAKE2s-256 digest of `I`. Send exactly two UDP datagrams,
+one per index. Offsets below are zero-based with an exclusive upper end.
+
+| Bytes | Value |
+| --- | --- |
+| 0..4 | ASCII `SGF1` |
+| 4 | One byte, index `i` equal to 0 or 1 |
+| 5..21 | The same public `id` in both datagrams |
+| 21..695 | `I[674*i .. 674*(i+1)]` |
+
+Reject any other frame length or index and any head with a different
+inner type. Discard source port zero. Match on the complete UDP source
+address, port and ID. Either index may arrive first. Keep at most four
+pending halves per peer. Expire each at two seconds from first receipt,
+clear them on tunnel recreation and evict the oldest on overflow. Ignore
+a second copy of an index, even a conflicting one, without refreshing the
+deadline. On receiving the other index, consume the entry before further
+processing. Join in index order, check the public ID and submit the exact
+original packet to the ordinary hybrid receiver with that source address.
+There are no per-piece ACKs, errors or retries. Loss relies on the existing
+whole-handshake timer. A new attempt carries its own ID.
+
+Anyone can compute the ID, reframe a packet, or disrupt delivery. The
+envelope provides no evidence of identity or return reachability and is
+outside the Noise transcript. No partial packet can trigger a cookie,
+change the endpoint or move an attachment. Complete packets undergo the
+ordinary cookie, peer, handshake and replay checks. Only an authenticated
+handshake or accepted transport packet can establish a route. Application
+authority and the V0.1 wire marker remain unchanged.
+
+**Framing vectors.** For a synthetic initiation, concatenate the four
+type bytes with 1,344 bytes whose byte at position `j` is `j mod 256`,
+starting at `j = 0`. The expected IDs are
+`336affc8a523a92965fdcb592d934f09` for the initial type and
+`5fce621315b23366a81e18d2f82bf6cd` for the retry type. These fixtures
+test the [envelope](../shellguard-protocol/src/transport/fragment/tests.rs)
+only. They cannot establish a session.
+
 ## Future work on post-quantum key exchange
 
 Suppose the server sends `Welcome` on binding `A` after a classical

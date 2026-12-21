@@ -24,7 +24,7 @@ use nix::{
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use shellguard_protocol::{
     HandshakeProtocol, Hash, Id, Link, LoginReply, Msg, Packet, Scope, SessionRequest, TestAction,
-    account,
+    TransportMode, account,
     auth::Identity,
     handover::{Claim, HandoverKey, Point, fragments},
     keys, parse,
@@ -199,17 +199,17 @@ impl Trace {
 #[derive(Clone, Copy)]
 struct Target {
     addr: SocketAddr,
-    protocol: HandshakeProtocol,
+    mode: TransportMode,
 }
 
 fn connect(target: Target) -> Result<Link> {
     let dir = Path::new(".");
-    Link::new_with_protocol(
+    Link::new_with_mode(
         UdpSocket::bind(LOCAL)?,
         Some(target.addr),
         keys::secret(dir)?,
         keys::peer(dir)?,
-        target.protocol,
+        target.mode,
     )
 }
 
@@ -637,13 +637,15 @@ fn main() -> Result<()> {
             .into_iter()
             .find(|c| format!("{c:?}") == name)
             .context("unknown case")?;
-        let protocol = match args.next().as_deref() {
-            None => HandshakeProtocol::WireGuard,
+        let mode = match args.next().as_deref() {
+            None => TransportMode::Native(HandshakeProtocol::WireGuard),
             #[cfg(feature = "ml-kem")]
-            Some("--ml-kem") => HandshakeProtocol::TailscaleHybrid,
+            Some("--ml-kem") => TransportMode::Native(HandshakeProtocol::TailscaleHybrid),
+            #[cfg(feature = "ml-kem")]
+            Some("--ml-kem-fragmented") => TransportMode::FragmentedHybrid,
             _ => anyhow::bail!("unknown client handshake"),
         };
-        return interactive(Target { addr, protocol }, case);
+        return interactive(Target { addr, mode }, case);
     }
     if Uid::effective().is_root() {
         eprintln!("interactive rekey tests require a non-root user");
@@ -653,6 +655,8 @@ fn main() -> Result<()> {
         ("WireGuard", &[][..]),
         #[cfg(feature = "ml-kem")]
         ("hybrid", &["--ml-kem"][..]),
+        #[cfg(feature = "ml-kem")]
+        ("fragmented", &["--ml-kem-fragmented"][..]),
     ] {
         for case in cases {
             exercise(case, flags).with_context(|| format!("{mode} {case:?}"))?;

@@ -50,6 +50,14 @@ every build.
   `MAX_DATAGRAM + 1` bytes and drop oversized packets. The application
   payload limit stays unchanged.
 
+For a 1,280-byte path, both endpoints can pass
+`TransportMode::FragmentedHybrid` to [`Peer::new_with_mode`] or
+`Link::new_with_mode` with the `ml-kem` feature. Queue each callback as
+a separate UDP datagram. An initiation produces two callbacks. The
+largest UDP payload in this mode is 1,196 bytes. Size a mode-specific
+buffer with [`TransportMode::max_datagram`]. The receiver retains at
+most four incomplete initiations for up to two seconds each.
+
 ## Driving WireGuard
 
 Use [`Peer`] for a single paired device. Supply static keys, an independent

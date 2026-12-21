@@ -42,9 +42,13 @@ impl Pair {
         self.start_with(Command::new(support::server()))
     }
 
-    fn start_with(&self, mut program: Command) -> Result<(Process, String)> {
+    fn start_with(&self, program: Command) -> Result<(Process, String)> {
+        self.start_at(program, LOCAL)
+    }
+
+    fn start_at(&self, mut program: Command, listen: &str) -> Result<(Process, String)> {
         let mut daemon = program
-            .args(["--config-dir", ".", "--listen", LOCAL])
+            .args(["--config-dir", ".", "--listen", listen])
             .env_clear()
             .env("HOME", &self.server)
             .env("PRIVATE", "hidden")
@@ -81,6 +85,10 @@ impl Pair {
         Ok(self.client(&addr).args(args).output()?)
     }
 }
+
+#[cfg(feature = "ml-kem")]
+#[path = "fragmented.rs"]
+mod fragmented;
 
 #[cfg(feature = "ml-kem")]
 #[test]
