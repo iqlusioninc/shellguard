@@ -13,6 +13,7 @@ repository = "https://github.com/iqlusioninc/shellguard"
 
 [features]
 default = ["terminal"]
+ml-kem = ["shellguard-protocol/ml-kem"]
 terminal = ["shellguard-protocol/terminal"]
 
 [dependencies]

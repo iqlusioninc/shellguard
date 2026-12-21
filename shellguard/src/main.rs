@@ -20,8 +20,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use shellguard_protocol::{
-    Link, PORT, Selector, SessionName, SessionRequest, account, auth::Identity, config_dir, keys,
-    pipe,
+    HandshakeProtocol, Link, PORT, Selector, SessionName, SessionRequest, account, auth::Identity,
+    config_dir, keys, pipe,
 };
 
 /// ShellGuard, interactive terminals and piped commands over WireGuard.
@@ -78,6 +78,8 @@ struct Login {
 
 #[derive(Args, Default, PartialEq)]
 struct Destination {
+    #[command(flatten)]
+    transport: Transport,
     /// Paired ShellGuard host and optional Unix account.
     #[arg(value_name = "[USER@]HOST[:PORT]", required = true)]
     target: Option<String>,
@@ -201,7 +203,7 @@ impl Destination {
             path.into()
         });
         let identity = Identity::load(&key, &cert)?;
-        Ok((connect(dir, addr)?, user, identity))
+        Ok((self.transport.connect(dir, addr)?, user, identity))
     }
 }
 
@@ -222,6 +224,8 @@ enum Command {
     Status,
     /// Check the encrypted route to the pinned peer without opening a shell.
     Ping {
+        #[command(flatten)]
+        transport: Transport,
         #[arg(value_name = "HOST[:PORT]")]
         host: String,
     },
@@ -262,13 +266,37 @@ fn resolve(host: &str, port: Option<u16>) -> Result<SocketAddr> {
     Ok(addr)
 }
 
-fn connect(dir: &Path, addr: SocketAddr) -> Result<Link> {
-    let socket = UdpSocket::bind(if addr.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })?;
-    Link::new(socket, Some(addr), keys::secret(dir)?, keys::peer(dir)?)
+#[derive(Args, Default, PartialEq)]
+struct Transport {
+    /// Require the experimental X25519 + ML-KEM-768 handshake on both ends.
+    #[cfg(feature = "ml-kem")]
+    #[arg(long)]
+    ml_kem: bool,
+}
+
+impl Transport {
+    fn protocol(&self) -> HandshakeProtocol {
+        #[cfg(feature = "ml-kem")]
+        if self.ml_kem {
+            return HandshakeProtocol::TailscaleHybrid;
+        }
+        HandshakeProtocol::WireGuard
+    }
+
+    fn connect(&self, dir: &Path, addr: SocketAddr) -> Result<Link> {
+        let socket = UdpSocket::bind(if addr.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        })?;
+        Link::new_with_protocol(
+            socket,
+            Some(addr),
+            keys::secret(dir)?,
+            keys::peer(dir)?,
+            self.protocol(),
+        )
+    }
 }
 
 impl Cli {
@@ -311,9 +339,9 @@ fn main() -> Result<()> {
         Some(Command::Genkey { output }) => keys::genkey(output.as_deref()),
         Some(Command::Pubkey) => keys::pubkey(),
         Some(Command::Status) => keys::show(&dir()?),
-        Some(Command::Ping { host }) => {
+        Some(Command::Ping { host, transport }) => {
             let addr = resolve(&host, None)?;
-            client::ping(connect(&dir()?, addr)?, addr)
+            client::ping(transport.connect(&dir()?, addr)?, addr)
         }
         Some(Command::Serve { args }) => {
             let daemon = env::current_exe()?.with_file_name("sgd");
@@ -331,6 +359,27 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    #[test]
+    fn handshake_selection() {
+        let cli = Cli::try_parse_from(["sg", "host"]).unwrap();
+        assert_eq!(
+            cli.login.destination.transport.protocol(),
+            HandshakeProtocol::WireGuard
+        );
+        for args in [
+            &["sg", "--ml-kem", "host"][..],
+            &["sg", "ping", "--ml-kem", "host"],
+            &["sg", "sessions", "--ml-kem", "host"],
+            &["sg", "jobs", "--ml-kem", "host", "prepare"],
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(args).is_ok(),
+                cfg!(feature = "ml-kem"),
+                "{args:?}"
+            );
+        }
+    }
 
     #[test]
     fn client_options() {

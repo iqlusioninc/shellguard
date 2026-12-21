@@ -580,15 +580,16 @@ dependencies = [
 
 [[package]]
 name = "iq-sanstun"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bbc5219a93d810b3803837f506692283da8e64c33d248493dfdf629eceace83"
+checksum = "5344991bf65fa9aa412429bd13def45066e31e18b17453020ba45a11c435b59d"
 dependencies = [
  "blake2",
  "chacha20",
  "chacha20poly1305",
  "hmac",
  "jiff",
+ "ml-kem",
  "rand",
  "subtle",
  "tracing",
@@ -651,6 +652,17 @@ checksum = "28996985e93b439ec41d932c04b414f8cdfacc0d6b7e98814eee1fe68f1eceb8"
 dependencies = [
  "cfg-if",
  "cpufeatures",
+ "hybrid-array",
+]
+
+[[package]]
+name = "kem"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "01737161ba802849cfd486b5bd209d38ba4943494c249a8126005170c7621edd"
+dependencies = [
+ "crypto-common",
+ "rand_core",
 ]
 
 [[package]]
@@ -711,6 +723,24 @@ dependencies = [
  "pkcs8",
  "shake",
  "signature",
+ "zeroize",
+]
+
+[[package]]
+name = "ml-kem"
+version = "0.3.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9925a4d0a6f32ee14147ecbc92a268e7caf4d763225c7c71241d2bae0ac61d4c"
+dependencies = [
+ "cpufeatures",
+ "hybrid-array",
+ "keccak",
+ "kem",
+ "module-lattice",
+ "pkcs8",
+ "rand_core",
+ "sha3",
+ "shake",
  "zeroize",
 ]
 
@@ -1103,6 +1133,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest",
+ "keccak",
+ "sponge-cursor",
 ]
 
 [[package]]

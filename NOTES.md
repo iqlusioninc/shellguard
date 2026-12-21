@@ -62,12 +62,13 @@ destinations, quotas, and relay lifetime. No relay service ships here.
 
 Use WireGuard as implemented by [iq-sanstun](https://crates.io/crates/iq-sanstun).
 The application needs encrypted datagrams and a channel binding without
-installing a TUN interface. The one upstream change we needed was access to
+installing a TUN interface. The first upstream change we needed was access to
 the handshake hash on the actual transport batch. The
 [handshake-hash change](https://github.com/iqlusioninc/sanstun/pull/1)
 lets us keep the ShellGuard login format out of the transport library.
-Switch back to upstream `sanstun` once it exposes the handshake hash
-for each batch.
+The optional `ml-kem` feature also uses the fork's hybrid handshake.
+Select it per peer so that Cargo feature unification cannot silently
+change the handshake of another application using the same library.
 
 Why use the Noise handshake hash? Both peers already have this transcript
 hash. Use that hash inside a domain-separated SSHSIG with a fresh challenge

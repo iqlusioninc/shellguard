@@ -19,10 +19,10 @@ use std::{
 use anyhow::{Context, Result, ensure};
 #[cfg(feature = "std")]
 use rand::{TryRng, rngs::SysRng};
-pub use sanstun::Timestamp;
 use sanstun::{
     Committed, Event, Interface, PublicKey, Received, ReceivedMessage, Tunnel, TunnelConfig,
 };
+pub use sanstun::{HandshakeProtocol, Timestamp};
 use zeroize::Zeroizing;
 
 use crate::{Delivery, MAX_PAYLOAD, Msg};
@@ -31,7 +31,20 @@ const HEADER: usize = 40;
 
 /// WireGuard section 5.4.6 pads to a multiple of 16, then adds a 16-byte header
 /// and 16-byte tag. Including UDP and IPv6 this fits the 1280-byte minimum MTU.
-pub const MAX_DATAGRAM: usize = (HEADER + MAX_PAYLOAD).next_multiple_of(16) + 32;
+const MAX_DATA: usize = (HEADER + MAX_PAYLOAD).next_multiple_of(16) + 32;
+
+/// Largest UDP payload, including handshakes. The hybrid initiation is
+/// larger than both its response and a full ShellGuard data packet.
+pub const MAX_DATAGRAM: usize = {
+    #[cfg(feature = "ml-kem")]
+    {
+        HandshakeProtocol::TailscaleHybrid.initiation_size()
+    }
+    #[cfg(not(feature = "ml-kem"))]
+    {
+        MAX_DATA
+    }
+};
 
 /// An inbound plaintext can contain an attachment key. Keep it out of Debug,
 /// and wipe the owned buffer when the handler finishes, even on early returns.
@@ -90,12 +103,38 @@ impl Peer {
         seed: Zeroizing<[u8; 32]>,
         now: Timestamp,
     ) -> Result<Self> {
+        Self::new_with_protocol(
+            remote,
+            secret,
+            peer,
+            seed,
+            now,
+            HandshakeProtocol::WireGuard,
+        )
+    }
+
+    /// Like [`Peer::new`], but require this handshake on every connection
+    /// and rekey. Both peers must agree before connecting.
+    pub fn new_with_protocol(
+        remote: Option<SocketAddr>,
+        secret: Zeroizing<[u8; 32]>,
+        peer: [u8; 32],
+        seed: Zeroizing<[u8; 32]>,
+        now: Timestamp,
+        protocol: HandshakeProtocol,
+    ) -> Result<Self> {
+        // A different dependency can enable additional sanstun features.
+        ensure!(
+            protocol.initiation_size() <= MAX_DATAGRAM && protocol.response_size() <= MAX_DATAGRAM,
+            "handshake exceeds this build's datagram limit"
+        );
         let mut interface = Interface::new(seed, now)
             .with_static_private(secret.into())
             .with_rate_limit_sources(64);
         let peer = PublicKey::from(peer);
         ensure!(peer != interface.static_public(), "peer key is our own key");
-        let tunnel = interface.new_tunnel(peer, TunnelConfig::default(), now)?;
+        let config = TunnelConfig::default().with_handshake_protocol(protocol);
+        let tunnel = interface.new_tunnel(peer, config, now)?;
         Ok(Self {
             #[cfg(feature = "test-driver")]
             driver: None,
@@ -165,9 +204,9 @@ impl Peer {
                 Event::ConnectionExpired => {
                     // Keep the interface's handshake replay state across outages.
                     let peer = self.tunnel.remote_static_public();
-                    self.tunnel =
-                        self.interface
-                            .new_tunnel(peer, TunnelConfig::default(), self.now)?;
+                    let config = TunnelConfig::default()
+                        .with_handshake_protocol(self.tunnel.handshake_protocol());
+                    self.tunnel = self.interface.new_tunnel(peer, config, self.now)?;
                     self.connect(&mut emit)?;
                 }
             }
@@ -183,7 +222,7 @@ impl Peer {
     }
 
     /// Inspect the current local channel. Every send must still check its own batch.
-    /// `iq-sanstun` 0.2.0 updates send timers here even when it reserves no counter.
+    /// `iq-sanstun` updates send timers here even when it reserves no counter.
     pub fn sending_binding(&mut self) -> Option<[u8; 32]> {
         self.tunnel
             .begin_encapsulate(self.now)
@@ -236,7 +275,7 @@ impl Peer {
         ip[..HEADER].copy_from_slice(&header(self.client, bytes.len() as u16));
         ip[HEADER..].copy_from_slice(bytes);
 
-        let mut buf = [0; MAX_DATAGRAM];
+        let mut buf = [0; MAX_DATA];
         let packet = batch
             .finish(NonZeroUsize::MIN)?
             .encrypt([(&*ip, buf.as_mut_slice())])
@@ -286,10 +325,13 @@ impl Peer {
                 return Ok(None);
             }
             ReceivedMessage::TransportData(data) => {
+                if packet.len() > MAX_DATA {
+                    return Ok(None);
+                }
                 let Ok(batch) = self.tunnel.begin_decapsulate(data, self.now) else {
                     return Ok(None);
                 };
-                let mut plain = Zeroizing::new([0; MAX_DATAGRAM]);
+                let mut plain = Zeroizing::new([0; MAX_DATA]);
                 let decrypted = batch.finish().decrypt([(packet, plain.as_mut_slice())]);
                 let Ok(mut accepted) = self.tunnel.commit_decapsulate(decrypted, self.now) else {
                     return Ok(None);
@@ -337,6 +379,18 @@ impl Link {
         secret: Zeroizing<[u8; 32]>,
         peer: [u8; 32],
     ) -> Result<Self> {
+        Self::new_with_protocol(socket, remote, secret, peer, HandshakeProtocol::WireGuard)
+    }
+
+    /// Like [`Link::new`], but require an explicitly selected handshake.
+    /// The client attempts its first initiation before this call returns.
+    pub fn new_with_protocol(
+        socket: UdpSocket,
+        remote: Option<SocketAddr>,
+        secret: Zeroizing<[u8; 32]>,
+        peer: [u8; 32],
+        protocol: HandshakeProtocol,
+    ) -> Result<Self> {
         socket.set_nonblocking(true)?;
         let now = Timestamp::now();
         let mut seed = Zeroizing::new([0u8; 32]);
@@ -344,7 +398,7 @@ impl Link {
             .try_fill_bytes(&mut *seed)
             .context("could not seed WireGuard")?;
         let mut link = Self {
-            peer: Peer::new(remote, secret, peer, seed, now)?,
+            peer: Peer::new_with_protocol(remote, secret, peer, seed, now, protocol)?,
             socket,
             clock: Instant::now(),
         };
@@ -579,22 +633,28 @@ mod tests {
     }
 
     fn pair() -> Result<(Link, Link)> {
+        pair_with_protocol(HandshakeProtocol::WireGuard)
+    }
+
+    fn pair_with_protocol(protocol: HandshakeProtocol) -> Result<(Link, Link)> {
         let client = Zeroizing::new(rand::random::<[u8; 32]>());
         let server = Zeroizing::new(rand::random());
         let public = |key| PublicKey::from(&sanstun::StaticSecret::from(key)).to_bytes();
-        let mut listener = Link::new(
+        let mut listener = Link::new_with_protocol(
             UdpSocket::bind("127.0.0.1:0")?,
             None,
             server,
             public(client.clone()),
+            protocol,
         )?;
         let peer = listener.socket.local_addr()?;
         assert!(listener.send(b"early")?.is_none());
-        let dialer = Link::new(
+        let dialer = Link::new_with_protocol(
             UdpSocket::bind("127.0.0.1:0")?,
             Some(peer),
             client,
             listener.peer.interface.static_public().to_bytes(),
+            protocol,
         )?;
         Ok((dialer, listener))
     }
@@ -676,7 +736,14 @@ mod tests {
 
     #[test]
     fn delayed_packet_keeps_its_original_binding_across_rekey() -> Result<()> {
-        let (mut client, mut server) = pair()?;
+        check_rekey(HandshakeProtocol::WireGuard)?;
+        #[cfg(feature = "ml-kem")]
+        check_rekey(HandshakeProtocol::TailscaleHybrid)?;
+        Ok(())
+    }
+
+    fn check_rekey(protocol: HandshakeProtocol) -> Result<()> {
+        let (mut client, mut server) = pair_with_protocol(protocol)?;
         let hash = deliver(&mut client, &mut server, b"before")?;
 
         // Leave a packet queued on the old socket while negotiating new keys.
@@ -750,13 +817,22 @@ mod tests {
 
     #[test]
     fn loopback_expiry_creates_a_fresh_binding() -> Result<()> {
-        let (mut client, mut server) = pair()?;
+        check_expiry(HandshakeProtocol::WireGuard)?;
+        #[cfg(feature = "ml-kem")]
+        check_expiry(HandshakeProtocol::TailscaleHybrid)?;
+        Ok(())
+    }
+
+    fn check_expiry(protocol: HandshakeProtocol) -> Result<()> {
+        let (mut client, mut server) = pair_with_protocol(protocol)?;
         let hash = deliver(&mut client, &mut server, b"before")?;
         // Advance beyond WireGuard's longest inactivity deadline.
         for link in [&mut client, &mut server] {
             link.peer.now += Duration::from_secs(600);
         }
         assert_ne!(deliver(&mut client, &mut server, b"after")?, hash);
+        assert_eq!(client.peer.tunnel.handshake_protocol(), protocol);
+        assert_eq!(server.peer.tunnel.handshake_protocol(), protocol);
         assert_eq!(
             server.send_for(b"receipt", Some(hash))?,
             Delivery::BindingChanged
@@ -772,6 +848,29 @@ mod memory {
 
     #[test]
     fn exchange_without_sockets_or_a_system_clock() -> Result<()> {
+        assert_eq!(MAX_DATA, 1184);
+        assert_eq!(
+            MAX_DATAGRAM,
+            if cfg!(feature = "ml-kem") { 1348 } else { 1184 }
+        );
+        exchange(None, None, 148, 92)
+    }
+
+    #[cfg(feature = "ml-kem")]
+    #[test]
+    fn hybrid_requires_both_peers_to_opt_in() -> Result<()> {
+        let hybrid = Some(HandshakeProtocol::TailscaleHybrid);
+        exchange(hybrid, hybrid, 1348, 1196)?;
+        exchange(hybrid, None, 1348, 0)?;
+        exchange(None, hybrid, 148, 0)
+    }
+
+    fn exchange(
+        initiator: Option<HandshakeProtocol>,
+        responder: Option<HandshakeProtocol>,
+        init_len: usize,
+        reply_len: usize,
+    ) -> Result<()> {
         let now = Timestamp::from_second(1_800_000_000)?;
         let a = SocketAddr::from(([192, 0, 2, 1], 30000));
         let b = SocketAddr::from(([192, 0, 2, 2], crate::PORT));
@@ -779,8 +878,14 @@ mod memory {
         // independent random seeds and separately provisioned static keys.
         let key = |i| Zeroizing::new([i; 32]);
         let public = |i| PublicKey::from(&sanstun::StaticSecret::from(key(i))).to_bytes();
-        let mut client = Peer::new(Some(b), key(1), public(2), key(3), now)?;
-        let mut server = Peer::new(None, key(2), public(1), key(4), now)?;
+        let make = |remote, local, peer, seed, protocol| match protocol {
+            None => Peer::new(remote, key(local), public(peer), key(seed), now),
+            Some(mode) => {
+                Peer::new_with_protocol(remote, key(local), public(peer), key(seed), now, mode)
+            }
+        };
+        let mut client = make(Some(b), 1, 2, 3, initiator)?;
+        let mut server = make(None, 2, 1, 4, responder)?;
         let mut to_server = Vec::new();
         let mut to_client = Vec::new();
         client.connect(|packet, dst| {
@@ -789,11 +894,18 @@ mod memory {
             Ok(true)
         })?;
         assert!(client.deadline().is_some());
+        assert_eq!(to_server.len(), init_len);
         server.receive(a, &to_server, |packet, dst| {
             assert_eq!(dst, a);
             to_client.extend_from_slice(packet);
             Ok(true)
         })?;
+        assert_eq!(to_client.len(), reply_len);
+        if reply_len == 0 {
+            assert!(server.sending_binding().is_none());
+            assert!(client.sending_binding().is_none());
+            return Ok(());
+        }
         client.receive(b, &to_client, |_, _| Ok(true))?;
         client.tick(now, |_, _| Ok(true))?;
         to_server.clear();

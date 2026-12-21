@@ -13,6 +13,7 @@ repository = "https://github.com/iqlusioninc/shellguard"
 
 [features]
 default = ["std", "terminal"]
+ml-kem = ["sanstun/ml-kem"]
 std = ["anyhow/std", "dep:base64ct", "dep:ctutils", "dep:nix", "dep:rand", "sanstun/std", "dep:ssh-key"]
 terminal = []
 # Enabled by the client's dev-dependency for live loopback fault injection.

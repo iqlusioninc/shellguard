@@ -792,7 +792,7 @@ handshake hash are public context. Neither is a source of secret key
 material.
 
 Using ML-DSA for the user or issuer changes authentication only. The
-WireGuard exchange remains classical and protects both the handover key
+default WireGuard exchange remains classical and protects both the handover key
 and job traffic. See
 [future work on post-quantum key exchange](#future-work-on-post-quantum-key-exchange).
 
@@ -847,7 +847,7 @@ itself. Neither design constrains a supervisor that can bypass job policy.
 With delegation, decrypting a recorded `Welcome` would reveal no handover
 secret. This matters while the grant is live. Reading old traffic cannot
 revive a retired grant. Even with an ML-DSA delegate, job traffic would
-still depend on the classical WireGuard exchange for confidentiality.
+still depend on the selected transport for confidentiality.
 
 An opaque UDP relay works with either design. A trusted service can keep
 both MAC provisioning (including the plaintext welcome) and verification
@@ -871,6 +871,22 @@ The MVP listener holds the key itself.
 * Bound the size, reassembly time, and verification work of fragmented
   proofs. Test exact retries, reordered fragments, and lost confirmations
   against the same recovery scenarios as the MAC.
+
+## Experimental hybrid key exchange
+
+The reference implementation can run ShellGuard Protocol V0.1 over
+[Tailscale's hybrid handshake](https://github.com/tailscale/wireguard-go/blob/5d2f71d36889/device/noise-protocol.go).
+The experiment uses `Noise_IKhfs+psk2_25519+MLKEM768_ChaChaPoly_BLAKE2s`.
+Both peers MUST select the same handshake out of band before the first
+initiation and retain it across retries, rekeys, and tunnel recreation.
+Neither peer negotiates a mode or falls back to another handshake.
+
+The [binding](#transport) is the final Noise hash of the selected
+handshake. In hybrid mode this includes the encrypted ephemeral ML-KEM-768
+encapsulation key and ciphertext. The initiation and response occupy
+1,348 and 1,196 UDP payload bytes respectively. Data packet limits, login
+transcripts, and handover rules are unchanged. Device authentication and
+protection of the initiator's static identity still depend on X25519.
 
 ## Future work on post-quantum key exchange
 
@@ -916,7 +932,9 @@ Protecting recorded traffic and authenticating a live peer are separate
 goals. Even when both the user and issuer use ML-DSA, the client relies
 on WireGuard to authenticate the server. A future revision would need
 to specify which device keys to pin and what each handshake guarantees.
-V0.1 defines no post-quantum transport or negotiation.
+The [hybrid experiment](#experimental-hybrid-key-exchange) addresses
+recorded traffic. V0.1 defines no post-quantum device authentication
+or transport negotiation.
 
 * **Before login.** If a classical tunnel carries a separate key exchange,
   wait for a fresh WireGuard handshake that incorporates the resulting

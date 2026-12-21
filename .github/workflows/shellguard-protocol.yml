@@ -58,3 +58,5 @@ jobs:
             -p shellguard-protocol -p shellguard-client -p shellguard-server
           cargo check --locked --target thumbv7em-none-eabi --no-default-features --features terminal \
             -p shellguard-protocol -p shellguard-client -p shellguard-server
+          cargo check --locked --target thumbv7em-none-eabi --no-default-features --features ml-kem \
+            -p shellguard-protocol -p shellguard-client -p shellguard-server

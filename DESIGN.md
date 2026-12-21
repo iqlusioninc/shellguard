@@ -137,8 +137,10 @@ certificate options, and proof of possession before granting access.
 
 ML-DSA and composites apply to issuer and user signatures. Every login
 algorithm uses the same symmetric proof for subsequent handovers.
-The current tunnel uses classical WireGuard and a pinned server key. Classical
-logins remain available. Deployment policy should select the allowed issuer
+Both the default WireGuard tunnel and the experimental hybrid handshake
+authenticate the server with its pinned X25519 key. Hybrid key exchange
+changes how the peers establish traffic keys. Classical logins remain
+available. Deployment policy should select the allowed issuer
 and subject algorithms independently and describe the transport's guarantees
 separately.
 

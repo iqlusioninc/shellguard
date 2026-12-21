@@ -601,9 +601,37 @@ To choose an existing composite key and its adjacent `-cert.pub` file, run
 Every issuer and subject pair uses the same HMAC-BLAKE2s handover in
 this build. The listener holds the secret needed to produce and verify
 handover proofs. Protect its memory accordingly. Even when both SSH roles
-use ML-DSA, the classical WireGuard handshake provides no post-quantum
+use ML-DSA, the default WireGuard handshake provides no post-quantum
 confidentiality for terminal traffic or the initial exchange carrying the
 secret.
+
+## Experimental hybrid key exchange
+
+Build both binaries from the checkout with the optional `ml-kem` feature.
+Ordinary invocations still use standard WireGuard, even in an all-features
+build. To require [Tailscale's hybrid handshake](https://tailscale.com/blog/pqc-key-exchange),
+pass `--ml-kem` on **both** ends. With the [demo keys](#open-a-terminal-by-hand)
+and the previous listener stopped, run
+
+```sh
+cargo build --locked -p shellguard -p sgd --features ml-kem
+HOME="$demo/host" SHELL=/bin/sh "$sgd" --config-dir "$demo/host" --ml-kem &
+listener=$!
+"$sg" --config-dir "$demo/client" ping --ml-kem 127.0.0.1
+"$sg" --config-dir "$demo/client" --ml-kem -i "$demo/login/id_mldsa" 127.0.0.1
+wait "$listener"
+```
+
+Use the same option on each new connection, including `sg sessions --ml-kem`
+and `sg jobs --ml-kem`. A mismatch times out. There is no negotiation or
+fallback. The handshake adds ephemeral ML-KEM-768 to X25519 to protect
+recorded traffic. Device authentication still uses X25519. SSH certificate
+and user key choices are independent.
+
+The first UDP payload grows to 1,348 bytes. Without fragmentation, allow
+at least 1,376 bytes of IPv4 path MTU or 1,396 bytes for IPv6, plus any
+extra headers. Check the entire route, including any outer tunnel.
+ShellGuard has no DERP relay path. Data packets keep their usual size.
 
 ## Through a Tailscale bastion
 

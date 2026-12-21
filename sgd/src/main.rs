@@ -33,6 +33,10 @@ struct Cli {
     /// Directory containing local keys and the peer pin [default: ~/.config/shellguard].
     #[arg(long, global = true, env = "SHELLGUARD_DIR", value_name = "DIR")]
     config_dir: Option<PathBuf>,
+    /// Require the experimental X25519 + ML-KEM-768 handshake on both ends.
+    #[cfg(feature = "ml-kem")]
+    #[arg(long)]
+    ml_kem: bool,
     /// Run the opt-in jobs experiment for one operation instead of ordinary logins.
     #[arg(long)]
     jobs: bool,
@@ -65,6 +69,18 @@ struct Cli {
     no_new_privs: bool,
     #[command(subcommand)]
     command: Option<Command>,
+}
+
+impl Cli {
+    fn protocol(&self) -> shellguard_protocol::HandshakeProtocol {
+        use shellguard_protocol::HandshakeProtocol;
+
+        #[cfg(feature = "ml-kem")]
+        if self.ml_kem {
+            return HandshakeProtocol::TailscaleHybrid;
+        }
+        HandshakeProtocol::WireGuard
+    }
 }
 
 #[derive(Subcommand)]
@@ -251,6 +267,7 @@ fn main() -> Result<()> {
     if let Some(Command::SlotWorker { listener, tty_gid }) = &cli.command {
         return slot::run(listener, *tty_gid, cli.no_new_privs);
     }
+    let protocol = cli.protocol();
     let dir = config_dir(cli.config_dir)?;
     if matches!(cli.command, Some(Command::Init)) {
         return keys::init(&dir);
@@ -290,7 +307,13 @@ fn main() -> Result<()> {
     let authority = Authority::load(&cli.user_ca.unwrap_or_else(|| dir.join("user_ca.pub")))?;
     let socket = UdpSocket::bind(cli.listen).with_context(|| format!("bind {}", cli.listen))?;
     let bound = socket.local_addr()?;
-    let link = Link::new(socket, None, keys::secret(&dir)?, keys::peer(&dir)?)?;
+    let link = Link::new_with_protocol(
+        socket,
+        None,
+        keys::secret(&dir)?,
+        keys::peer(&dir)?,
+        protocol,
+    )?;
     #[cfg(target_os = "linux")]
     eprintln!(
         "Listening on {bound} for {user} (mode={mode}, job no_new_privs={})",
@@ -299,6 +322,22 @@ fn main() -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     eprintln!("Listening on {bound} for {user}");
     server::serve(link.into(), authority, &user, sessions)
+}
+
+#[test]
+fn handshake_selection() {
+    use shellguard_protocol::HandshakeProtocol;
+
+    let cli = Cli::try_parse_from(["sgd"]).unwrap();
+    assert_eq!(cli.protocol(), HandshakeProtocol::WireGuard);
+    let hybrid = Cli::try_parse_from(["sgd", "--ml-kem"]);
+    #[cfg(feature = "ml-kem")]
+    assert_eq!(
+        hybrid.unwrap().protocol(),
+        HandshakeProtocol::TailscaleHybrid
+    );
+    #[cfg(not(feature = "ml-kem"))]
+    assert!(hybrid.is_err());
 }
 
 #[cfg(all(test, target_os = "linux"))]

@@ -14,6 +14,9 @@ repository = "https://github.com/iqlusioninc/shellguard"
 name = "sgd"
 path = "src/main.rs"
 
+[features]
+ml-kem = ["shellguard-protocol/ml-kem"]
+
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }
 clap.workspace = true
