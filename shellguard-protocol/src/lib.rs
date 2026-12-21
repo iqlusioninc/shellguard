@@ -8,6 +8,7 @@ pub mod auth;
 #[cfg(feature = "terminal")]
 pub mod display;
 pub mod handover;
+pub mod jobs;
 #[cfg(feature = "std")]
 pub mod keys;
 pub mod pipe;

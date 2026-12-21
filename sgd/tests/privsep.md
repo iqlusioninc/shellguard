@@ -40,7 +40,8 @@ for u in a b; do groupadd "sglab-tty-$u"; done
 ```
 
 Check the driver's exit status and the final report that the first
-account resumed its shell. The test deliberately mismatches the
+account resumed its shell and that staged results survived worker teardown.
+The test deliberately mismatches the
 listener and worker policy in both directions, kills one listener and
 triggers a monitor watchdog failure.
 Systemd reports failures for these units. Start the driver with
@@ -128,6 +129,12 @@ sgd slot-worker --listener "$guard" --tty-gid "$gid"
 6. Stop the monitor and the worker group during a 50-second command.
    Require a manager watchdog failure and early cleanup while the
    listener remains healthy. Resume the first shell and read its variable.
+7. Run two fresh listeners with `--jobs` before `privsep`. Refuse the
+   default timeout and reuse the unclaimed operation for a short command.
+   Check an explicit launch failure on one listener and stop a running job
+   with unread output on the other. Wait for the original worker cgroup to
+   empty before repeating Start and recovering the result. Expect 127 for
+   the missing executable and 255 with the retained prefix for the stop.
 
 This fixture tests one manager configuration. It gives the client the
 disposable CA and uses service-owned test keys. Neither arrangement is

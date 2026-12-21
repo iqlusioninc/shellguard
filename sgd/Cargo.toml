@@ -26,6 +26,9 @@ signal-hook.workspace = true
 vt100.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+serde_json.workspace = true
+
 [lints]
 workspace = true
 

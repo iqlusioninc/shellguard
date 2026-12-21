@@ -363,6 +363,10 @@ impl Pair {
     }
 
     fn start(&self, enabled: bool, worker_enabled: bool) -> Result<Units> {
+        self.start_with(enabled, worker_enabled, &[])
+    }
+
+    fn start_with(&self, enabled: bool, worker_enabled: bool, flags: &[&str]) -> Result<Units> {
         let name = format!("sglab-{:016x}.service", u64::from_be_bytes(random()?));
         let slot = format!("sglab-worker-{name}");
         let timer = format!("sglab-timer-{name}");
@@ -370,22 +374,21 @@ impl Pair {
         let (server, clock) = channel()?;
         let (a, b) = channel()?;
         let mut listener = self.unit(&name, &self.guard, a, true);
-        listener.stdout(server).args([
-            SGD,
-            "--config-dir",
-            &self.keys,
-            "--listen",
-            &self.addr,
-            "privsep",
-            "--monitor",
-            &monitor_user,
-            "--login",
-            &self.login,
-            "--subject",
-            &self.subject,
-            "--tty-gid",
-            &self.gid,
-        ]);
+        listener
+            .stdout(server)
+            .args([SGD, "--config-dir", &self.keys, "--listen", &self.addr])
+            .args(flags)
+            .args([
+                "privsep",
+                "--monitor",
+                &monitor_user,
+                "--login",
+                &self.login,
+                "--subject",
+                &self.subject,
+                "--tty-gid",
+                &self.gid,
+            ]);
         if !enabled {
             listener.arg("--no-new-privs=false");
         }
@@ -632,6 +635,74 @@ impl Pair {
                 && String::from_utf8_lossy(&result.stderr).contains("error stream"),
             "{result:?}"
         );
+        Ok(())
+    }
+
+    // Keep the original worker cgroup open. Neither a Stop reply nor
+    // a final pipe status establishes that the manager removed its tasks.
+    fn staged(&self) -> Result<()> {
+        let client = || -> Result<Command> {
+            let mut cmd = self.client()?;
+            cmd.args(["jobs", &self.host]);
+            Ok(cmd)
+        };
+        let call = |args: &[&str]| -> Result<String> {
+            Ok(String::from_utf8(checked(client()?.args(args))?)?
+                .trim()
+                .to_owned())
+        };
+        for missing in [true, false] {
+            let mut units = self.start_with(true, true, &["--jobs"])?;
+            let slot = Slot::capture(units.slot.clone(), "--system")?;
+            let op = call(&["prepare"])?;
+            // The default budget exceeds this monitor's lifetime. The
+            // refused reservation must leave the operation and slot free.
+            let denied = client()?
+                .args(["submit", &op, "--job", "demo", "--", "/bin/true"])
+                .output()?;
+            check_denial(denied, "unavailable")?;
+            let mut args = vec!["submit", &op, "--job", "demo", "--timeout", "60", "--"];
+            if missing {
+                args.push("/run/sglab/missing");
+            } else {
+                args.extend(["/bin/sh", "-c", "printf ready; exec sleep 90"]);
+            }
+            let job = call(&args)?;
+            let inspect = || -> Result<serde_json::Value> {
+                Ok(serde_json::from_str(&call(&["inspect", &job, "--json"])?)?)
+            };
+            let ready = inspect()?;
+            let token = ready["ready"].as_str().context("missing start token")?;
+            ensure!(call(&["start", &job])? == job);
+            if missing {
+                ensure!(inspect()?["exit"]["kind"] == "launch-failed");
+            } else {
+                wait_until("retained prefix", || Ok(inspect()?["stdout"]["end"] == 5))?;
+                slot.status()?;
+                call(&["stop", &job])?;
+                ensure!(inspect()?["termination"] == "stopped");
+            }
+            wait_until("one-use worker teardown", || slot.retired())?;
+            ensure!(call(&["lookup", &op])? == job);
+            ensure!(call(&["start", &job, token])? == job);
+            let out = client()?.args(["recover", &job]).output()?;
+            if missing {
+                ensure!(
+                    out.status.code() == Some(127) && out.stdout.is_empty(),
+                    "{out:?}"
+                );
+            } else {
+                ensure!(
+                    out.status.code() == Some(255) && out.stdout == b"ready",
+                    "{out:?}"
+                );
+            }
+            ensure!(
+                units.guard.wait()?.success(),
+                "listener failed after collection"
+            );
+        }
+        println!("PASS staged launch failure and stopped output survived worker teardown");
         Ok(())
     }
 
@@ -929,9 +1000,10 @@ pub(super) fn run() -> Result<()> {
     }
     a.shell(true, true)?;
     first.finish()?;
+    println!("PASS resumed first shell after independent teardown");
+    b.staged()?;
     for pts in [a.pts, b.pts] {
         checked(program("umount").arg(pts))?;
     }
-    println!("PASS resumed first shell after independent teardown");
     Ok(())
 }

@@ -205,6 +205,8 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg -r HOST` | Resume the sole detached shell. If several are detached, list the choices and exit with an error. |
 | `sg -r -S NAME HOST` | Resume a detached shell by exact name or number. A missing session is an error. |
 | `sg sessions [-i KEY] [-p PORT] [USER@]HOST[:PORT]` | Authenticate and list sessions without opening a PTY. |
+| `sg jobs HOST ACTION` | [Submit, inspect or recover one operation](#recover-one-operation) on a dedicated listener. |
+| `sgd --jobs` | Opt in to the one-operation experiment. Place `--jobs` before `privsep` when using a managed slot. |
 | `sgd init` | Create server keys and print the public key. |
 | `sgd [--listen IP:PORT]` | Listen as the current account until the last job closes. The default is `127.0.0.1:51821`. |
 | `sg serve` | Forward to the `sgd` binary installed beside `sg`. |
@@ -327,6 +329,116 @@ cancellation, or five minutes without contact. It exits once the last
 job closes. A name identifies a retained invocation only. Running the
 original command again after cleanup or a daemon restart may repeat its
 side effects.
+
+## Recover one operation
+
+The [jobs experiment](JOBS.md) uses a dedicated `sgd --jobs` listener.
+It accepts one operation per process. Use a separate instance from an
+ordinary listener. Upgrade both ends together. This revision rejects the
+first experiment's marker because stopping used to destroy output.
+There is no negotiation or fallback. A jobs login to an ordinary listener
+will time out.
+
+With the usual keys and account configured, start `sgd --jobs`. In Bash
+on the client, save the operation ID **before** submitting work. Save the
+host and exact arguments with it if you need recovery after a client crash.
+This example keeps them in the current shell.
+
+```bash
+host=alice@host
+op=$(sg jobs "$host" prepare) &&
+    job=$(sg jobs "$host" submit "$op" --job demo --timeout 120 -- /bin/echo hello) &&
+    sg jobs "$host" start "$job" &&
+    sg jobs "$host" recover "$job"
+```
+
+`submit` reserves and stages the exact arguments. It prints the immutable
+job reference only once the command is ready. Retrying the same submission
+recovers an incomplete upload or a ready plan. A different intent conflicts.
+`start` reads the ready token and signs a separate request. If work has
+already been dispatched, inspect it and recover the result. The lower-level
+`reserve`, `stage JOB GENERATION -- PROGRAM ...` and `start JOB READY`
+forms remain available for explicit retries.
+
+The command starts with stdin closed. The original timeout covers staging,
+execution and draining the pipes. Collect promptly. Bounded output can
+stall the child even if you have yet to attach a reader.
+
+For an interactive job, use a fresh listener and the same `host` variable.
+The shell starts detached. Press Ctrl-] to detach and repeat the last line
+to return to the same PTY.
+
+```sh
+op=$(sg jobs "$host" prepare)
+job=$(sg jobs "$host" shell "$op" work)
+sg jobs "$host" attach "$job"
+```
+
+| If a reply goes missing | What to do |
+| --- | --- |
+| Shell launch or command reservation | Run `job=$(sg jobs "$host" lookup "$op")` and check it succeeded. Only retry the identical request with the saved ID. |
+| Upload | Run `sg jobs "$host" inspect "$job"`. For `reserved GENERATION MS`, stage the same arguments using that generation. For `ready TOKEN MS`, the upload finished. |
+| Start | Inspect first. An identical start can recover the decision while retained. A job reference alone says nothing about successful execution. |
+| Output | Inspect the two retained ranges. Use `recover` with optional `--stdout-offset` and `--stderr-offset` as in [ordinary recovery](#collect-a-command-after-a-disconnect). Finishing releases the result. |
+
+A new submission must arrive in the server's 60-second window. Lookup
+still works after it closes while the record survives. An `unseen` request
+could still arrive. An `unknown` outcome after restart may already have
+run. Never generate a replacement ID automatically. The CLI saves no
+journal on disk. If WireGuard rekeys during lookup or inspection, the
+client can sign one fresh query within the same 15-second login budget.
+A binding change during a launch, upload or recovery can still interrupt
+it. Check the original operation or job before retrying.
+
+### Stopping and collecting
+
+| Action | Effect |
+| --- | --- |
+| `stop JOB` before start | Cancel the reservation. Only `cancelled` proves dispatch was prevented. |
+| `stop JOB` during a command | Request termination and freeze the buffered output. The host may still be cleaning up. |
+| `stop JOB` after collection has ended on the server | Preserve the original result and unread bytes, including on retries. |
+| `recover JOB` | Collect the unacknowledged suffixes. A successful final receipt releases the result. Interrupting this reader releases only the attachment. |
+| `discard JOB` | Give up a completed or stopped command's remaining result. Refuse a running command, a live reader or a shell. |
+| `stop JOB` on a shell | Close the PTY and retire the shell. There is no separate command result. |
+
+If a stop interrupts collection, `recover` delivers the retained prefix and
+returns 255. Inspect **before** recovery to see the worker's exit report
+and the reason collection ended. A command with exit code 23 and both
+EOFs still returns 23 after a stop. Results expire after five minutes
+without contact following completion. Inspection and repeated stops do
+not renew retention. A listener restart loses all records.
+
+### Machine-readable queries
+
+`sg jobs HOST lookup OP --json` and `sg jobs HOST inspect JOB --json`
+write one JSON object with `version: 1`. Lookup returns `operation` and
+a `result` of `known` (with `job`), `unseen` or `unknown`. Inspection
+returns `job` and either `result: "unknown"` or `result: "status"` with
+a `state`. These are successful queries. Login and transport failures
+exit nonzero without a JSON result.
+
+For example, a command can exit before either stream has been read.
+
+```json
+{
+  "version": 1, "job": "22222222222222222222222222222222",
+  "result": "status", "state": "command", "input": 16, "input_closed": true,
+  "stdout": {"base": 0, "sent": 0, "end": 5, "eof": 5},
+  "stderr": {"base": 0, "sent": 0, "end": 6, "eof": 6},
+  "exit": {"kind": "code", "value": 23}, "termination": null
+}
+```
+
+For each stream, recover from `base` through `sent` inclusive. The buffer
+can extend to `end` before those bytes have been sent. `eof` is the
+observed final offset or null. Read offsets as unsigned 64-bit integers.
+`exit` reports a worker result or confirmed launch failure. `termination`
+records a local `stopped`, `timed-out` or `io-error` independently. Both
+can be null. A `reserved` state carries `generation` and a `ready` state
+carries `ready`. Both include `remaining_ms`.
+
+See the [security limits](DESIGN.md#one-operation-per-listener) and
+[experimental encoding](PROTOCOL.md#experimental-job-operations).
 
 ## Detach, resume, and expiry
 

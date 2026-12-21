@@ -4,6 +4,8 @@
 
 #[path = "loopback/commands.rs"]
 mod commands;
+#[path = "support/interactive.rs"]
+mod interactive;
 mod support;
 
 use anyhow::{Context, Result, ensure};

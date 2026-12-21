@@ -2,6 +2,8 @@
 //! A shell outlives its attachment. Reattaching requires a fresh login and
 //! gives the new client a new input sequence space and a full screen.
 
+mod jobs;
+
 use crate::{
     exec::Job,
     handover::{Active, Handover},
@@ -82,6 +84,7 @@ struct Attachment {
 #[derive(Default)]
 pub(crate) struct Sessions {
     shells: Vec<Shell>,
+    jobs: Option<jobs::Jobs>,
     // A command occupies the sole attachment while any PTYs stay detached.
     job: Option<Job>,
     active: Option<Attachment>,
@@ -121,6 +124,12 @@ struct DetachReceipt {
 impl Sessions {
     fn empty(&self) -> bool {
         self.shells.is_empty() && self.job.is_none()
+    }
+
+    // An ordinary jobs listener keeps its decision available for lookup.
+    // A spent privsep slot still requires prompt manager teardown.
+    fn draining(&self, started: bool) -> bool {
+        started && self.empty() && (self.jobs.is_none() || self.reaper.spent())
     }
 
     fn handover_state(&self) -> Option<Active<'_>> {
@@ -169,6 +178,9 @@ impl Sessions {
         if let Some(job) = &mut self.job {
             job.close_input();
         } else if let Some(shell) = self.shells.last_mut() {
+            if let Some(jobs) = &mut self.jobs {
+                jobs.input_blocked |= shell.session.partial_input();
+            }
             shell.session.discard_input();
         }
         Some(previous)
@@ -282,6 +294,16 @@ impl Sessions {
         {
             return Ok(Admission::Reply(LoginReply::Denied));
         }
+        match (self.jobs.is_some(), grant.request) {
+            (true, SessionRequest::Jobs(request)) => self.jobs_login(grant, request),
+            (true, _) | (false, SessionRequest::Jobs(_)) => {
+                Ok(Admission::Reply(LoginReply::Denied))
+            }
+            (false, _) => self.ordinary_login(grant),
+        }
+    }
+
+    fn ordinary_login(&mut self, grant: Grant) -> Result<Admission> {
         if matches!(
             grant.request,
             SessionRequest::New(_) | SessionRequest::Exec(_)
@@ -429,6 +451,7 @@ impl Sessions {
         if job.abandoned() {
             self.active = None;
             self.job = None;
+            self.retire_operation();
             return Ok(());
         }
         let live = self
@@ -457,6 +480,7 @@ impl Sessions {
             self.active = None;
         }
         self.shells.remove(index);
+        self.retire_operation();
     }
 
     /// Advance the retained jobs independently. Return true only when the
@@ -513,22 +537,33 @@ impl Sessions {
             } else {
                 return Ok(());
             };
-            // Teardown may have crossed the deadline. Both the unsolicited
-            // close and retries are restricted to the final live binding.
-            if !active.validity.live() {
-                return Ok(());
-            }
-            self.closed = Some(CloseReceipt {
-                scope: active.scope,
-                binding: active.binding,
-                validity: active.validity,
-                accepted,
-                at: Instant::now(),
-            });
-            active
-                .binding
-                .send(link, Msg::Closed(active.scope, accepted))?;
+            self.retire_operation();
+            self.ack_close(link, active, accepted)?;
         }
+        Ok(())
+    }
+
+    fn ack_close(
+        &mut self,
+        link: &mut ServerLink,
+        active: Attachment,
+        accepted: u64,
+    ) -> Result<()> {
+        // Teardown may have crossed the deadline. Both the unsolicited
+        // close and retries are restricted to the final live binding.
+        if !active.validity.live() {
+            return Ok(());
+        }
+        self.closed = Some(CloseReceipt {
+            scope: active.scope,
+            binding: active.binding,
+            validity: active.validity,
+            accepted,
+            at: Instant::now(),
+        });
+        active
+            .binding
+            .send(link, Msg::Closed(active.scope, accepted))?;
         Ok(())
     }
 
@@ -578,7 +613,15 @@ impl Sessions {
                 && active.validity.live()
             {
                 active.confirmed = true;
-                if job.receive(message) {
+                if self.jobs.is_some()
+                    && matches!(message, shellguard_protocol::pipe::Message::Cancel)
+                {
+                    // A local sink error or interrupt cancels this collection
+                    // attempt. Only a signed Stop can terminate the command.
+                    if let Some(reader) = self.retire() {
+                        self.ack_close(link, reader, 0)?;
+                    }
+                } else if job.receive(message) {
                     self.finish(link)?;
                 }
             }
@@ -664,8 +707,16 @@ pub fn serve(
     let mut handshake = Handshake::default();
     let mut moves = Handover::default();
     let mut started = false;
+    let decode = if sessions.jobs.is_some() {
+        shellguard_protocol::parse_jobs
+    } else {
+        parse
+    };
     loop {
         link.tick()?;
+        if sessions.expire_jobs()? {
+            return Ok(());
+        }
         if sessions.poll() {
             sessions.finish(&mut link)?;
         }
@@ -678,8 +729,7 @@ pub fn serve(
         handshake.expire(sessions.unconfirmed());
         // Once the last job closes, service final ACK retries for the
         // remaining receipt lifetime. Never commit another grant while draining.
-        let draining = started && sessions.empty();
-        if draining {
+        if sessions.draining(started) {
             if sessions.closed.is_none() {
                 return Ok(());
             }
@@ -694,8 +744,11 @@ pub fn serve(
             let Some((binding, packet)) = link.recv()? else {
                 break;
             };
-            let Some(msg) = parse(&packet) else { continue };
+            let Some(msg) = decode(&packet) else { continue };
             match msg {
+                Msg::JobPart(job, id, offset, bytes) => {
+                    sessions.job_part(&mut link, binding, job, id, offset, bytes)?;
+                }
                 Msg::Ping(id) => {
                     binding.send(&mut link, Msg::Pong(id))?;
                 }
@@ -703,7 +756,7 @@ pub fn serve(
                     moves.receive(&mut link, binding, msg, sessions.handover_state())?;
                 }
                 Msg::Hello(..) | Msg::Proof(..) | Msg::ProofPart(..) => {
-                    if draining || (started && sessions.empty()) {
+                    if sessions.draining(started) {
                         continue;
                     }
                     // Recheck after an earlier packet in this same batch
@@ -748,6 +801,7 @@ mod tests {
     fn test_sessions() -> Result<Sessions> {
         Ok(Sessions {
             shells: vec![test_shell(1)?, test_shell(2)?],
+            jobs: None,
             job: None,
             active: Some(Attachment {
                 scope: INITIAL,
@@ -764,7 +818,7 @@ mod tests {
         })
     }
 
-    fn test_link() -> Result<ServerLink> {
+    pub(super) fn test_link() -> Result<ServerLink> {
         // A fresh, unconnected loopback listener cannot emit shell traffic.
         shellguard_protocol::Link::new(
             std::net::UdpSocket::bind("127.0.0.1:0")?,

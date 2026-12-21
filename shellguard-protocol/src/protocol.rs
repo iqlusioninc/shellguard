@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "std")]
 use crate::Link;
-use crate::{LoginReply, SessionRequest};
+use crate::{LoginReply, SessionRequest, jobs::JobRef};
 
 pub type Id = [u8; 16];
 pub type Hash = [u8; 32];
@@ -27,6 +27,10 @@ pub enum Delivery {
 // u32 in both the signed login and authenticated handover transcripts.
 pub(crate) const MARKER: u8 = 0x05;
 pub(crate) const MAGIC: &[u8; 3] = &[b'S', b'G', MARKER];
+
+// Keep both the envelope and signed domain distinct from the first
+// experiment (SGJ), whose Stop and reader Cancel destroyed output.
+pub(crate) const JOBS_MAGIC: &[u8; 3] = b"SGK";
 
 pub const MAX_INPUT: usize = 960;
 pub const MAX_COLS: u16 = 200;
@@ -72,6 +76,8 @@ pub enum Msg<'a> {
     Welcome(Id, Id, u8, &'a [u8]),
     /// Independent byte streams use the same live attachment checks as PTYs.
     Pipe(Scope, #[serde(borrow)] crate::pipe::Message<'a>),
+    JobPart(JobRef, Id, u32, &'a [u8]),
+    JobAck(JobRef, Id, u32),
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
@@ -95,6 +101,16 @@ pub struct Chunk<'a> {
 }
 
 impl Msg<'_> {
+    fn magic(&self) -> &'static [u8; 3] {
+        match self {
+            Self::Hello(_, _, _, SessionRequest::Jobs(_))
+            | Self::Login(_, LoginReply::Jobs(_))
+            | Self::JobPart(..)
+            | Self::JobAck(..) => JOBS_MAGIC,
+            _ => MAGIC,
+        }
+    }
+
     /// Encode one message in caller-owned storage. The resulting plaintext
     /// may contain a handover key. Wipe the buffer after use, including on error.
     pub fn encode<'a>(&self, out: &'a mut [u8]) -> Result<&'a [u8]> {
@@ -102,7 +118,7 @@ impl Msg<'_> {
         let (prefix, body) = out[..limit]
             .split_at_mut_checked(MAGIC.len())
             .ok_or_else(|| anyhow!("buffer too small for ShellGuard marker"))?;
-        prefix.copy_from_slice(MAGIC);
+        prefix.copy_from_slice(self.magic());
         let len = postcard::to_slice(self, body)
             .map_err(|e| anyhow!("encode ShellGuard message: {e}"))?
             .len();
@@ -125,12 +141,29 @@ impl Msg<'_> {
     }
 }
 
+/// Decode only ShellGuard Protocol V0.1 datagrams.
 pub fn parse(packet: &[u8]) -> Option<Msg<'_>> {
+    decode(packet, false)
+}
+
+/// Also accept the opt-in jobs envelopes. Require the exact marker for
+/// each message, including the nested request or result of a login.
+pub fn parse_jobs(packet: &[u8]) -> Option<Msg<'_>> {
+    decode(packet, true)
+}
+
+fn decode(packet: &[u8], jobs: bool) -> Option<Msg<'_>> {
     if packet.len() > MAX_PAYLOAD {
         return None;
     }
-    let body = packet.strip_prefix(MAGIC)?;
-    let (msg, trailing) = postcard::take_from_bytes(body).ok()?;
+    let (prefix, body) = packet.split_at_checked(MAGIC.len())?;
+    if prefix != MAGIC && !(jobs && prefix == JOBS_MAGIC) {
+        return None;
+    }
+    let (msg, trailing) = postcard::take_from_bytes::<Msg<'_>>(body).ok()?;
+    if prefix != msg.magic() {
+        return None;
+    }
     if matches!(&msg, Msg::Welcome(_, _, _, key) if key.len() != 32) {
         return None;
     }

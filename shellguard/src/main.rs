@@ -2,6 +2,7 @@
 
 mod client;
 mod exec;
+mod jobs;
 mod render;
 
 use std::{
@@ -133,9 +134,28 @@ impl Login {
             let request = self.request()?;
             return self.destination.run(dir, request);
         };
+        self.destination.run_pipe(
+            dir,
+            request,
+            header,
+            self.log_file,
+            format_args!("job {id}"),
+        )
+    }
+}
+
+impl Destination {
+    fn run_pipe(
+        self,
+        dir: &Path,
+        request: SessionRequest,
+        header: Vec<u8>,
+        log_file: Option<PathBuf>,
+        description: impl std::fmt::Display,
+    ) -> Result<()> {
         // Keep the original pipe exclusively for the remote program. Route
         // diagnostics before loading the identity so key warnings stay local.
-        let remote_stderr = if let Some(path) = self.log_file {
+        let remote_stderr = if let Some(path) = log_file {
             let log = OpenOptions::new()
                 .append(true)
                 .create(true)
@@ -149,23 +169,18 @@ impl Login {
         } else {
             None
         };
-        let result = self
-            .destination
-            .open(dir)
-            .and_then(|(link, user, identity)| {
-                exec::run(link, &user, identity, request, header, remote_stderr)
-            });
+        let result = self.open(dir).and_then(|(link, user, identity)| {
+            exec::run(link, &user, identity, request, header, remote_stderr)
+        });
         match result {
             Ok(code) => process::exit(code),
             Err(error) => {
-                eprintln!("sg: job {id}: {error:#}");
+                eprintln!("sg: {description}: {error:#}");
                 process::exit(255)
             }
         }
     }
-}
 
-impl Destination {
     fn run(self, dir: &Path, request: SessionRequest) -> Result<()> {
         let (link, user, identity) = self.open(dir)?;
         client::login(link, &user, identity, request)
@@ -212,6 +227,8 @@ enum Command {
     },
     /// List sessions for the authenticated user without opening a terminal.
     Sessions(Destination),
+    /// Experimental signed job operations. Requires a jobs-enabled listener.
+    Jobs(jobs::Jobs),
     // Keep the first spike's invocation working without advertising a second syntax.
     #[command(hide = true, alias = "connect")]
     Ssh(Login),
@@ -289,6 +306,7 @@ fn main() -> Result<()> {
         None => cli.login.run(&dir()?),
         Some(Command::Ssh(login)) => login.run(&dir()?),
         Some(Command::Sessions(destination)) => destination.run(&dir()?, SessionRequest::List),
+        Some(Command::Jobs(jobs)) => jobs.run(&dir()?),
         Some(Command::Init) => keys::init(&dir()?),
         Some(Command::Genkey { output }) => keys::genkey(output.as_deref()),
         Some(Command::Pubkey) => keys::pubkey(),

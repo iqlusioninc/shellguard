@@ -205,7 +205,11 @@ impl<B: Copy + Eq> Login<B> {
         if let Msg::Hello(_, cols, rows, request) = msg {
             let size = (cols, rows);
             let valid = match request {
-                SessionRequest::New(_) | SessionRequest::Resume(_) => valid_size(cols, rows),
+                SessionRequest::New(_)
+                | SessionRequest::Resume(_)
+                | SessionRequest::Jobs(shellguard_protocol::jobs::Request::Attach(_)) => {
+                    valid_size(cols, rows)
+                }
                 _ => size == (0, 0),
             };
             if !valid {

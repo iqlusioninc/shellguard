@@ -154,6 +154,10 @@ distinguishes fixes in this tree from proposed deployment requirements.
 
 ### 3. Give each kind of state its own lifetime
 
+- Keep job dispatch, reader lifetime and result retention separate in
+  jobs mode. A stop can leave unread output. Test a late stop after exit,
+  a reader's local write failure, and a stale cancellation after recovery.
+  Count handoffs at the worker boundary, including uncertain replies.
 - **A detached session still had a recoverable welcome.** Retire the
   receipt on confirmation, detach, replacement, close, or timeout.
   Confirmation includes the first accepted session record or committed

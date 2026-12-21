@@ -4,6 +4,11 @@
 specification. This document assigns no message numbers and adds no
 negotiation or fallback.
 
+The [one-operation spike](README.md#recover-one-operation) exercises
+shell and command recovery with real workers. Its [private encoding](PROTOCOL.md#experimental-job-operations)
+is opt-in. Shared attachments, independent grants and the isolated build
+below remain proposals.
+
 ## The build that lost its reply
 
 You submit a build, close the laptop and open it on another network. The
@@ -211,7 +216,10 @@ Keep four facts separate.
 **Stop** targets one exact job and returns the current disposition on retry.
 Before dispatch it can prevent launch. After dispatch it stops further input
 and requests termination. A lost stop reply calls for inspection. A stopped
-job can still have unread results.
+job can still have unread results. **Recover** collects the remaining
+authorized bytes. **Discard** explicitly releases retained results without
+reading them. A failed reader must be able to leave without requesting a
+stop or giving up those bytes.
 
 ## 3. Authorize effects
 
@@ -403,6 +411,9 @@ clocks, randomness, I/O and supervision. Keep the libraries usable with
 | Lose the final upload ACK | Confirm that the plan is frozen. Inspection leaves stdin and both output positions unchanged. |
 | Close the window during a build, then reverse the expiry order in another run | Find the build through result retention. In the reverse case its spent ID still prevents reuse. |
 | Lose the start reply, rekey twice and inspect | Same job, no second worker, attachment or secret. |
+| Stop after exit with unread output, then retry Stop | Recover both streams and the original result. |
+| Stop during collection, then fail a local write | Preserve the unacknowledged prefix and mark collection incomplete. |
+| Discard while running, then retry after termination | Refuse the first request. Release only the retained result on the second and keep the dispatch record. |
 | Recreate the account under its old name | The new account cannot submit the old ID. |
 | Crash before or after the dispatch record, then replay | No redelivery. Missing evidence permits `Unknown`. |
 | Cancel during arming, then deliver the old ACK | No dispatch. If dispatch won first, track stop and cleanup separately. |

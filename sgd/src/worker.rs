@@ -299,7 +299,7 @@ pub fn still_running(child: &mut Child) -> io::Result<bool> {
     }
 }
 
-pub fn run(interactive: bool) -> Result<()> {
+pub fn run(interactive: bool, grant: crate::handshake::Validity) -> Result<()> {
     let control = control()?;
     let tty = io::stdout();
     let shell = std::env::var_os("SHELL").context("missing local shell")?;
@@ -314,11 +314,10 @@ pub fn run(interactive: bool) -> Result<()> {
     if interactive {
         cmd.arg("-i");
     }
-    let mut child = cmd
-        .stdin(tty.as_fd().try_clone_to_owned()?)
-        .stderr(tty.as_fd().try_clone_to_owned()?)
-        .spawn()
-        .context("exec shell")?;
+    cmd.stdin(tty.as_fd().try_clone_to_owned()?)
+        .stderr(tty.as_fd().try_clone_to_owned()?);
+    ensure!(grant.live(), "expired shell grant");
+    let mut child = cmd.spawn().context("exec shell")?;
 
     let result = supervise(&control, &mut child);
     if still_running(&mut child)? {

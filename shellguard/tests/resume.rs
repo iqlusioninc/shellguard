@@ -2,95 +2,25 @@
 
 #![cfg(unix)]
 
+#[path = "support/interactive.rs"]
+mod interactive;
 mod support;
 
 use anyhow::{Context, Result, ensure};
-use nix::{
-    fcntl::{FcntlArg, OFlag, fcntl},
-    unistd::{Uid, User},
-};
-use portable_pty::{CommandBuilder, ExitStatus, PtySize, native_pty_system};
+use interactive::{connect, wait};
+use nix::unistd::{Uid, User};
 use std::{
     fs,
-    io::{ErrorKind, Read, Write},
     net::UdpSocket,
     os::unix::fs::{DirBuilderExt, PermissionsExt, symlink},
     path::Path,
     process::Command,
-    thread,
-    time::{Duration, Instant},
 };
 use support::{Process, run};
 
 const SG: &str = env!("CARGO_BIN_EXE_sg");
 const DETACH: &str = "\x1d";
 const EXIT: &str = "exit\r";
-
-fn wait(mut process: Process) -> Result<ExitStatus> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    loop {
-        if let Some(status) = process.0.try_wait()? {
-            return Ok(status);
-        }
-        ensure!(Instant::now() < deadline, "process did not exit");
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
-// Wait for each marker before sending the next input. In particular, Ctrl-]
-// has to arrive by itself, after the shell has evaluated the previous line.
-fn connect(
-    dir: &Path,
-    target: &str,
-    options: &[&str],
-    steps: &[(&str, &str)],
-) -> Result<ExitStatus> {
-    let pair = native_pty_system().openpty(PtySize::default())?;
-    let mut cmd = CommandBuilder::new(SG);
-    cmd.env_clear();
-    cmd.env("HOME", dir);
-    cmd.env("SHELL", "/bin/sh");
-    cmd.env("TERM", "xterm-256color");
-    cmd.cwd(dir);
-    cmd.args(["--config-dir", "."]);
-    cmd.args(options);
-    cmd.arg(target);
-    let process = Process(pair.slave.spawn_command(cmd)?);
-    drop(pair.slave);
-
-    let fd = pair.master.as_raw_fd().context("PTY descriptor")?;
-    let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
-    fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-    let mut output = pair.master.try_clone_reader()?;
-    let mut input = pair.master.take_writer()?;
-    let deadline = Instant::now() + Duration::from_secs(15);
-    for &(marker, reply) in steps {
-        let mut display = Vec::new();
-        let mut buf = [0; 4096];
-        loop {
-            let eof = match output.read(&mut buf) {
-                Ok(0) => true,
-                Ok(n) => {
-                    display.extend_from_slice(&buf[..n]);
-                    false
-                }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => false,
-                Err(e) => return Err(e.into()),
-            };
-            let seen = String::from_utf8_lossy(&display);
-            if seen.contains(marker) {
-                break;
-            }
-            ensure!(
-                !eof && Instant::now() < deadline && display.len() < 128 * 1024,
-                "sg {options:?} expected {marker:?}, got {seen:?}"
-            );
-            thread::sleep(Duration::from_millis(5));
-        }
-        input.write_all(reply.as_bytes())?;
-    }
-    wait(process)
-}
 
 #[test]
 fn detach_resume_and_select_shells() -> Result<()> {

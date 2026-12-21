@@ -307,6 +307,69 @@ spends up to one second answering retries of the final ACK with new logins
 disabled, then exits.
 Closing one job no longer blocks the event loop for repeated sends.
 
+### One operation per listener
+
+The opt-in [jobs experiment](README.md#recover-one-operation) implements
+the first recovery milestone in [JOBS.md](JOBS.md). The
+[guard](shellguard-server/src/jobs.rs) owns admission and dispatch.
+The [daemon adapter](sgd/src/server/jobs.rs) maps its decisions onto the
+existing PTY and pipe workers. A single event loop serializes claims.
+Only the first successful claim for a shell or start for a command returns
+work to dispatch. Uncertain startup spends the decision too.
+
+Each action requires a signed login for the pinned peer, configured account
+and CA. The first window fixes the certified subject until the unused
+window expires or the listener exits. Privsep also checks the provisioned
+subject pin. A fresh certificate for the same key can recover the job.
+This assumes fixed enrollment and a single trusted listener. Every accepted
+subject has the existing full login authority, including permission to
+launch arbitrary programs. The ready value establishes ordering. It does
+not represent an independent approval. The host's shell, executable lookup
+and filesystem can still change between signing and execution.
+
+Inspection neither attaches nor refreshes the job. Only attach and recover
+issue fresh attachment secrets. Rekey moves an existing attachment as in
+V0.1. If an attachment ends after writing part of a record to the PTY,
+the guard refuses another driver for that job. The owner can inspect and
+stop it. This conservative rule avoids appending new input to an unknown
+prefix.
+
+The daemon retains the decision throughout execution and result recovery.
+A staged job with no reader can block on its output windows. The original
+deadline still applies. A reader can fail independently of the command.
+In jobs mode a pipe Cancel releases that reader. A signed Stop prevents
+a pending dispatch or requests termination and retains the command's
+buffered prefixes. This can truncate collection even after a worker
+reported success. Repeating Stop preserves that report and any earlier
+termination reason. Stopping a shell still retires its PTY.
+
+An exact Finish, a signed Discard without a live reader, or 300 seconds
+of inactivity after completion can release a command result. An ordinary
+jobs listener keeps the decision for another 300 seconds after retirement.
+A spent privsep slot follows the existing final receipt and manager
+teardown rules. A verdict about cleanup requires independent evidence,
+as checked by the [VM fixture](sgd/tests/privsep.md). When the listener
+exits, the in-memory record is lost.
+
+This gives at most one dispatch for a saved operation within a single
+listener. A restarted listener rejects the old window. It cannot establish
+whether an earlier worker ran, or prove that its descendants are gone.
+Fence the old instance and reconcile effects before submitting replacement
+work. There is no durable journal, worker replenishment, account generation
+service, independent per-action policy or cross-host retry.
+
+The [schedule tests](shellguard-server/tests/jobs.rs) count dispatch
+rights and worker calls separately across all 32,768 length-five traces of
+retry, upload, start, lost worker reply, expired grant, stop, discard and
+clock advance. Each handoff is synchronous. The [loopback tests](shellguard/tests/loopback/jobs.rs)
+count real executions via a file outside the listener and exercise lost
+replies, rekey and interrupted recovery. Neither test simulates durable
+commit or asynchronous supervisor revocation.
+
+V0.1 encodings remain unchanged. Rust callers matching `Msg`,
+`SessionRequest`, `LoginReply` or `shellguard_client::login::Admission`
+exhaustively must handle the new variants even with jobs disabled.
+
 ### Commands without a PTY
 
 `Exec` and `Recover` are distinct signed operations. Both use zero terminal
