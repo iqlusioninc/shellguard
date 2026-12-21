@@ -26,6 +26,12 @@ every build.
 - `std` adds the Unix UDP adapter, filesystem key handling, OpenSSH
   certificate verification and signing, and local account lookup.
 - `terminal` adds the screen history and viewer. It works without `std`.
+- `ml-kem` enables the experimental X25519 + ML-KEM-768 handshake with
+  or without `std`. Pass `HandshakeProtocol::TailscaleHybrid` to
+  [`Peer::new_with_protocol`] or `Link::new_with_protocol` on both ends.
+  [`Peer::new`] and `Link::new` always select standard WireGuard.
+  Size UDP receive buffers for [`MAX_DATAGRAM`], including the 1,348-byte
+  hybrid initiation. The application payload limit stays unchanged.
 
 ## Driving WireGuard
 

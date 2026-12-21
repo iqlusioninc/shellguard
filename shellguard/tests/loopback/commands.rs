@@ -82,6 +82,31 @@ impl Pair {
     }
 }
 
+#[cfg(feature = "ml-kem")]
+#[test]
+fn hybrid_ping_and_signed_command() -> Result<()> {
+    if Uid::effective().is_root() {
+        return Ok(());
+    }
+    let pair = Pair::new()?;
+    let mut daemon = Command::new(support::server());
+    daemon.arg("--ml-kem");
+    let (_listener, addr) = pair.start_with(daemon)?;
+    let pong = run(
+        &pair.client,
+        SG,
+        &["--config-dir", ".", "ping", "--ml-kem", &addr],
+    )?;
+    assert!(pong.contains(&format!("pong from {addr}")));
+    let result = pair
+        .client(&addr)
+        .args(["--ml-kem", "--", "printf", "hybrid"])
+        .output()?;
+    ensure!(result.status.success(), "{result:?}");
+    assert_eq!(result.stdout, b"hybrid");
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn listener_and_pipe_command_have_no_new_privs() -> Result<()> {
