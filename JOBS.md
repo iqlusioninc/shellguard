@@ -6,8 +6,9 @@ negotiation or fallback.
 
 The [one-operation spike](README.md#recover-one-operation) exercises
 shell and command recovery with real workers. Its [private encoding](PROTOCOL.md#experimental-job-operations)
-is opt-in. Shared attachments, independent grants and the isolated build
-below remain proposals.
+is opt-in. A second certified key can [query lifecycle status](README.md#grant-status-access)
+under a separate local grant. Concurrent attachments, output observers,
+general action grants and the isolated build remain proposals.
 
 ## The build that lost its reply
 
@@ -385,8 +386,10 @@ to export that object and import it at the destination.
    the first shell and command replies on one guard with one slot. Start
    the first wire proposal here, with exact encodings, bounds and test
    vectors for identity, staging and read-only recovery.
-3. **Separate grants and readers.** Test permissions for every action and
-   view. Try read-only `sg -x` before takeover. Concurrent jobs are a
+3. **Separate grants and readers.** Start with a leased lifecycle query
+   on one immutable job. Test a lost reply across rekey and revocation.
+   Give an output observer an independent cursor and retention policy
+   before trying read-only `sg -x` or takeover. Concurrent jobs are a
    separate capacity and supervision problem.
 4. **Run one headless build.** Demonstrate isolated execution, independent
    log collection and result access. Measure latency and throughput under
@@ -419,6 +422,8 @@ clocks, randomness, I/O and supervision. Keep the libraries usable with
 | Cancel during arming, then deliver the old ACK | No dispatch. If dispatch won first, track stop and cleanup separately. |
 | Revoke during a journal write | A late commit gives no authority to send. |
 | Suspend the guard across mandatory policy expiry | The independent supervisor initiates teardown. Observer expiry alone has no effect on execution. |
+| Ask for status before claim or present a full certificate for the reader key | No owner authority. No lookup, status or job claim. |
+| Drop a reader reply, rekey, drop the fresh reply and revoke | Require fresh authorization on the new binding. Deny the cached retry. The owner can still collect the original result. |
 | Lose both viewers' move ACKs on one handshake, then stall the observer | Both moves recover independently. The driver continues. |
 | Race takeovers with a queued write and a queued reply | At most one winner. Neither old effect commits under the new driver. |
 | Join a live log at byte 50, rekey and ask for byte zero | No prefix below 50 is exposed even if retained. |

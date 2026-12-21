@@ -9,7 +9,7 @@ use shellguard_client::{
 use shellguard_protocol::{
     Delivery, Hash, Link, LoginReply, Msg, SessionRequest, TestAction, account,
     auth::Identity as Signer,
-    jobs::{JobRef, OperationId, Reply, Request, State},
+    jobs::{JobRef, OperationId, Reply, Request, State, Summary},
     keys, parse_jobs, pipe,
 };
 use std::sync::{
@@ -297,6 +297,7 @@ fn recover_after_losing_reservation_final_upload_ack_and_start_reply() -> Result
     let witness = p.server.join("witness");
     assert!(!witness.exists());
     p.lose_decision(&addr, Request::Start(reference, nonce))?;
+    p.reject(&addr, p.key, &["start", &job], &format!("recover {job}"))?;
     assert_eq!(p.jobs(&addr, &["lookup", &op])?, job);
     assert_eq!(p.jobs(&addr, &["start", &job, token])?, job);
     let status = p.jobs(&addr, &["inspect", &job])?;
@@ -324,6 +325,214 @@ fn recover_after_losing_reservation_final_upload_ack_and_start_reply() -> Result
     p.reject(&addr, p.key, &["lookup", &op], "unknown")?;
     p.reject(&addr, p.key, &reserve, "unknown")?;
     assert_eq!(fs::read(witness)?, b"x");
+    Ok(())
+}
+
+// Cross a rekey with a fresh proof. Lose the new response too and revoke
+// before the exact proof retry, without another login or owner operation.
+fn revoke_after_lost_status(p: &Pair, addr: &str, daemon: &Process, job: JobRef) -> Result<()> {
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    let pid = Pid::from_raw(daemon.0.process_id().context("daemon PID")?.try_into()?);
+    let mut link = Link::new(
+        UdpSocket::bind(LOCAL)?,
+        Some(addr.parse()?),
+        keys::secret(&p.client)?,
+        keys::peer(&p.client)?,
+    )?;
+    let signer = Signer::load(&p.client.join("reader"), &p.client.join("reader-cert.pub"))?;
+    let attempt = keys::random()?;
+    let login = Login::new(
+        attempt,
+        (0, 0),
+        SessionRequest::Jobs(Request::Status(job)),
+        Duration::ZERO,
+    )?;
+    let lost = Arc::new(AtomicBool::new(false));
+    let seen = lost.clone();
+    let mut first = None;
+    let mut revoked = None;
+    link.test_filter(move |outbound, path, msg| {
+        if let Some(current) = revoked {
+            assert_eq!(current, path);
+            assert!(!matches!(msg, Msg::Hello(..) | Msg::Challenge(..)));
+        }
+        let Msg::Login(id, LoginReply::Jobs(Reply::Summary(j, Summary::Complete))) = msg else {
+            return TestAction::Pass;
+        };
+        assert!(!outbound);
+        assert_eq!(*j, job);
+        if *id == attempt {
+            first = Some(path);
+            return TestAction::DropAndRekey;
+        }
+        assert_ne!(first.expect("first response"), path);
+        assert!(
+            !seen.swap(true, Ordering::SeqCst),
+            "cached status survived revocation"
+        );
+        revoked = Some(path);
+        kill(pid, Signal::SIGUSR1).unwrap();
+        TestAction::Drop
+    });
+    let result = exchange(
+        &mut link,
+        login,
+        &signer,
+        &account()?,
+        &AtomicBool::new(false),
+    )?;
+    ensure!(lost.load(Ordering::SeqCst), "no status response");
+    ensure!(
+        matches!(result, Some(Admission::Reply(LoginReply::Denied))),
+        "retry was not denied"
+    );
+    Ok(())
+}
+
+#[test]
+fn status_reader_cannot_claim_or_collect_and_revocation_preserves_the_result() -> Result<()> {
+    if Uid::effective().is_root() || Command::new("ssh-keygen").arg("-?").output().is_err() {
+        return Ok(());
+    }
+    let p = Pair::with_identity(&Identity::Ed25519)?;
+    let keygen = |args: &[&str]| run(&p.client, "ssh-keygen", args);
+    let pin = |file: &str| -> Result<String> {
+        Ok(keygen(&["-E", "sha256", "-lf", file])?
+            .split_whitespace()
+            .nth(1)
+            .context("fingerprint")?
+            .to_owned())
+    };
+    let user = account()?;
+    keygen(&["-q", "-t", "ed25519", "-N", "", "-f", "reader"])?;
+    keygen(&[
+        "-q",
+        "-s",
+        "../server/user_ca",
+        "-I",
+        "observer",
+        "-n",
+        &format!("shellguard-status:{user}"),
+        "-O",
+        "clear",
+        "-V",
+        "-1m:+5m",
+        "reader.pub",
+    ])?;
+    // Even a separate full login certificate for this very same reader
+    // key cannot select the owner, including before a window exists.
+    for suffix in ["", ".pub"] {
+        fs::copy(
+            p.client.join(format!("reader{suffix}")),
+            p.client.join(format!("full{suffix}")),
+        )?;
+    }
+    keygen(&[
+        "-q",
+        "-s",
+        "../server/user_ca",
+        "-I",
+        "full",
+        "-n",
+        &user,
+        "-V",
+        "-1m:+5m",
+        "full.pub",
+    ])?;
+    let mut listener = Command::new(support::server());
+    listener.args([
+        "--jobs",
+        "--job-owner",
+        &pin(&format!("{}.pub", p.key))?,
+        "--status-reader",
+        &pin("reader.pub")?,
+        "--status-seconds",
+        "120",
+    ]);
+    let (daemon, addr) = p.start_with(listener)?;
+    let wrong = "00".repeat(16);
+    for key in ["reader", "full"] {
+        p.reject(&addr, key, &["prepare"], "denied")?;
+        p.reject(&addr, key, &["status", &wrong, "--json"], "denied")?;
+    }
+    let op = p.jobs(&addr, &["prepare"])?;
+    let cmd = "printf retained; exit 23";
+    let job = p.jobs(
+        &addr,
+        &[
+            "reserve",
+            &op,
+            "--job",
+            "demo",
+            "--timeout",
+            "90",
+            "--",
+            "sh",
+            "-c",
+            cmd,
+        ],
+    )?;
+    let status = || -> Result<serde_json::Value> {
+        let out = p
+            .jobs_client(&addr, "reader")
+            .args(["status", &job, "--json"])
+            .output()?;
+        ensure!(out.status.success(), "{out:?}");
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+    let expected = |state: &str| serde_json::json!({"version":1, "result":"summary", "job":job, "state":state});
+    assert_eq!(status()?, expected("pending"));
+    p.reject(&addr, "reader", &["status", &wrong], "denied")?;
+    p.reject(&addr, p.key, &["status", &job], "denied")?;
+    p.reject(&addr, "full", &["status", &job], "denied")?;
+    p.jobs(&addr, &["stage", &job, "0", "--", "sh", "-c", cmd])?;
+    let ready = p.jobs(&addr, &["inspect", &job])?;
+    let token = ready.split_whitespace().nth(1).context("ready")?;
+    assert_eq!(status()?, expected("pending"));
+    for args in [
+        &["lookup", &op][..],
+        &["inspect", &job, "--json"],
+        &["start", &job, token],
+        &["stage", &job, "1", "--", "sh", "-c", cmd],
+        &["stop", &job],
+        &["discard", &job],
+    ] {
+        p.reject(&addr, "reader", args, "denied")?;
+    }
+    p.reject(&addr, "full", &["start", &job, token], "denied")?;
+    assert_eq!(p.jobs(&addr, &["start", &job])?, job);
+    let started = Instant::now();
+    while status()? != expected("complete") {
+        ensure!(
+            started.elapsed() < Duration::from_secs(10),
+            "completion timeout"
+        );
+    }
+    p.reject(&addr, "reader", &["recover", &job], "refused")?;
+    p.reject(&addr, "reader", &["discard", &job], "denied")?;
+    revoke_after_lost_status(&p, &addr, &daemon, job.parse().unwrap())?;
+    p.reject(&addr, "reader", &["status", &job], "denied")?;
+    p.reject(&addr, "full", &["inspect", &job], "denied")?;
+    let out = p
+        .jobs_client(&addr, p.key)
+        .args(["recover", &job])
+        .output()?;
+    assert_eq!(out.status.code(), Some(23), "{out:?}");
+    assert_eq!(out.stdout, b"retained");
+
+    // Removing the reader for future jobs can keep the owner pin in place.
+    drop(daemon);
+    let mut solo = Command::new(support::server());
+    solo.args(["--jobs", "--job-owner", &pin(&format!("{}.pub", p.key))?]);
+    let (_daemon, addr) = p.start_with(solo)?;
+    p.reject(&addr, "full", &["prepare"], "denied")?;
+    let next = p.jobs(&addr, &["prepare"])?;
+    let new_job = p.jobs(&addr, &["reserve", &next, "--job", "new", "--", "true"])?;
+    p.reject(&addr, "reader", &["status", &new_job], "denied")?;
+    p.jobs(&addr, &["stop", &new_job])?;
     Ok(())
 }
 

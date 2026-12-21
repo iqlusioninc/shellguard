@@ -328,6 +328,17 @@ distinguish these cases. Require a lossless option decoder before relying
 on this distinction. Reject unsupported critical options even when their
 binary payloads decode successfully.
 
+### Optional jobs status reader
+
+The [jobs experiment](README.md#grant-status-access) adds one local
+reader enrollment outside V0.1. The provisioned `--subject` remains
+the only owner, including before the first claim and after revocation.
+An explicit second fingerprint and [status-only certificate](PROTOCOL.md#restricted-status-query)
+allow one signed lifecycle query at a time on the claimed job. The reader
+gets no login, worker request, PTY, pipe or manager privileges. The listener
+resolves the query without any worker IPC. Provision and revoke the reader
+at the listener. A status reply cannot establish worker teardown.
+
 ### One decision, one effect
 
 The guard serializes job mutations for an account. Advance the account's

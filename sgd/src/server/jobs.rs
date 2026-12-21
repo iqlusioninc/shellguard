@@ -7,7 +7,7 @@ use crate::{
     pipe_worker,
     reply::{ReplyPath, ServerLink},
 };
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use shellguard_protocol::{
     Id, LoginReply, Msg, SessionRequest,
     auth::Owner,
@@ -15,19 +15,41 @@ use shellguard_protocol::{
     keys::random,
 };
 use shellguard_server::{
-    jobs::{Decision, Plan, Stop, Window},
+    jobs::{Decision, Plan, StatusReceipt, Stop, Window},
     login::Time,
     session::Session,
 };
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+struct Reader {
+    subject: Owner,
+    lifetime: Duration,
+    revoked: Arc<AtomicBool>,
+}
 
 #[derive(Default)]
 pub(super) struct Jobs {
     window: Option<Window<Owner, ReplyPath>>,
+    reader: Option<Reader>,
     pub(super) input_blocked: bool,
     // An inert command cannot receive any ordinary pipe input.
     reserved: Option<Job>,
     retired: Option<Instant>,
+}
+
+impl Jobs {
+    fn reader_window(&self) -> Option<&Window<Owner, ReplyPath>> {
+        if self.reader.as_ref()?.revoked.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.window.as_ref()
+    }
 }
 
 fn answer(reply: Reply) -> Result<Admission> {
@@ -35,14 +57,73 @@ fn answer(reply: Reply) -> Result<Admission> {
 }
 
 impl Sessions {
-    pub(crate) fn enable_jobs(&mut self) {
-        self.jobs = Some(Jobs::default());
+    pub(crate) fn enable_jobs(&mut self, policy: crate::JobPolicy) -> Result<()> {
+        ensure!(
+            self.jobs.is_none() && (self.subject.is_none() || self.subject == policy.owner),
+            "cannot replace job enrollment"
+        );
+        let mut jobs = Jobs::default();
+        if let Some((subject, lifetime)) = policy.reader {
+            ensure!(
+                policy.owner.is_some_and(|owner| owner != subject),
+                "invalid status enrollment"
+            );
+            let revoked = Arc::new(AtomicBool::new(false));
+            signal_hook::flag::register(nix::libc::SIGUSR1, revoked.clone())?;
+            jobs.reader = Some(Reader {
+                subject,
+                lifetime,
+                revoked,
+            });
+        }
+        // Pin before even the first Window. Revocation never removes this pin.
+        self.subject = policy.owner;
+        self.jobs = Some(jobs);
+        Ok(())
+    }
+
+    pub(super) fn status_login(&self, grant: &Grant, job: JobRef) -> Admission {
+        let denied = Admission::Reply(LoginReply::Denied);
+        let Some(window) = self.jobs.as_ref().and_then(Jobs::reader_window) else {
+            return denied;
+        };
+        let Ok(now) = pipe_worker::now() else {
+            return denied;
+        };
+        if !grant.validity.live() {
+            return denied;
+        }
+        window
+            .status(&grant.owner, job, now, || {
+                self.job.as_ref().is_some_and(Job::complete)
+            })
+            .map_or(denied, Admission::Status)
+    }
+
+    pub(super) fn status_reply(&self, receipt: StatusReceipt) -> LoginReply {
+        self.jobs
+            .as_ref()
+            .and_then(Jobs::reader_window)
+            .and_then(|w| w.resolve_status(receipt, pipe_worker::now().ok()?))
+            .map_or(LoginReply::Denied, LoginReply::Jobs)
     }
 
     pub(super) fn expire_jobs(&mut self) -> Result<bool> {
         let Some(jobs) = &mut self.jobs else {
             return Ok(false);
         };
+        // Retire local policy even before the first Window. The delivery
+        // check also observes signals received within a packet batch.
+        if jobs
+            .reader
+            .as_ref()
+            .is_some_and(|r| r.revoked.load(Ordering::SeqCst))
+        {
+            jobs.reader = None;
+            if let Some(window) = &mut jobs.window {
+                window.revoke_status();
+            }
+        }
         if let Some(window) = &mut jobs.window
             && window.expire(pipe_worker::now()?)
         {
@@ -96,7 +177,18 @@ impl Sessions {
         let now = pipe_worker::now()?;
         let jobs = self.jobs.as_mut().expect("opt-in listener");
         if request == Request::Window && jobs.window.as_ref().is_none_or(|w| w.replaceable(now)) {
-            jobs.window = Some(Window::new(grant.owner, random()?, now));
+            let id = random()?;
+            jobs.window = Some(match &jobs.reader {
+                Some(reader) => Window::with_status_reader(
+                    grant.owner,
+                    id,
+                    now,
+                    reader.subject,
+                    reader.lifetime,
+                )
+                .context("invalid reader policy")?,
+                None => Window::new(grant.owner, id, now),
+            });
         }
         let Some(window) = jobs.window.as_mut() else {
             return answer(Reply::Unknown);
@@ -105,6 +197,8 @@ impl Sessions {
             return Ok(Admission::Reply(LoginReply::Denied));
         };
         match request {
+            // Only the separate, immutable path can produce a reader receipt.
+            Request::Status(_) => Ok(Admission::Reply(LoginReply::Denied)),
             Request::Window => Ok(Admission::Reply(guard.window(now))),
             Request::Lookup(op) => answer(guard.lookup(op, now)),
             Request::Inspect(job) => {
@@ -156,7 +250,7 @@ impl Sessions {
                 let reservation = Job::staged(grant.owner, spec, self.reaper.clone())?;
                 #[cfg(target_os = "linux")]
                 if !reservation.fits_slot() {
-                    return Ok(unavailable);
+                    return answer(Reply::DeadlineRefused);
                 }
                 let job = JobRef(random()?);
                 if let Decision::Reply(reply) = guard.claim(
@@ -272,7 +366,7 @@ mod tests {
             return Ok(());
         }
         let mut s = Sessions::default();
-        s.enable_jobs();
+        s.enable_jobs(Default::default())?;
         let Admission::Reply(LoginReply::Jobs(Reply::Window(window))) =
             login(&mut s, Request::Window)?
         else {
@@ -354,7 +448,7 @@ mod tests {
                 login(&mut s, Request::Window)?,
                 Admission::Reply(LoginReply::Denied)
             );
-            s.enable_jobs();
+            s.enable_jobs(Default::default())?;
             let Admission::Reply(LoginReply::Jobs(Reply::Window(window))) =
                 login(&mut s, Request::Window)?
             else {

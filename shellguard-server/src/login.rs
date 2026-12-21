@@ -2,10 +2,12 @@
 //! receive path `B`. The host supplies entropy, verifies credentials, and
 //! applies admission policy. Only an attachment holds a welcome key.
 
+use crate::jobs::StatusReceipt;
 use alloc::vec::Vec;
 use core::{ops::Range, time::Duration};
 use shellguard_protocol::{
     Hash, Id, LoginReply, MAX_PAYLOAD, Msg, SessionRequest,
+    jobs::{JobRef, Reply, Request},
     proof::{Assembly, Progress},
     valid_size,
 };
@@ -28,6 +30,8 @@ pub struct Time {
 pub enum Admission {
     /// Attachment identifier and slot, with slot zero reserved for commands.
     Welcome(Id, u8),
+    /// Resolve against the live reader grant at delivery, including retries.
+    Status(StatusReceipt),
     /// A decision carrying no attachment key.
     Reply(LoginReply),
 }
@@ -88,6 +92,7 @@ pub enum Action<B> {
 pub struct Decision<B> {
     exchange: Exchange<B>,
     packet: Vec<u8>,
+    status: Option<JobRef>,
 }
 
 impl<B: Copy> Decision<B> {
@@ -120,13 +125,15 @@ impl<B> Completion<B> {
     }
 }
 
-/// A bounded challenge, one verification, and two independent receipts.
+/// A bounded challenge, one verification, and three independent receipts.
 /// A denial or listing cannot evict an unconfirmed welcome.
 pub struct Login<B> {
     pending: Option<Challenge<B>>,
     verifying: Option<(Duration, Decision<B>)>,
     welcome: Option<Completion<B>>,
     other: Option<Completion<B>>,
+    // A reader query, even a denial, must not displace the owner's reply.
+    status: Option<Completion<B>>,
     next_check: Duration,
 }
 
@@ -137,6 +144,7 @@ impl<B> Default for Login<B> {
             verifying: None,
             welcome: None,
             other: None,
+            status: None,
             next_check: Duration::ZERO,
         }
     }
@@ -153,7 +161,7 @@ impl<B: Copy + Eq> Login<B> {
         {
             self.pending = None;
         }
-        for slot in [&mut self.welcome, &mut self.other] {
+        for slot in [&mut self.welcome, &mut self.other, &mut self.status] {
             if slot.as_ref().is_some_and(|c| {
                 !c.live(now)
                     || matches!(c.reply, Admission::Welcome(id, _) if unconfirmed != Some(id))
@@ -193,6 +201,7 @@ impl<B: Copy + Eq> Login<B> {
             .welcome
             .iter()
             .chain(&self.other)
+            .chain(&self.status)
             .find(|c| c.decision.exchange.attempt == attempt)
         {
             return (c.decision.exchange == exchange && c.decision.packet == packet && c.live(now))
@@ -207,9 +216,7 @@ impl<B: Copy + Eq> Login<B> {
             let valid = match request {
                 SessionRequest::New(_)
                 | SessionRequest::Resume(_)
-                | SessionRequest::Jobs(shellguard_protocol::jobs::Request::Attach(_)) => {
-                    valid_size(cols, rows)
-                }
+                | SessionRequest::Jobs(Request::Attach(_)) => valid_size(cols, rows),
                 _ => size == (0, 0),
             };
             if !valid {
@@ -248,6 +255,10 @@ impl<B: Copy + Eq> Login<B> {
             Decision {
                 exchange,
                 packet: packet.to_vec(),
+                status: match c.offer.request {
+                    SessionRequest::Jobs(Request::Status(job)) => Some(job),
+                    _ => None,
+                },
             },
         ));
         Some(Action::Verify(Proof {
@@ -276,6 +287,16 @@ impl<B: Copy + Eq> Login<B> {
         reply: Admission,
         validity: Option<Range<u64>>,
     ) -> Admission {
+        // Only an opaque receipt for the selected job may cross the reader
+        // boundary. Never cache a pre-encoded summary as an ordinary result.
+        let denied = Admission::Reply(LoginReply::Denied);
+        let reply = match (decision.status, reply) {
+            (Some(job), Admission::Status(snapshot)) if job == snapshot.job => reply,
+            (Some(_), _)
+            | (_, Admission::Status(_))
+            | (_, Admission::Reply(LoginReply::Jobs(Reply::Summary(..)))) => denied,
+            _ => reply,
+        };
         let receipt = Completion {
             decision,
             reply,
@@ -283,9 +304,15 @@ impl<B: Copy + Eq> Login<B> {
             validity,
         };
         if !receipt.live(now) {
-            return Admission::Reply(LoginReply::Unavailable);
+            return if receipt.decision.status.is_some() {
+                denied
+            } else {
+                Admission::Reply(LoginReply::Unavailable)
+            };
         }
-        if matches!(reply, Admission::Welcome(..)) {
+        if receipt.decision.status.is_some() {
+            self.status = Some(receipt);
+        } else if matches!(reply, Admission::Welcome(..)) {
             self.welcome = Some(receipt);
         } else {
             self.other = Some(receipt);
@@ -406,6 +433,7 @@ mod tests {
                 attempt,
                 binding: 1,
             },
+            status: None,
             packet: Msg::Proof(attempt, b"proof")
                 .encode(&mut [0; MAX_PAYLOAD])
                 .unwrap()
@@ -445,6 +473,80 @@ mod tests {
                 matches!(receive(&mut state, expired, 1, Msg::Proof(ATTEMPT, b"proof")), Some(Action::Retry(ATTEMPT, reply)) if reply == denied)
             );
         }
+    }
+
+    #[test]
+    fn status_receipts_have_their_own_slot_and_require_the_original_exchange() {
+        use crate::jobs::{Decision as Claim, Plan, Window};
+        use shellguard_protocol::jobs::{OperationId, Summary};
+        let mut w = Window::<u8, u8>::with_status_reader(1, ID, Duration::ZERO, 2, LOGIN).unwrap();
+        let op = OperationId {
+            window: ID,
+            nonce: ATTEMPT,
+        };
+        let job = JobRef(ID);
+        assert!(matches!(
+            w.authorize(&1).unwrap().claim(
+                op,
+                job,
+                Plan::Shell(None, 80, 24),
+                Duration::ZERO,
+                None
+            ),
+            Claim::Proceed(())
+        ));
+        let snapshot = Admission::Status(
+            w.status(&2, job, Duration::ZERO, || unreachable!())
+                .unwrap(),
+        );
+        let mut cache = Login::default();
+        let known = Admission::Reply(LoginReply::Jobs(Reply::Known(job)));
+        cache.record(NOW, decision(ATTEMPT), known, Some(10..20));
+        let request = |target| Decision {
+            status: Some(target),
+            ..decision(ID)
+        };
+        let denied = Admission::Reply(LoginReply::Denied);
+        let raw = Admission::Reply(LoginReply::Jobs(Reply::Summary(job, Summary::Pending)));
+        for (target, wrong) in [
+            (job, WELCOME),
+            (job, known),
+            (job, raw),
+            (JobRef(ATTEMPT), snapshot),
+        ] {
+            assert_eq!(
+                cache.record(NOW, request(target), wrong, Some(10..20)),
+                denied
+            );
+        }
+        assert_eq!(
+            cache.record(NOW, request(job), snapshot, Some(10..20)),
+            snapshot
+        );
+        let proof = || Msg::Proof(ID, b"proof");
+        assert!(receive(&mut cache, NOW, 2, proof()).is_none());
+        assert!(receive(&mut cache, NOW, 1, Msg::Proof(ID, b"changed")).is_none());
+        for unix in [None, Some(9), Some(20)] {
+            assert!(receive(&mut cache, Time { unix, ..NOW }, 1, proof()).is_none());
+        }
+        assert!(
+            matches!(receive(&mut cache,NOW,1,proof()),Some(Action::Retry(ID,r)) if r == snapshot)
+        );
+        assert!(
+            matches!(receive(&mut cache,NOW,1,Msg::Proof(ATTEMPT,b"proof")),Some(Action::Retry(ATTEMPT,r)) if r == known)
+        );
+        assert!(
+            receive(
+                &mut cache,
+                Time {
+                    elapsed: LOGIN,
+                    ..NOW
+                },
+                1,
+                proof()
+            )
+            .is_none()
+        );
     }
 
     #[test]

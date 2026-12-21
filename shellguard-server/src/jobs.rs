@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::{ops::Range, time::Duration};
 use shellguard_protocol::{
     Id, LoginReply, MAX_INPUT, SessionName,
-    jobs::{JobRef, OperationId, Reply, Request, State},
+    jobs::{JobRef, OperationId, Reply, Request, State, Summary},
     pipe::Command,
     valid_size,
 };
@@ -64,15 +64,33 @@ enum Phase<B> {
 }
 
 struct Record<B> {
+    claimed: Duration,
     operation: OperationId,
     job: JobRef,
     plan: Plan,
     phase: Phase<B>,
 }
 
+/// Fixed host policy. A successful claim binds it to the sole job and
+/// starts the lease. A duplicate can neither issue nor extend a grant.
+struct StatusReader<O> {
+    subject: O,
+    lifetime: Duration,
+}
+
+/// Opaque snapshot for the login cache. Resolve it against the same
+/// window and live grant before the first send and on every retry.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StatusReceipt {
+    window: Id,
+    pub(crate) job: JobRef,
+    summary: Summary,
+}
+
 /// A window belongs to one stable subject under the host's pinned CA.
 pub struct Window<O, B> {
     owner: O,
+    reader: Option<StatusReader<O>>,
     id: Id,
     until: Duration,
     record: Option<Record<B>>,
@@ -89,10 +107,77 @@ impl<O: Eq, B: Eq> Window<O, B> {
     pub fn new(owner: O, id: Id, now: Duration) -> Self {
         Self {
             owner,
+            reader: None,
             id,
             until: now.saturating_add(ADMISSION),
             record: None,
         }
+    }
+
+    /// Enroll one distinct, status-only subject at window creation.
+    /// There is no reader replacement or renewal within a window.
+    pub fn with_status_reader(
+        owner: O,
+        id: Id,
+        now: Duration,
+        subject: O,
+        lifetime: Duration,
+    ) -> Option<Self> {
+        if subject == owner || lifetime.is_zero() {
+            return None;
+        }
+        Some(Self {
+            reader: Some(StatusReader { subject, lifetime }),
+            ..Self::new(owner, id, now)
+        })
+    }
+
+    /// Revoke permanently, including outstanding status receipts.
+    pub fn revoke_status(&mut self) {
+        self.reader = None;
+    }
+
+    fn readable(&self, job: JobRef, now: Duration) -> Option<&Record<B>> {
+        let record = self.record.as_ref()?;
+        (record.job == job && now.checked_sub(record.claimed)? < self.reader.as_ref()?.lifetime)
+            .then_some(record)
+    }
+
+    /// Authenticate the subject and certificate interval in the host.
+    /// Query the host for command completion only after authorization.
+    pub fn status(
+        &self,
+        subject: &O,
+        job: JobRef,
+        now: Duration,
+        complete: impl FnOnce() -> bool,
+    ) -> Option<StatusReceipt> {
+        if subject != &self.reader.as_ref()?.subject {
+            return None;
+        }
+        let record = self.readable(job, now)?;
+        let summary = match &record.phase {
+            Phase::Staging { deadline, .. } if now < *deadline => Summary::Pending,
+            Phase::Staging { .. } | Phase::Cancelled => Summary::Cancelled,
+            Phase::Spent(Some(_)) if complete() => Summary::Complete,
+            Phase::Spent(_) => Summary::DispatchPossible,
+            Phase::Retired => Summary::Retired,
+        };
+        Some(StatusReceipt {
+            window: self.id,
+            job,
+            summary,
+        })
+    }
+
+    /// The login cache separately checks the exact proof, attempt, binding
+    /// and certificate. A retry repeats the original snapshot.
+    pub fn resolve_status(&self, receipt: StatusReceipt, now: Duration) -> Option<Reply> {
+        if self.id != receipt.window {
+            return None;
+        }
+        self.readable(receipt.job, now)?;
+        Some(Reply::Summary(receipt.job, receipt.summary))
     }
 
     /// Only an unused window can be replaced. A spent ID must survive as
@@ -253,6 +338,7 @@ impl<B> Guard<'_, B> {
             _ => return Decision::Reply(LoginReply::Denied),
         };
         *self.record = Some(Record {
+            claimed: now,
             operation: op,
             job,
             plan,

@@ -154,6 +154,7 @@ struct Pair {
     addr: String,
     host: String,
     subject: String,
+    reader: String,
 }
 
 impl Pair {
@@ -197,12 +198,27 @@ impl Pair {
             CLIENT,
         )?;
         let ca = format!("{client}/ca");
-        for name in ["ca", "id_ed25519", "wrong", "local"] {
+        for name in ["ca", "id_ed25519", "wrong", "local", "reader"] {
             let key = format!("{client}/{name}");
             checked(
                 as_user(CLIENT, "ssh-keygen")?.args(["-q", "-N", "", "-t", "ed25519", "-f", &key]),
             )?;
-            if name != "ca" {
+            if name == "reader" {
+                checked(as_user(CLIENT, "ssh-keygen")?.args([
+                    "-q",
+                    "-s",
+                    &ca,
+                    "-I",
+                    "reader",
+                    "-n",
+                    &format!("shellguard-status:{login}"),
+                    "-O",
+                    "clear",
+                    "-V",
+                    "-1m:+15m",
+                    &format!("{key}.pub"),
+                ]))?;
+            } else if name != "ca" {
                 let principal = if name == "local" { &guard } else { &login };
                 checked(as_user(CLIENT, "ssh-keygen")?.args([
                     "-q",
@@ -224,14 +240,21 @@ impl Pair {
             &format!("{keys}/user_ca.pub"),
             &guard,
         )?;
-        let fingerprint = checked(
-            as_user(CLIENT, "ssh-keygen")?.args(["-lf", &format!("{client}/id_ed25519.pub")]),
-        )?;
-        let subject = std::str::from_utf8(&fingerprint)?
-            .split_whitespace()
-            .nth(1)
-            .context("missing fingerprint")?
-            .to_owned();
+        let fingerprint = |file: &str| -> Result<String> {
+            let bytes = checked(as_user(CLIENT, "ssh-keygen")?.args([
+                "-E",
+                "sha256",
+                "-lf",
+                &format!("{client}/{file}.pub"),
+            ]))?;
+            Ok(std::str::from_utf8(&bytes)?
+                .split_whitespace()
+                .nth(1)
+                .context("missing fingerprint")?
+                .to_owned())
+        };
+        let subject = fingerprint("id_ed25519")?;
+        let reader = fingerprint("reader")?;
         Ok(Self {
             client,
             keys,
@@ -243,6 +266,7 @@ impl Pair {
             addr,
             host,
             subject,
+            reader,
         })
     }
 
@@ -652,7 +676,23 @@ impl Pair {
                 .to_owned())
         };
         for missing in [true, false] {
-            let mut units = self.start_with(true, true, &["--jobs"])?;
+            let mut units = self.start_with(
+                true,
+                true,
+                &[
+                    "--jobs",
+                    "--status-reader",
+                    &self.reader,
+                    "--status-seconds",
+                    "120",
+                ],
+            )?;
+            let observer = || -> Result<Command> {
+                let mut cmd = self.client()?;
+                cmd.args(["jobs", "-i", &format!("{}/reader", self.client), &self.host]);
+                Ok(cmd)
+            };
+            check_denial(observer()?.arg("prepare").output()?, "denied")?;
             let slot = Slot::capture(units.slot.clone(), "--system")?;
             let op = call(&["prepare"])?;
             // The default budget exceeds this monitor's lifetime. The
@@ -660,7 +700,7 @@ impl Pair {
             let denied = client()?
                 .args(["submit", &op, "--job", "demo", "--", "/bin/true"])
                 .output()?;
-            check_denial(denied, "unavailable")?;
+            check_denial(denied, "try a shorter --timeout")?;
             let mut args = vec!["submit", &op, "--job", "demo", "--timeout", "60", "--"];
             if missing {
                 args.push("/run/sglab/missing");
@@ -668,6 +708,8 @@ impl Pair {
                 args.extend(["/bin/sh", "-c", "printf ready; exec sleep 90"]);
             }
             let job = call(&args)?;
+            ensure!(checked(observer()?.args(["status", &job]))? == b"pending\n");
+            check_denial(observer()?.args(["inspect", &job]).output()?, "denied")?;
             let inspect = || -> Result<serde_json::Value> {
                 Ok(serde_json::from_str(&call(&["inspect", &job, "--json"])?)?)
             };
@@ -683,6 +725,8 @@ impl Pair {
                 ensure!(inspect()?["termination"] == "stopped");
             }
             wait_until("one-use worker teardown", || slot.retired())?;
+            ensure!(checked(observer()?.args(["status", &job]))? == b"complete\n");
+            check_denial(observer()?.args(["discard", &job]).output()?, "denied")?;
             ensure!(call(&["lookup", &op])? == job);
             ensure!(call(&["start", &job, token])? == job);
             let out = client()?.args(["recover", &job]).output()?;

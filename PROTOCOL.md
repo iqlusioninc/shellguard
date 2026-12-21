@@ -226,7 +226,7 @@ proof delivery requires a fresh login. An uncertain outcome needs the
 
 ### Admission
 
-Before granting any operation, including `List`, the server MUST verify
+Before granting any V0.1 operation, including `List`, the server MUST verify
 all of the following.
 
 1. The issuer matches the pinned CA by SHA-256 fingerprint, and the
@@ -981,6 +981,7 @@ byte in wire order. The `Command` fields below match [Exec](#login).
 | 8 | `Recover(job: JobRef, offsets: Pair<u64?>)` |
 | 9 | `Stop(job: JobRef)` |
 | 10 | `Discard(job: JobRef)` |
+| 11 | `Status(job: JobRef)` |
 
 The outer `LoginReply` tag for Jobs is 6. Successful Attach and Recover
 use Welcome. All other successful actions return a decision without an
@@ -994,9 +995,11 @@ attachment or continuity key.
 | 3 | `Unknown` | Insufficient evidence. Execution cannot be ruled out. |
 | 4 | `Conflict` | Same operation ID, different signed intent. |
 | 5 | `Upload(JobRef, Id, u32)` | Job, upload ID and new generation. |
-| 6 | `Status(JobRef, State)` | Snapshot for the exact job. |
+| 6 | `Status(JobRef, State)` | Detailed owner snapshot for the exact job. |
+| 7 | `Summary(JobRef, Summary)` | Restricted reader snapshot for the exact job. |
+| 8 | `DeadlineRefused` | Reserve cannot fit the worker lifetime. No claim occurred. |
 
-The guard authenticates the owner before disclosing a match. An unused
+For requests 0 through 10 the guard authenticates the owner before disclosing a match. An unused
 window lasts 60 seconds from issue. Asking again during that interval
 returns the same window without extending it. Only one submission can
 claim it. Compare the complete typed Shell or Reserve fields on retry.
@@ -1004,9 +1007,45 @@ Keep the decision through result retention, including after the window
 closes. A duplicate returns the original reference. A restart discards
 the record and rejects all submissions for previous windows.
 
+### Restricted status query
+
+Request 11 has its own credential and policy. Preserve the [login proof](#signed-message)
+and [admission](#admission) checks with two changes for this action alone.
+
+1. The user certificate MUST have exactly one principal, the literal
+   `shellguard-status:` followed by the configured account. It MUST have
+   no extensions and no critical options. The signed account field is
+   still the unprefixed account. The issuer is the same pinned user CA.
+2. Require the certified subject to match the independently pinned
+   reader. Require a distinct pinned owner before issuing a window.
+   Only the owner can claim it. The claim binds the reader grant to that
+   window and job for a fixed monotonic interval starting at claim and
+   excluding the end. A certificate renewal cannot extend the interval.
+
+Check the grant, exact job and revocation at admission and again at
+delivery, including retries. A reader has no operation lookup. Return
+`Denied` for any missing or unauthorized target. Never grant an attachment
+or issue an owner `Status` reply. A successful response is `Summary` with
+the requested `JobRef` and exactly one of the following single-byte tags.
+
+| Tag | Summary | Meaning |
+| ---: | --- | --- |
+| 0 | `Pending` | Command reserved, uploading or ready. |
+| 1 | `DispatchPossible` | Dispatch committed. Launch, liveness and cleanup may be uncertain. |
+| 2 | `Complete` | The command has final output lengths. Success and truncation are both possible. |
+| 3 | `Cancelled` | Dispatch prevented. |
+| 4 | `Retired` | Job record remains after work and results became unavailable. |
+
+Keep one separate, bounded [receipt](#lost-login-replies) for the latest
+reader decision. A retry can repeat that snapshot only while the original
+grant and certificate remain live. Revocation is permanent for this
+listener. It has no effect on execution or on owner access.
+
 ### Staging and dispatch
 
-Reserve starts the original command budget. Generation starts at zero.
+Reserve starts the original command budget. Only an explicit refusal
+before claim can return `DeadlineRefused`. An ambiguous failure must
+never imply that a replacement submission is safe. Generation starts at zero.
 Stage checks the signed [argument length and digest](#starting-a-command)
 against the reservation, compares the current generation and increments
 it without wrapping. Replace any partial upload and bind its successor
@@ -1065,10 +1104,10 @@ rules, with the following changes for jobs.
 
 ### Inspection
 
-Lookup and Inspect do not launch work, issue a key, change stream
+Lookup, Inspect and Status do not launch work, issue a key, change stream
 positions or extend retention. A repeated login receipt can carry an
 older snapshot. Use a fresh attempt for a new observation. When a rekey
-crosses Lookup or Inspect, the CLI can discard that attempt and sign the
+crosses Lookup, Inspect or Status, the CLI can discard that attempt and sign the
 same query once on the new binding. This requires a new attempt ID,
 challenge and proof within the original login deadline. No other action
 gets this retry.
@@ -1113,6 +1152,10 @@ include the SSH string length. The signed login begins with `00 00 00 4b`.
 | Signed Start selection | `00 00 00 22 05 06 J R` |
 | Signed Stop selection | `00 00 00 12 05 09 J` |
 | Signed Discard selection | `00 00 00 12 05 0a J` |
+| Hello for Status | `53 47 4b 02 A 00 00 05 0b J` |
+| Signed Status selection | `00 00 00 12 05 0b J` |
+| Pending reader snapshot | `53 47 4b 05 A 06 07 J 00` |
+| Deadline refusal | `53 47 4b 05 A 06 08` |
 | Stopped command with 5 and 6 unread bytes | `53 47 4b 05 A 06 06 J 04 04 01 00 00 00 00 00 00 00 05 06 01 02` |
 | JobPart at offset 960 | `53 47 4b 19 J U c0 07 02 61 00` |
 | JobAck through byte 961 | `53 47 4b 1a J U c2 07` |

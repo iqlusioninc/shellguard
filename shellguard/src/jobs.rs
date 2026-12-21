@@ -12,7 +12,7 @@ use shellguard_client::jobs::Upload;
 use shellguard_protocol::{
     Hash, Id, Link, LoginReply, SessionName, SessionRequest,
     auth::Identity,
-    jobs::{JobRef, OperationId, Reply, Request, State, Termination, parse_id},
+    jobs::{JobRef, OperationId, Reply, Request, State, Summary, Termination, parse_id},
     keys, parse_jobs, pipe,
 };
 use std::{
@@ -52,6 +52,12 @@ enum Action {
     },
     /// Read status without acknowledging output or closing stdin.
     Inspect {
+        job: JobRef,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read coarse lifecycle status with a dedicated reader certificate.
+    Status {
         job: JobRef,
         #[arg(long)]
         json: bool,
@@ -140,7 +146,9 @@ impl Jobs {
         };
         let as_json = matches!(
             action,
-            Action::Lookup { json: true, .. } | Action::Inspect { json: true, .. }
+            Action::Lookup { json: true, .. }
+                | Action::Inspect { json: true, .. }
+                | Action::Status { json: true, .. }
         );
         let request = match action {
             Action::Prepare => Request::Window,
@@ -149,6 +157,7 @@ impl Jobs {
             Action::Submit(submission) => return control.submit(submission, true),
             Action::Lookup { op, .. } => Request::Lookup(op),
             Action::Inspect { job, .. } => Request::Inspect(job),
+            Action::Status { job, .. } => Request::Status(job),
             Action::Stage {
                 job,
                 generation,
@@ -163,7 +172,15 @@ impl Jobs {
                     Some(token) => token,
                     None => match control.inspect(job)? {
                         State::Ready(token, _) => token,
-                        _ => bail!("job is not ready, inspect it before retrying"),
+                        State::Command(..) => {
+                            bail!("start already decided, use recover {job} to collect the result")
+                        }
+                        State::Reserved(generation, _) => {
+                            bail!("command needs staging at generation {generation}")
+                        }
+                        State::Cancelled => bail!("command was cancelled before dispatch"),
+                        State::Retired => bail!("job retired, results unavailable"),
+                        _ => bail!("job is not a ready command"),
                     },
                 };
                 Request::Start(job, token)
@@ -178,6 +195,9 @@ impl Jobs {
             return Ok(());
         }
         match (request, reply) {
+            (Request::Status(job), Reply::Summary(actual, state)) if job == actual => {
+                println!("{}", summary_name(state));
+            }
             (Request::Window, Reply::Window(window)) => {
                 let op = OperationId {
                     window,
@@ -246,6 +266,10 @@ impl Control {
         let bytes = Zeroizing::new(bytes);
         let job = match self.request(Request::Reserve(op, spec))?.1 {
             Reply::Known(job) => job,
+            Reply::DeadlineRefused => bail!(
+                "command reservation unavailable, try a shorter --timeout (requested {}s)",
+                spec.seconds
+            ),
             reply => return unexpected(reply),
         };
         if upload {
@@ -309,6 +333,9 @@ fn query_json(request: Request, reply: Reply) -> Result<Value> {
         (Request::Lookup(op), Reply::Unknown) => {
             json!({"operation": op.to_string(), "result": "unknown"})
         }
+        (Request::Status(job), Reply::Summary(actual, state)) if job == actual => {
+            json!({"job": job.to_string(), "result": "summary", "state": summary_name(state)})
+        }
         (Request::Inspect(job), Reply::Unknown) => {
             json!({"job": job.to_string(), "result": "unknown"})
         }
@@ -322,6 +349,16 @@ fn query_json(request: Request, reply: Reply) -> Result<Value> {
     };
     value["version"] = json!(1);
     Ok(value)
+}
+
+fn summary_name(state: Summary) -> &'static str {
+    match state {
+        Summary::Pending => "pending",
+        Summary::DispatchPossible => "dispatch-possible",
+        Summary::Complete => "complete",
+        Summary::Cancelled => "cancelled",
+        Summary::Retired => "retired",
+    }
 }
 
 fn state_json(state: State) -> Value {
@@ -410,6 +447,8 @@ mod tests {
         assert!(parse(&["submit", &op, "--job", "demo", "true"]).is_err());
         assert!(parse(&["lookup", &op, "--json"]).is_ok());
         assert!(parse(&["inspect", &job, "--json"]).is_ok());
+        assert!(parse(&["status", &job, "--json"]).is_ok());
+        assert!(parse(&["status", &op]).is_err());
         assert!(parse(&["start", &job]).is_ok());
         assert!(parse(&["discard", &job]).is_ok());
         assert!(parse(&["discard", &op]).is_err());
