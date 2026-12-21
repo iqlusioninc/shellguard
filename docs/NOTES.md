@@ -74,8 +74,10 @@ change the handshake of another application using the same library.
 
 Why split initiations in ShellGuard? The client and daemon know they
 are talking to a paired ShellGuard peer on a path that may traverse a
-subnet router. [The two-piece framing](PROTOCOL.md#fragmented-hybrid-initiations)
-is specific to that deployment. It sits in the portable `Peer` so a
+subnet router. A path that carries a full initiation at login may give
+way to a smaller path before rekey. Always use the same [two-piece
+framing](PROTOCOL.md#fragmented-hybrid-initiations) for hybrid initiations
+on every route. It sits in the portable `Peer` so a
 bare-metal caller and the Unix adapter use the same limits and retries.
 `iq-sanstun` still accepts a complete WireGuard packet and owns the
 cookie check, replay state, handshake timer and channel binding. Moving

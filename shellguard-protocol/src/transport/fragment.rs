@@ -1,4 +1,4 @@
-//! ShellGuard's optional UDP framing for a single, fixed-size hybrid
+//! ShellGuard's UDP framing for a single, fixed-size hybrid
 //! initiation. The pieces have no authority. Only sanstun may accept the
 //! reassembled handshake, send a cookie or establish a return address.
 
@@ -14,7 +14,7 @@ const MAGIC: &[u8; 4] = b"SGF1";
 const INIT: usize = HandshakeProtocol::TailscaleHybrid.initiation_size();
 const HALF: usize = INIT / 2;
 const HEADER: usize = 4 + 1 + 16;
-const FRAME: usize = HEADER + HALF;
+pub(super) const FRAME: usize = HEADER + HALF;
 const SLOTS: usize = 4;
 const LIFETIME: Duration = Duration::from_secs(2);
 
@@ -22,7 +22,8 @@ const LIFETIME: Duration = Duration::from_secs(2);
 const _: () = {
     assert!(INIT == 1348 && FRAME == 695);
     assert!(HandshakeProtocol::TailscaleHybrid.response_size() == 1196);
-    assert!(super::MAX_DATA <= 1196);
+    assert!(FRAME <= super::MAX_DATAGRAM && super::MAX_DATA <= super::MAX_DATAGRAM);
+    assert!(INIT > super::MAX_DATAGRAM);
 };
 
 // Public correlation only. This covers the exact retry type, both MACs
@@ -68,7 +69,7 @@ struct Pending {
     bytes: [u8; HALF],
 }
 
-/// Allocate storage only when the local application selects this mode.
+/// Allocate storage only for hybrid peers.
 /// No datagram can increase the allocation or choose a length or offset.
 pub(super) struct Fragments {
     pending: VecDeque<Pending>,
@@ -103,10 +104,10 @@ impl Fragments {
         packet: &'a [u8],
         now: Timestamp,
     ) -> Option<&'a [u8]> {
-        // Accept ordinary responses, cookies and transport data. A raw
-        // initiation is never an alternative to the selected framing.
+        // Peer::receive has already rejected anything over MAX_DATAGRAM,
+        // including an unframed initiation. Only reassembly can return one.
         if !packet.starts_with(MAGIC) {
-            return (packet.len() <= 1196).then_some(packet);
+            return Some(packet);
         }
         let (header, body) = packet.split_first_chunk::<HEADER>()?;
         let bytes: &[u8; HALF] = body.try_into().ok()?;

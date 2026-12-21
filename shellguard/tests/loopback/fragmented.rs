@@ -4,7 +4,7 @@
 use super::*;
 use std::net::SocketAddr;
 
-const MODE: &str = "--ml-kem-fragmented";
+const MODE: &str = "--ml-kem";
 
 #[test]
 fn fragmented_hybrid_over_ipv4() -> Result<()> {

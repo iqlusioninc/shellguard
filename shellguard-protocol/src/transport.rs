@@ -54,53 +54,20 @@ const MAX_DATA: usize = (HEADER + MAX_PAYLOAD).next_multiple_of(16) + 32;
 
 /// Size a receive buffer for the largest supported UDP payload.
 ///
-/// Standard WireGuard needs at most 1,184 bytes here. With `ml-kem` the
-/// hybrid initiation needs 1,348, even though [`MAX_PAYLOAD`] still limits
-/// every encoded application message to 1,100. Set aside one extra byte
-/// when a datagram API silently truncates packets to the supplied buffer.
-/// A return of more than `MAX_DATAGRAM` then identifies an oversized packet.
+/// Standard WireGuard needs at most 1,184 bytes. With `ml-kem` the
+/// largest datagram is the 1,196-byte response. The 1,348-byte
+/// initiation exists only inside the transport. Allow one extra byte
+/// when the socket API silently truncates oversized datagrams.
 pub const MAX_DATAGRAM: usize = {
     #[cfg(feature = "ml-kem")]
     {
-        HandshakeProtocol::TailscaleHybrid.initiation_size()
+        HandshakeProtocol::TailscaleHybrid.response_size()
     }
     #[cfg(not(feature = "ml-kem"))]
     {
         MAX_DATA
     }
 };
-
-/// Out-of-band selection of handshake and UDP framing. The same mode
-/// applies to every initiation, including retries and either peer's rekeys.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum TransportMode {
-    /// One UDP datagram per WireGuard packet.
-    Native(HandshakeProtocol),
-    /// ShellGuard framing for hybrid initiations on 1,280-byte paths.
-    /// Both peers must explicitly select this experimental mode.
-    #[cfg(feature = "ml-kem")]
-    FragmentedHybrid,
-}
-
-impl TransportMode {
-    /// The underlying handshake. Framing never changes the Noise transcript.
-    pub const fn protocol(self) -> HandshakeProtocol {
-        match self {
-            Self::Native(protocol) => protocol,
-            #[cfg(feature = "ml-kem")]
-            Self::FragmentedHybrid => HandshakeProtocol::TailscaleHybrid,
-        }
-    }
-
-    /// Largest outer UDP payload for this mode, including handshakes.
-    pub fn max_datagram(self) -> usize {
-        match self {
-            Self::Native(p) => MAX_DATA.max(p.initiation_size()).max(p.response_size()),
-            #[cfg(feature = "ml-kem")]
-            Self::FragmentedHybrid => self.protocol().response_size(),
-        }
-    }
-}
 
 /// Authenticated plaintext owned by the receiver.
 ///
@@ -264,7 +231,9 @@ impl Peer {
     }
 
     /// Like [`Peer::new`], but require this handshake on every connection
-    /// and rekey. Both peers must agree before connecting.
+    /// and rekey. Both peers must agree before connecting. With the
+    /// hybrid handshake each initiation calls `emit` twice. Deliver
+    /// the two fragments as separate UDP datagrams.
     pub fn new_with_protocol(
         remote: Option<SocketAddr>,
         secret: Zeroizing<[u8; 32]>,
@@ -273,34 +242,14 @@ impl Peer {
         now: Timestamp,
         protocol: HandshakeProtocol,
     ) -> Result<Self> {
-        Self::new_with_mode(
-            remote,
-            secret,
-            peer,
-            seed,
-            now,
-            TransportMode::Native(protocol),
-        )
-    }
-
-    /// Like [`Peer::new_with_protocol`], with an explicit UDP framing choice.
-    /// In fragmented mode `emit` must send each call as a separate datagram.
-    pub fn new_with_mode(
-        remote: Option<SocketAddr>,
-        secret: Zeroizing<[u8; 32]>,
-        peer: [u8; 32],
-        seed: Zeroizing<[u8; 32]>,
-        now: Timestamp,
-        mode: TransportMode,
-    ) -> Result<Self> {
-        let protocol = mode.protocol();
-        // Cargo combines features across users of sanstun. A different
-        // dependency may enable a larger handshake without increasing
-        // this crate's buffer. Check both directions before creating state.
-        ensure!(
-            protocol.initiation_size() <= MAX_DATAGRAM && protocol.response_size() <= MAX_DATAGRAM,
-            "handshake exceeds this build's datagram limit"
-        );
+        // Another dependency may enable extra sanstun features. Select
+        // only protocols whose UDP framing this build implements.
+        match protocol {
+            HandshakeProtocol::WireGuard => {}
+            #[cfg(feature = "ml-kem")]
+            HandshakeProtocol::TailscaleHybrid => {}
+            _ => anyhow::bail!("unsupported handshake in this build"),
+        }
 
         // Keep the device identity and source rate limiter on the
         // interface. A tunnel below can expire and be recreated while
@@ -324,7 +273,8 @@ impl Peer {
             interface,
             tunnel,
             #[cfg(feature = "ml-kem")]
-            fragments: (mode == TransportMode::FragmentedHybrid).then(fragment::Fragments::new),
+            fragments: (protocol == HandshakeProtocol::TailscaleHybrid)
+                .then(fragment::Fragments::new),
             now,
         })
     }
@@ -685,33 +635,20 @@ impl Link {
         peer: [u8; 32],
         protocol: HandshakeProtocol,
     ) -> Result<Self> {
-        Self::new_with_mode(
-            socket,
-            remote,
-            secret,
-            peer,
-            TransportMode::Native(protocol),
-        )
-    }
-
-    /// Like [`Link::new_with_protocol`], with an explicit UDP framing choice.
-    pub fn new_with_mode(
-        socket: UdpSocket,
-        remote: Option<SocketAddr>,
-        secret: Zeroizing<[u8; 32]>,
-        peer: [u8; 32],
-        mode: TransportMode,
-    ) -> Result<Self> {
         socket.set_nonblocking(true)?;
         let now = Timestamp::now();
         let mut seed = Zeroizing::new([0u8; 32]);
         SysRng
             .try_fill_bytes(&mut *seed)
             .context("could not seed WireGuard")?;
-        let mut peer = Peer::new_with_mode(remote, secret, peer, seed, now, mode)?;
+        let mut peer = Peer::new_with_protocol(remote, secret, peer, seed, now, protocol)?;
         let clock = Instant::now();
         peer.connect(|bytes, endpoint| {
-            send_result(socket.send_to(bytes, endpoint), bytes.len(), true)
+            send_result(
+                socket.send_to(bytes, endpoint),
+                bytes.len(),
+                protocol != HandshakeProtocol::WireGuard,
+            )
         })?;
         Ok(Self {
             peer,
@@ -828,14 +765,15 @@ fn udp(socket: &UdpSocket) -> impl FnMut(&[u8], SocketAddr) -> Result<bool> + '_
 }
 
 #[cfg(feature = "std")]
-fn send_result(result: io::Result<usize>, len: usize, initial: bool) -> Result<bool> {
+fn send_result(result: io::Result<usize>, len: usize, initial_hybrid: bool) -> Result<bool> {
     match result {
         Ok(n) => Ok(n == len),
-        // Surface a local refusal of the first large client initiation.
+        // Report a local refusal of either initial hybrid fragment.
         // Later route errors must never tear down a listener or a live link.
-        Err(e) if initial && len > MAX_DATA && e.raw_os_error() == Some(nix::libc::EMSGSIZE) => {
-            Err(e).with_context(|| format!("cannot send {len}-byte handshake, check the path MTU"))
-        }
+        Err(e) if initial_hybrid && e.raw_os_error() == Some(nix::libc::EMSGSIZE) => Err(e)
+            .with_context(|| {
+                format!("cannot send {len}-byte handshake fragment, check the path MTU")
+            }),
         Err(e) if transient(&e) => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -972,22 +910,22 @@ mod tests {
     fn mtu_failure_is_reported_only_for_the_first_hybrid_initiation() -> Result<()> {
         let hybrid = HandshakeProtocol::TailscaleHybrid;
         let large = || Err(io::Error::from_raw_os_error(nix::libc::EMSGSIZE));
-        let error = send_result(large(), hybrid.initiation_size(), true).unwrap_err();
-        assert!(error.to_string().contains("1348-byte handshake"));
+        let error = send_result(large(), fragment::FRAME, true).unwrap_err();
+        assert!(error.to_string().contains("695-byte handshake fragment"));
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
             Some(nix::libc::EMSGSIZE)
         );
-        for len in [hybrid.initiation_size(), hybrid.response_size(), MAX_DATA] {
+        for len in [fragment::FRAME, hybrid.response_size(), MAX_DATA] {
             assert!(!send_result(large(), len, false)?);
         }
         assert!(!send_result(
             large(),
             HandshakeProtocol::WireGuard.initiation_size(),
-            true
+            false
         )?);
         let busy = Err(io::Error::from_raw_os_error(nix::libc::ENOBUFS));
-        assert!(!send_result(busy, hybrid.initiation_size(), true)?);
+        assert!(!send_result(busy, fragment::FRAME, true)?);
         Ok(())
     }
 
@@ -1007,28 +945,28 @@ mod tests {
     }
 
     fn pair() -> Result<(Link, Link)> {
-        pair_with_mode(TransportMode::Native(HandshakeProtocol::WireGuard))
+        pair_with_protocol(HandshakeProtocol::WireGuard)
     }
 
-    fn pair_with_mode(mode: TransportMode) -> Result<(Link, Link)> {
+    fn pair_with_protocol(protocol: HandshakeProtocol) -> Result<(Link, Link)> {
         let client = Zeroizing::new(rand::random::<[u8; 32]>());
         let server = Zeroizing::new(rand::random());
         let public = |key| PublicKey::from(&sanstun::StaticSecret::from(key)).to_bytes();
-        let mut listener = Link::new_with_mode(
+        let mut listener = Link::new_with_protocol(
             UdpSocket::bind("127.0.0.1:0")?,
             None,
             server,
             public(client.clone()),
-            mode,
+            protocol,
         )?;
         let peer = listener.socket.local_addr()?;
         assert!(listener.send(b"early")?.is_none());
-        let dialer = Link::new_with_mode(
+        let dialer = Link::new_with_protocol(
             UdpSocket::bind("127.0.0.1:0")?,
             Some(peer),
             client,
             listener.peer.interface.static_public().to_bytes(),
-            mode,
+            protocol,
         )?;
         Ok((dialer, listener))
     }
@@ -1110,17 +1048,14 @@ mod tests {
 
     #[test]
     fn delayed_packet_keeps_its_original_binding_across_rekey() -> Result<()> {
-        check_rekey(TransportMode::Native(HandshakeProtocol::WireGuard))?;
+        check_rekey(HandshakeProtocol::WireGuard)?;
         #[cfg(feature = "ml-kem")]
-        {
-            check_rekey(TransportMode::Native(HandshakeProtocol::TailscaleHybrid))?;
-            check_rekey(TransportMode::FragmentedHybrid)?;
-        }
+        check_rekey(HandshakeProtocol::TailscaleHybrid)?;
         Ok(())
     }
 
-    fn check_rekey(mode: TransportMode) -> Result<()> {
-        let (mut client, mut server) = pair_with_mode(mode)?;
+    fn check_rekey(protocol: HandshakeProtocol) -> Result<()> {
+        let (mut client, mut server) = pair_with_protocol(protocol)?;
         let hash = deliver(&mut client, &mut server, b"before")?;
 
         // Leave a packet queued on the old socket while negotiating new keys.
@@ -1194,25 +1129,22 @@ mod tests {
 
     #[test]
     fn loopback_expiry_creates_a_fresh_binding() -> Result<()> {
-        check_expiry(TransportMode::Native(HandshakeProtocol::WireGuard))?;
+        check_expiry(HandshakeProtocol::WireGuard)?;
         #[cfg(feature = "ml-kem")]
-        {
-            check_expiry(TransportMode::Native(HandshakeProtocol::TailscaleHybrid))?;
-            check_expiry(TransportMode::FragmentedHybrid)?;
-        }
+        check_expiry(HandshakeProtocol::TailscaleHybrid)?;
         Ok(())
     }
 
-    fn check_expiry(mode: TransportMode) -> Result<()> {
-        let (mut client, mut server) = pair_with_mode(mode)?;
+    fn check_expiry(protocol: HandshakeProtocol) -> Result<()> {
+        let (mut client, mut server) = pair_with_protocol(protocol)?;
         let hash = deliver(&mut client, &mut server, b"before")?;
         // Advance beyond WireGuard's longest inactivity deadline.
         for link in [&mut client, &mut server] {
             link.peer.now += Duration::from_secs(600);
         }
         assert_ne!(deliver(&mut client, &mut server, b"after")?, hash);
-        assert_eq!(client.peer.tunnel.handshake_protocol(), mode.protocol());
-        assert_eq!(server.peer.tunnel.handshake_protocol(), mode.protocol());
+        assert_eq!(client.peer.tunnel.handshake_protocol(), protocol);
+        assert_eq!(server.peer.tunnel.handshake_protocol(), protocol);
         assert_eq!(
             server.send_for(b"receipt", Some(hash))?,
             Delivery::BindingChanged
@@ -1231,24 +1163,24 @@ mod memory {
         assert_eq!(MAX_DATA, 1184);
         assert_eq!(
             MAX_DATAGRAM,
-            if cfg!(feature = "ml-kem") { 1348 } else { 1184 }
+            if cfg!(feature = "ml-kem") { 1196 } else { 1184 }
         );
-        exchange(None, None, 148, 92)
+        exchange(None, None, &[148], 92)
     }
 
     #[cfg(feature = "ml-kem")]
     #[test]
     fn hybrid_requires_both_peers_to_opt_in() -> Result<()> {
         let hybrid = Some(HandshakeProtocol::TailscaleHybrid);
-        exchange(hybrid, hybrid, 1348, 1196)?;
-        exchange(hybrid, None, 1348, 0)?;
-        exchange(None, hybrid, 148, 0)
+        exchange(hybrid, hybrid, &[695, 695], 1196)?;
+        exchange(hybrid, None, &[695, 695], 0)?;
+        exchange(None, hybrid, &[148], 0)
     }
 
     fn exchange(
         initiator: Option<HandshakeProtocol>,
         responder: Option<HandshakeProtocol>,
-        init_len: usize,
+        init_lens: &[usize],
         reply_len: usize,
     ) -> Result<()> {
         let now = Timestamp::from_second(1_800_000_000)?;
@@ -1266,32 +1198,40 @@ mod memory {
         };
         let mut client = make(Some(b), 1, 2, 3, initiator)?;
         let mut server = make(None, 2, 1, 4, responder)?;
-        let mut to_server = Vec::new();
-        let mut to_client = Vec::new();
+        let mut initiations = Vec::new();
         client.connect(|packet, dst| {
             assert_eq!(dst, b);
-            to_server.extend_from_slice(packet);
+            initiations.push(packet.to_vec());
             Ok(true)
         })?;
         assert!(client.deadline().is_some());
-        assert_eq!(to_server.len(), init_len);
-        server.receive(a, &to_server, |packet, dst| {
-            assert_eq!(dst, a);
-            to_client.extend_from_slice(packet);
-            Ok(true)
-        })?;
-        assert_eq!(to_client.len(), reply_len);
+        assert!(
+            initiations
+                .iter()
+                .map(Vec::len)
+                .eq(init_lens.iter().copied())
+        );
 
-        // Under load only a matching initiation should elicit a cookie.
-        // Neither case authorizes the listener to learn the endpoint.
+        // Only a complete, matching initiation may elicit a response
+        // or a cookie. Preserve datagram boundaries for both receivers.
         let mut busy = make(None, 2, 1, 5, responder)?;
         busy.interface = busy.interface.with_handshake_limit(0);
+        let mut to_client = Vec::new();
         let mut cookie = Vec::new();
-        busy.receive(a, &to_server, |packet, dst| {
-            assert_eq!(dst, a);
-            cookie.extend_from_slice(packet);
-            Ok(true)
-        })?;
+        for datagram in &initiations {
+            assert!(to_client.is_empty() && cookie.is_empty());
+            server.receive(a, datagram, |packet, dst| {
+                assert_eq!(dst, a);
+                to_client.extend_from_slice(packet);
+                Ok(true)
+            })?;
+            busy.receive(a, datagram, |packet, dst| {
+                assert_eq!(dst, a);
+                cookie.extend_from_slice(packet);
+                Ok(true)
+            })?;
+        }
+        assert_eq!(to_client.len(), reply_len);
         assert_eq!(cookie.len(), if reply_len == 0 { 0 } else { 64 });
         assert_eq!(busy.endpoint, None);
         assert!(busy.sending_binding().is_none());
@@ -1304,7 +1244,7 @@ mod memory {
         }
         client.receive(b, &to_client, |_, _| Ok(true))?;
         client.tick(now, |_, _| Ok(true))?;
-        to_server.clear();
+        let mut to_server = Vec::new();
         let id = [11; 16];
         let sent = client.transmit(&Msg::Ping(id), None, |packet, dst| {
             assert_eq!(dst, b);

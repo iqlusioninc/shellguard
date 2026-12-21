@@ -42,8 +42,8 @@ use shellguard_client::{
     terminal::{Action, Detach, Event, Record, Terminal},
 };
 use shellguard_protocol::{
-    Delivery, Link, LoginReply, MAX_COLS, MAX_INPUT, MAX_ROWS, Msg, SessionRequest, TransportMode,
-    auth::Identity, keys::random, parse, parse_jobs,
+    Delivery, HandshakeProtocol, Link, LoginReply, MAX_COLS, MAX_INPUT, MAX_ROWS, Msg,
+    SessionRequest, auth::Identity, keys::random, parse, parse_jobs,
 };
 
 #[path = "client/continuity.rs"]
@@ -56,7 +56,7 @@ pub(crate) const TURN: Duration = Duration::from_millis(3);
 /// Test device pairing and reachability without loading a user identity.
 /// Match a fresh random echo so a late reply to another probe cannot
 /// complete this one. A successful ping still leaves user login untested.
-pub fn ping(mut link: Link, addr: SocketAddr, mode: TransportMode) -> Result<()> {
+pub fn ping(mut link: Link, addr: SocketAddr, protocol: HandshakeProtocol) -> Result<()> {
     let id = random()?;
     let start = Instant::now();
     // A successful send requires a completed handshake. Until then the
@@ -80,27 +80,20 @@ pub fn ping(mut link: Link, addr: SocketAddr, mode: TransportMode) -> Result<()>
         }
         thread::sleep(TURN);
     }
-    Err(ping_timeout(addr, mode, next.is_some()))
+    Err(ping_timeout(addr, protocol, next.is_some()))
 }
 
-fn ping_timeout(addr: SocketAddr, mode: TransportMode, sent: bool) -> anyhow::Error {
+fn ping_timeout(addr: SocketAddr, protocol: HandshakeProtocol, sent: bool) -> anyhow::Error {
     let seconds = LOGIN_TIMEOUT.as_secs();
-    match (mode.protocol(), sent) {
+    match (protocol, sent) {
         #[cfg(feature = "ml-kem")]
-        (shellguard_protocol::HandshakeProtocol::TailscaleHybrid, false) => {
-            let flag = if mode == TransportMode::FragmentedHybrid {
-                "--ml-kem-fragmented"
-            } else {
-                "--ml-kem"
-            };
-            anyhow::anyhow!(
-                "no encrypted ping sent to {addr} within {seconds} seconds. \
-                 Check that sgd uses {flag} and the path MTU allows a {}-byte UDP payload",
-                mode.max_datagram()
-            )
-        }
+        (HandshakeProtocol::TailscaleHybrid, false) => anyhow::anyhow!(
+            "no encrypted ping sent to {addr} within {seconds} seconds. \
+             Check that sgd uses --ml-kem and the path MTU allows a {}-byte UDP payload",
+            protocol.response_size()
+        ),
         #[cfg(feature = "ml-kem")]
-        (shellguard_protocol::HandshakeProtocol::TailscaleHybrid, true) => anyhow::anyhow!(
+        (HandshakeProtocol::TailscaleHybrid, true) => anyhow::anyhow!(
             "hybrid handshake with {addr} completed, but no matching pong arrived within {seconds} seconds"
         ),
         _ => anyhow::anyhow!("no authenticated reply from {addr} within {seconds} seconds"),
@@ -527,12 +520,7 @@ mod tests {
         let addr = SocketAddr::from(([127, 0, 0, 1], 51821));
         for sent in [false, true] {
             assert_eq!(
-                ping_timeout(
-                    addr,
-                    TransportMode::Native(shellguard_protocol::HandshakeProtocol::WireGuard),
-                    sent
-                )
-                .to_string(),
+                ping_timeout(addr, HandshakeProtocol::WireGuard, sent).to_string(),
                 "no authenticated reply from 127.0.0.1:51821 within 15 seconds"
             );
         }
@@ -542,14 +530,9 @@ mod tests {
     #[test]
     fn hybrid_mtu_hint_only_before_sending_a_ping() {
         let addr = SocketAddr::from(([0u16; 8], 51821));
-        let fragmented = ping_timeout(addr, TransportMode::FragmentedHybrid, false).to_string();
-        assert!(
-            fragmented.contains("--ml-kem-fragmented")
-                && fragmented.contains("1196-byte UDP payload")
-        );
-        let hybrid = TransportMode::Native(shellguard_protocol::HandshakeProtocol::TailscaleHybrid);
+        let hybrid = HandshakeProtocol::TailscaleHybrid;
         let before = ping_timeout(addr, hybrid, false).to_string();
-        assert!(before.contains("--ml-kem") && before.contains("1348-byte UDP payload"));
+        assert!(before.contains("--ml-kem") && before.contains("1196-byte UDP payload"));
         let after = ping_timeout(addr, hybrid, true).to_string();
         assert!(after.contains("no matching pong") && !after.contains("MTU"));
     }

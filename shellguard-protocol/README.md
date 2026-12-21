@@ -45,18 +45,15 @@ every build.
   or without `std`. Pass `HandshakeProtocol::TailscaleHybrid` to
   [`Peer::new_with_protocol`] or `Link::new_with_protocol` on both ends.
   [`Peer::new`] and `Link::new` always select standard WireGuard.
-  Allow for a [`MAX_DATAGRAM`]-byte UDP payload, including the 1,348-byte
-  hybrid initiation. If the socket API silently truncates, receive into
-  `MAX_DATAGRAM + 1` bytes and drop oversized packets. The application
-  payload limit stays unchanged.
+  ShellGuard sends each hybrid initiation in two 695-byte UDP payloads.
+  Queue each emit callback as a separate datagram. The receiver retains
+  at most four incomplete initiations for up to two seconds each.
+  Both peers must support this framing.
 
-For a 1,280-byte path, both endpoints can pass
-`TransportMode::FragmentedHybrid` to [`Peer::new_with_mode`] or
-`Link::new_with_mode` with the `ml-kem` feature. Queue each callback as
-a separate UDP datagram. An initiation produces two callbacks. The
-largest UDP payload in this mode is 1,196 bytes. Size a mode-specific
-buffer with [`TransportMode::max_datagram`]. The receiver retains at
-most four incomplete initiations for up to two seconds each.
+Size UDP buffers for [`MAX_DATAGRAM`], 1,196 bytes with `ml-kem` and 1,184
+without it. If the socket API silently truncates, receive into
+`MAX_DATAGRAM + 1` bytes and drop oversized packets. The application
+payload limit stays unchanged.
 
 ## Driving WireGuard
 
