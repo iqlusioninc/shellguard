@@ -1,5 +1,24 @@
 //! Adapter for the single-operation experiment. Ordinary logins cannot
 //! select work on this listener by label or bypass the dispatch ledger.
+//!
+//! # The build that lost its reply
+//!
+//! Suppose a client's `Start` reached this listener but the reply never
+//! arrived. Three objects can now answer different questions.
+//!
+//! * The [`Window`] remembers the owner's operation and plan. Repeating
+//!   the same accepted start can recover the job reference. A second
+//!   worker cannot take the same argument vector.
+//! * A [`Job`] tracks process observations and two output streams. The
+//!   owner can inspect it and recover output without launching again.
+//! * A [`super::Attachment`] grants access to the streams. Losing the
+//!   reader does not undo the dispatch.
+//!
+//! These records live in this listener's memory. A successful lookup can
+//! show that dispatch was possible. It cannot tell you whether the compiler
+//! wrote a file. See the [jobs design][design] for that distinction.
+//!
+//! [design]: https://github.com/iqlusioninc/shellguard/blob/main/docs/JOBS.md
 
 use super::{Job, Sessions, Shell, Terminal};
 use crate::{
@@ -27,12 +46,16 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+/// Local permission to see a coarse status. Its duration starts when the
+/// operation is claimed. A signal can revoke it before or after the claim.
 struct Reader {
     subject: Owner,
     lifetime: Duration,
     revoked: Arc<AtomicBool>,
 }
 
+/// Keep a reserved command here until a signed start consumes its argv.
+/// Only then does it join the normal [`Sessions`] polling path.
 #[derive(Default)]
 pub(super) struct Jobs {
     window: Option<Window<Owner, ReplyPath>>,
@@ -82,6 +105,9 @@ impl Sessions {
         Ok(())
     }
 
+    /// Authorize a status snapshot without creating an attachment.
+    /// The portable state machine consults only the completion predicate.
+    /// It never receives output bytes, offsets, or a command exit code here.
     pub(super) fn status_login(&self, grant: &Grant, job: JobRef) -> Admission {
         let denied = Admission::Reply(LoginReply::Denied);
         let Some(window) = self.jobs.as_ref().and_then(Jobs::reader_window) else {
@@ -100,6 +126,8 @@ impl Sessions {
             .map_or(denied, Admission::Status)
     }
 
+    /// Resolve the same snapshot on retry, checking that it can still be
+    /// disclosed. The reader's time limit can expire while a reply is lost.
     pub(super) fn status_reply(&self, receipt: StatusReceipt) -> LoginReply {
         self.jobs
             .as_ref()
@@ -124,6 +152,10 @@ impl Sessions {
                 window.revoke_status();
             }
         }
+
+        // When a reservation expires, release its buffers and retain the
+        // decision for lookup. The 300 seconds start at retirement. A
+        // slow upload cannot consume this interval before it starts.
         if let Some(window) = &mut jobs.window
             && window.expire(pipe_worker::now()?)
         {
@@ -144,6 +176,9 @@ impl Sessions {
         }
     }
 
+    /// Accept a fragment of the separately authorized upload. An ACK
+    /// covers a contiguous prefix of argv. Even a complete upload still
+    /// needs the owner's signed `Start` before it can reach a process.
     pub(super) fn job_part(
         &mut self,
         link: &mut ServerLink,
@@ -172,10 +207,15 @@ impl Sessions {
         Ok(())
     }
 
+    /// Apply one signed owner request. First choose the operation window,
+    /// then let its state machine decide whether an OS effect is due.
     pub(super) fn jobs_login(&mut self, grant: Grant, request: Request) -> Result<Admission> {
         let unavailable = Admission::Reply(LoginReply::Unavailable);
         let now = pipe_worker::now()?;
         let jobs = self.jobs.as_mut().expect("opt-in listener");
+
+        // Only a request for a window can create one. A delayed lookup
+        // cannot recreate a missing history or allocate a new worker.
         if request == Request::Window && jobs.window.as_ref().is_none_or(|w| w.replaceable(now)) {
             let id = random()?;
             jobs.window = Some(match &jobs.reader {
@@ -190,12 +230,14 @@ impl Sessions {
                 None => Window::new(grant.owner, id, now),
             });
         }
+
         let Some(window) = jobs.window.as_mut() else {
             return answer(Reply::Unknown);
         };
         let Some(mut guard) = window.authorize(&grant.owner) else {
             return Ok(Admission::Reply(LoginReply::Denied));
         };
+
         match request {
             // Only the separate, immutable path can produce a reader receipt.
             Request::Status(_) => Ok(Admission::Reply(LoginReply::Denied)),
@@ -240,6 +282,8 @@ impl Sessions {
                 answer(Reply::Known(job))
             }
             Request::Reserve(op, spec) => {
+                // A retry must preserve the first reservation's deadline.
+                // Resolve any earlier claim before sampling a new budget.
                 let plan = Plan::Command(spec);
                 if let Some(reply) = guard.prior(op, plan, now) {
                     return Ok(Admission::Reply(reply));
@@ -247,11 +291,15 @@ impl Sessions {
                 if !spec.valid() {
                     return Ok(Admission::Reply(LoginReply::Denied));
                 }
+
+                // Check the absolute deadline against the provisioned
+                // monitor while the worker slot is still unspent.
                 let reservation = Job::staged(grant.owner, spec, self.reaper.clone())?;
                 #[cfg(target_os = "linux")]
                 if !reservation.fits_slot() {
                     return answer(Reply::DeadlineRefused);
                 }
+
                 let job = JobRef(random()?);
                 if let Decision::Reply(reply) = guard.claim(
                     op,
@@ -272,6 +320,9 @@ impl Sessions {
                 }
             }
             Request::Start(job, ready) => {
+                // The transition to Spent returns the uploaded bytes
+                // exactly once. Publish the Job even on launch error so
+                // inspection can explain what the listener observed.
                 let argv = match guard.start(now, job, ready) {
                     Decision::Proceed(argv) => argv,
                     Decision::Reply(reply) => return Ok(Admission::Reply(reply)),
@@ -304,6 +355,8 @@ impl Sessions {
                 let state = match guard.stop(job) {
                     None => return answer(Reply::Unknown),
                     Some(Stop::Command) => {
+                        // A command may have output left to collect.
+                        // Freeze its retained prefixes before answering.
                         let Some(command) = &mut self.job else {
                             return Ok(unavailable);
                         };
@@ -320,6 +373,8 @@ impl Sessions {
                 answer(Reply::Status(job, state))
             }
             Request::Discard(job) => {
+                // Releasing stored output is a separate decision. Protect
+                // an active collector even after the command has exited.
                 let releasable = self.job.as_ref().is_some_and(|j| {
                     j.complete() && (self.active.is_none() || j.contact.elapsed() >= super::QUIET)
                 });

@@ -1,5 +1,26 @@
-//! A pipe client keeps the two local writers independent. A slow consumer
-//! can fill its own window without stopping stdin, heartbeats, or rekey.
+//! Run one program with three independent byte streams.
+//!
+//! Consider `printf abc | sg host -- wc -c`. The local shell creates
+//! the pipe into `sg`. The remote account gets the program `wc` and one
+//! argument `-c`, without an intervening shell or pseudo-terminal.
+//!
+//! 1. The login signs the digest and length of `wc\0-c\0`. A welcome
+//!    reserves the command. [`Streams`] sends those six bytes first.
+//! 2. Once the server acknowledges that prefix, [`Pipes::fill`] can read
+//!    `abc`. Stdin occupies offsets `[6, 9)`. EOF fixes the final offset
+//!    at 9. The child sees only the three payload bytes before EOF.
+//! 3. The answer starts at stdout offset 0. Each [`Sink`] reports its
+//!    own completed writes. A blocked stderr writer need not keep this
+//!    answer from reaching the local pipeline.
+//! 4. [`run`] returns the result after both writers reach the lengths
+//!    reported by the server. The terminal client can skip intermediate
+//!    repaints. Here even a single missing byte would change the result.
+//!
+//! After a disconnect, [recover a named command][recover] with a fresh
+//! login. Recovery has no argument prefix, closes stdin, and can resume
+//! the two output streams at different positions.
+//!
+//! [recover]: https://github.com/iqlusioninc/shellguard#collect-a-command-after-a-disconnect
 
 use crate::client::{self, Admission, RETRY, Shutdown, TURN, continuity};
 use anyhow::{Context, Result, bail, ensure};
@@ -29,6 +50,8 @@ use zeroize::Zeroizing;
 
 type Bytes = Zeroizing<Vec<u8>>;
 
+/// One bounded queue and one blocking writer per output descriptor.
+/// The network thread can keep the link alive while the OS blocks a write.
 struct Sink {
     queue: Option<SyncSender<Bytes>>,
     release_stdio: bool,
@@ -50,6 +73,10 @@ impl Sink {
                 } else {
                     file.write_all(&bytes)
                 };
+
+                // Count original bytes. Escaping a single control byte
+                // can write several characters but advances the wire
+                // offset by exactly one.
                 let failed = result.is_err();
                 if done.send(result.map(|_| bytes.len())).is_err() || failed {
                     break;
@@ -67,9 +94,14 @@ impl Sink {
         let Some(queue) = &self.queue else {
             return Ok(());
         };
+
+        // Suppose bytes [20, 40) are queued but the writer has completed
+        // only through byte 19. Keep the ACK at 20. Advancing to 40 would
+        // let the server discard data still waiting in a local queue.
         for result in self.writes.try_iter() {
             streams.written(stream, result?)?;
         }
+
         if streams.output_closed(stream) {
             // The writer has its own duplicate. Release both descriptors
             // promptly so a downstream reader can observe EOF while the
@@ -84,6 +116,9 @@ impl Sink {
             }
             return Ok(());
         }
+
+        // A full queue leaves the frame at the head of this stream.
+        // The next poll can still drain the other stream and service stdin.
         streams.queue_output(stream, |bytes| {
             match queue.try_send(Zeroizing::new(bytes.to_vec())) {
                 Ok(()) => Ok(true),
@@ -94,6 +129,8 @@ impl Sink {
     }
 }
 
+/// A program can emit arbitrary binary data. Keep terminal destinations
+/// readable with ASCII escapes. A redirected file receives the original bytes.
 fn terminal_text(bytes: &[u8]) -> Vec<u8> {
     let mut safe = Vec::with_capacity(bytes.len());
     for &b in bytes {
@@ -105,6 +142,9 @@ fn terminal_text(bytes: &[u8]) -> Vec<u8> {
     safe
 }
 
+/// Connect the protocol's byte offsets to the local descriptors. Under
+/// `--log-file`, `remote_stderr` holds the original descriptor so remote
+/// output and local diagnostics continue to go to separate destinations.
 struct Pipes {
     streams: Streams,
     sinks: Option<[Sink; 2]>,
@@ -115,6 +155,10 @@ impl Pipes {
     fn receive(&mut self, message: Message<'_>) -> Result<()> {
         let closed = self.streams.input_closed();
         self.streams.receive(message)?;
+
+        // Only the first Status establishes both starting positions.
+        // In recovery either position may default to the remote base.
+        // A later status must never recreate or rewind a local writer.
         if self.sinks.is_none() && self.streams.outputs_ready() {
             self.sinks = Some([
                 Sink::new(io::stdout(), true)?,
@@ -124,6 +168,9 @@ impl Pipes {
                 },
             ]);
         }
+
+        // The remote reader can finish early. Release the local pipe's
+        // read end so an upstream producer can observe that closure.
         if !closed && self.streams.input_closed() && !io::stdin().is_terminal() {
             rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
         }
@@ -145,6 +192,10 @@ impl Pipes {
     fn fill(&mut self) -> Result<()> {
         let stdin = io::stdin();
         let mut buf = Zeroizing::new([0; MAX_INPUT]);
+
+        // Read only while there is window space. A zero-timeout poll with
+        // no event means "try later". An actual zero-byte read means EOF
+        // and fixes the length advertised in future polls.
         while self.streams.can_read() {
             let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
             match poll(&mut fds, 0u16) {
@@ -162,6 +213,9 @@ impl Pipes {
     }
 }
 
+/// Authenticate once and drive a command through its final local writes.
+/// A [handover](continuity) preserves the streams. A fresh recovery builds
+/// new ones at the negotiated absolute offsets.
 pub fn run(
     mut link: Link,
     user: &str,
@@ -172,6 +226,7 @@ pub fn run(
 ) -> Result<i32> {
     let shutdown = Shutdown::listen()?;
     let stdin = io::stdin();
+
     // Recovery displays remote text even though it never sends stdin.
     // Both modes must discard queued typeahead before returning the TTY.
     // A background recovery never reads stdin and must not take the
@@ -185,6 +240,9 @@ pub fn run(
     let _tty = (stdin.is_terminal() && !background_recovery)
         .then(|| client::Tty::enter(stdin.as_fd()))
         .transpose()?;
+
+    // Validate the exact prefix before asking the server to reserve a
+    // command. Both execution and recovery use attachment number zero.
     let mut pipes = Pipes {
         streams: Streams::new(request, header)?,
         sinks: None,
@@ -217,6 +275,7 @@ pub fn run(
         _ => bail!("command login refused"),
     };
     drop(identity);
+
     let jobs = matches!(request, SessionRequest::Jobs(_));
     let mut approved = Point { binding, epoch: 0 };
     let start = Instant::now();
@@ -228,6 +287,10 @@ pub fn run(
         };
         link.tick()?;
         let now = Instant::now();
+
+        // A delayed packet might belong to an earlier handshake, or to
+        // an earlier epoch of this attachment. Check both before changing
+        // offsets. Limit the burst so local I/O still gets a turn.
         for _ in 0..64 {
             let Some((received, packet)) = link.recv()? else {
                 break;
@@ -250,8 +313,9 @@ pub fn run(
             }
         }
 
-        // Only a local interruption or pipe error requests cancellation.
-        // A connection error leaves the result available to a fresh login.
+        // Request cancellation on a local interruption or pipe error.
+        // A lost connection alone leaves the job eligible for recovery.
+        // In jobs mode Cancel releases the reader and preserves the result.
         if let Err(error) = shutdown.check().and_then(|_| pipes.progress()) {
             close(&mut link, approved.binding, scope, Message::Cancel);
             return Err(error).context(if jobs {
@@ -260,6 +324,9 @@ pub fn run(
                 "command interrupted, requested cancellation"
             });
         }
+
+        // Exit status may arrive ahead of output. Finish only when both
+        // completed write positions equal the reported final lengths.
         if let Some((acks, exit)) = pipes.streams.finished() {
             close(&mut link, approved.binding, scope, Message::Finish(acks));
             return Ok(match exit {
@@ -279,6 +346,10 @@ pub fn run(
             "no reply for 60 seconds"
         );
         let elapsed = now.duration_since(start);
+
+        // A probe can restart transport progress without sending any
+        // job data. A new handshake needs a confirmed handover before
+        // outstanding frames can travel at their original byte offsets.
         let Some(local) = link.sending_binding() else {
             if pipes.streams.ping_due(elapsed) {
                 Msg::Ping(random()?).send_on(&mut link, approved.binding)?;
@@ -291,6 +362,9 @@ pub fn run(
             pipes.streams.resend();
             continue;
         }
+
+        // Hand the sender a positive result only for a real send on the
+        // approved channel. Deferred frames stay eligible for retry.
         pipes.streams.pump(elapsed, |message| {
             let msg = Msg::Pipe(scope, message);
             Ok(matches!(msg.send_on(&mut link, local)?, Delivery::Sent(_)))

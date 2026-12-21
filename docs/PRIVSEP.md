@@ -1,5 +1,7 @@
 # Privilege separation for multi-user ShellGuard
 
+[Reading guide](README.md) / [Implemented Linux services](#linux-privsep) / [Two-account test](../sgd/tests/privsep.md)
+
 **Proposed Linux architecture.** Start one independently provisioned
 service per Unix account. The host service manager assigns credentials
 and connects processes before any packet arrives. A packet can request
@@ -330,7 +332,7 @@ binary payloads decode successfully.
 
 ### Optional jobs status reader
 
-The [jobs experiment](README.md#grant-status-access) adds one local
+The [jobs experiment](../README.md#grant-status-access) adds one local
 reader enrollment outside V0.1. The provisioned `--subject` remains
 the only owner, including before the first claim and after revocation.
 An explicit second fingerprint and [status-only certificate](PROTOCOL.md#restricted-status-query)
@@ -979,13 +981,13 @@ Bare `sgd` runs in ordinary mode. Administrators can opt into
 The listener logs the mode and job `no_new_privs` setting at startup.
 It never falls back to launching jobs under its own UID.
 
-The [account model](sgd/examples/privsep/accounts.rs) explores synthetic
+The [account model](../sgd/examples/privsep/accounts.rs) explores synthetic
 authorization decisions, grant expiry, lost startup reports, cleanup
-and restart. A [manager probe](sgd/examples/privsep/supervision.rs)
+and restart. A [manager probe](../sgd/examples/privsep/supervision.rs)
 checks systemd timeouts using stable invocation and cgroup references.
 These tests cover future policies beyond the current daemon.
 
-The [VM test](sgd/tests/privsep.md) runs the real client against two
+The [VM test](../sgd/tests/privsep.md) runs the real client against two
 independent listeners. Each listener has **one prestarted worker and
 one launch for its lifetime**. This tests the Unix boundary before
 introducing a pool, a replenishment API, or any privileged launcher.
@@ -1027,7 +1029,7 @@ cleanup before changing enrollment or starting a fresh instance.
 
 #### Independent deadline monitor
 
-The [monitor](sgd/src/slot/monitor.rs) starts an absolute Linux
+The [monitor](../sgd/src/slot/monitor.rs) starts an absolute Linux
 `CLOCK_BOOTTIME` timer for its own lifetime ceiling and registers a fresh
 instance ID. The manager binds one worker to that monitor and to its
 listener. The monitor never receives a PID, service name, command,
@@ -1057,7 +1059,7 @@ path or descriptor. It has no management privileges.
 
 The listener is trusted to choose the correct deadline. The monitor
 bounds it but cannot validate the signed operation. The manager must
-install the [unit dependencies and watchdog](sgd/tests/privsep.md).
+install the [unit dependencies and watchdog](../sgd/tests/privsep.md).
 An acknowledgment confirms timer installation only. It cannot attest to
 the manager configuration, ongoing health or completed teardown. Stop
 latency includes scheduling, watchdog detection on stalls and manager

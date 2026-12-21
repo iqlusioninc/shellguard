@@ -58,6 +58,7 @@ Press **Ctrl-]** to detach. List the sessions, then reconnect to `build`.
 Resuming requires a fresh login. If the session is gone, `-r` reports
 an error. Type `exit` in the remote shell to end the session.
 
+[Protocol tour](https://github.com/iqlusioninc/shellguard/blob/main/docs/TOUR.md) |
 [Command reference](https://github.com/iqlusioninc/shellguard#cli) |
 [Session lifetime](https://github.com/iqlusioninc/shellguard#detach-resume-and-expiry) |
 [Limitations](https://github.com/iqlusioninc/shellguard#limits-and-next-steps)

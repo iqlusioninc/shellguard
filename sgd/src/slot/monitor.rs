@@ -1,6 +1,12 @@
 //! A third fixed UID owns the timer. It has no worker socket, PID or
 //! service-manager control API. The manager binds a single worker unit
 //! to this process and stops that unit when the monitor exits or stalls.
+//!
+//! Two failures need different clocks. A running monitor can observe the
+//! job's absolute deadline through a Linux timer descriptor. A stopped
+//! monitor cannot observe anything. Its service manager has to notice
+//! the missing watchdog heartbeats and stop the associated worker.
+//! [`run`] sends those heartbeats from the same loop that polls the timer.
 
 use super::{Channel, Header, Id, VERSION, identity, local_user, now, readable};
 use anyhow::{Context, Result, ensure};
@@ -51,6 +57,8 @@ fn receive(channel: &Channel, kind: u8) -> Result<(Id, Duration)> {
     Ok((id, limit))
 }
 
+/// The listener's connection to the deadline monitor. Its `ceiling` is
+/// fixed when the monitor starts, before any job arrives.
 pub(super) struct Monitor {
     channel: Channel,
     ceiling: Duration,
@@ -101,8 +109,10 @@ impl Monitor {
         end <= self.ceiling
     }
 
-    // Only the fresh channel and its random instance ID name a slot. Never
-    // accept a shorter arm acknowledgment as authority for the original end.
+    /// Arm exactly the requested command deadline or the site ceiling
+    /// for an interactive shell. Return the earlier of that end and the
+    /// startup cutoff. For example, if startup has two seconds left and
+    /// the command has one, the worker gets at most one second to launch.
     pub(super) fn arm(
         &self,
         id: Id,
@@ -115,6 +125,9 @@ impl Monitor {
             now()? < launch_by && self.covers(end),
             "outside monitor lifetime"
         );
+
+        // Only the fresh channel and its random instance ID name a slot.
+        // Match the exact end so both processes enforce the same budget.
         send(&self.channel, ARM, id, end)?;
         ensure!(
             readable(&self.channel, Some(launch_by.saturating_sub(now()?)))?,
@@ -132,6 +145,8 @@ impl Monitor {
     }
 }
 
+/// A one-shot timer on the same suspend-aware clock the worker reads.
+/// Using an absolute deadline charges the exchange itself to the budget.
 fn timer(end: Duration, ceiling: Duration) -> Result<OwnedFd> {
     ensure!(
         now()? < end && end <= ceiling,
@@ -193,12 +208,16 @@ pub(crate) fn run(listener: &str, seconds: u32) -> Result<()> {
     )?;
     rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
     let heartbeat = watchdog()?;
+
+    // Bound even an idle slot. Start the timer before advertising the
+    // instance and its ceiling to the listener.
     let id = shellguard_protocol::keys::random()?;
     let ceiling = now()?
         .checked_add(Duration::from_secs(seconds.into()))
         .context("deadline overflow")?;
     let mut alarm = timer(ceiling, ceiling)?;
     send(&channel, READY, id, ceiling)?;
+
     let mut armed = false;
     loop {
         heartbeat.send(b"WATCHDOG=1")?;
@@ -209,6 +228,8 @@ pub(crate) fn run(listener: &str, seconds: u32) -> Result<()> {
         poll(&mut fds, 250u16)?;
         let timer_event = fds[0].revents().context("invalid timer events")?;
         let control = fds[1].revents().context("invalid control events")?;
+
+        // If the request and timer were ready together, expiry wins.
         if !timer_event.is_empty() {
             ensure!(timer_event.contains(PollFlags::POLLIN), "timer lost");
             eprintln!("slot timer expired");
@@ -217,12 +238,16 @@ pub(crate) fn run(listener: &str, seconds: u32) -> Result<()> {
         if control.is_empty() {
             continue;
         }
+
         // EOF or any second request stops the slot. It can never rearm it.
         if armed || control.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
             return Ok(());
         }
         let (requested, end) = receive(&channel, ARM)?;
         ensure!(requested == id, "stale monitor request");
+
+        // Install the new deadline before acknowledging it. This reply
+        // permits the listener to release the job's descriptors.
         alarm = timer(end, ceiling)?;
         armed = true;
         ensure!(now()? < end, "expired before acknowledgement");

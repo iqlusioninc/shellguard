@@ -7,11 +7,19 @@
 [![License](https://img.shields.io/crates/l/shellguard.svg)](#license)
 
 ShellGuard is a Rust experiment in remote shells and commands over WireGuard.
-The `sg` client and `sgd` server exchange UDP datagrams directly. The server
-runs an interactive shell in a PTY, consumes its output continuously, and
-sends the current screen on demand. A reconnect can skip the entire output
-history. For a [piped command](#commands-and-pipes), the server instead
-preserves each byte until the client acknowledges writing it.
+Imagine closing your laptop halfway through a build. When you open it on
+another network, you want the prompt and the last page of compiler output.
+If you were copying the resulting binary, you want **every byte**.
+
+The `sg` client and `sgd` daemon use the same encrypted UDP path for both.
+For a terminal, `sgd` runs the shell on a pseudoterminal (PTY) and keeps
+the screen up to date while you're away. The client can skip obsolete
+redraws. For a pipe, each end tracks how many bytes the other has accepted.
+
+**[Follow a shell from the first packet to the next network](docs/TOUR.md)**
+or [browse the documentation by topic](docs/README.md).
+
+## Before you try it
 
 ShellGuard pairs one WireGuard peer with one unprivileged Unix account.
 **Only use disposable keys, a dedicated test CA, and an isolated test account.**
@@ -28,22 +36,29 @@ remain restricted. The client cannot choose this policy. An elevated process
 can survive detach and accept input on resume. Use a separate account
 for administrative access.
 
-On Linux, [`sgd privsep`](PRIVSEP.md#linux-privsep) opts into privilege
+On Linux, [`sgd privsep`](docs/PRIVSEP.md#linux-privsep) opts into privilege
 separation. A service manager provisions a listener, deadline monitor
 and single-use worker under three distinct UIDs per account. The listener
 still controls the job. The [disposable VM test](sgd/tests/privsep.md)
 shows the required service wiring. There is no fallback to ordinary mode.
 
-Start with [the design](DESIGN.md) for trust boundaries and deployment
-requirements. [The engineering notebook](NOTES.md) explains how we arrived at
-the CLI, the bastion deployment, and the wire protocol. See [AGENTS.md](AGENTS.md)
-for contributor conventions.
-
 **Run matching builds at both ends.** The client and daemon implement
-[ShellGuard Protocol V0.1](PROTOCOL.md) with a per-attachment MAC for
+[ShellGuard Protocol V0.1](docs/PROTOCOL.md) with a per-attachment MAC for
 handover. There is no negotiation or fallback. The [engineering
-notebook](NOTES.md#why-use-a-mac-for-handover) explains why we chose
+notebook](docs/NOTES.md#why-use-a-mac-for-handover) explains why we chose
 a MAC over delegated signatures.
+
+## Where to start
+
+| I want to... | Start here |
+| --- | --- |
+| See a real shell survive packet loss | [Run a loopback test](#try-it), then [open your own terminal](#open-a-terminal-by-hand) |
+| Come back to a running build | [Detach and resume](#detach-resume-and-expiry) |
+| Run a program from a script | [Commands and pipes](#commands-and-pipes) and [output recovery](#collect-a-command-after-a-disconnect) |
+| Check whether a submission ran | [One-operation experiment](#recover-one-operation) and [job design](docs/JOBS.md) |
+| Understand the two layers of WireGuard | [Follow the route](docs/TOUR.md#where-does-each-tunnel-end) and [use a Tailscale subnet router](#through-a-tailscale-bastion) |
+| Write a client or server | [Embedding](#embedding-shellguard), [code tour](docs/README.md#find-the-code), and [wire specification](docs/PROTOCOL.md) |
+| Review the trust model | [Design](docs/DESIGN.md), [Linux privilege separation](docs/PRIVSEP.md#linux-privsep), and [deployment limits](#limits-and-next-steps) |
 
 ## Workspace
 
@@ -99,6 +114,18 @@ The registry build uses `vt100` 0.18.1, which lacks that fix.
 
 ## Try it
 
+From the workspace root, try one round trip without keys on disk, a
+listening socket, or a Tailscale account.
+
+```sh
+cargo test --locked -p shellguard-protocol exchange_without_sockets_or_a_system_clock
+```
+
+Look for one passing test. Two in-memory peers perform a real WireGuard
+handshake, send a `Ping`, and check that the `Pong` came back on the same
+handshake. [Work through the packet sizes](docs/TOUR.md#what-fits-in-one-packet)
+or continue to a shell with a real OS process.
+
 Use a non-root Unix account with a current stable Rust toolchain. The
 host needs `/dev/fd` and a runnable copy of `sgd` for each PTY worker.
 Run these commands from the source directory. The integration
@@ -126,6 +153,10 @@ listener can launch a working shell afterward.
 Use one local terminal. These keys are only for this demonstration. The
 shell runs as your current UID with a temporary home directory and retains
 your account's access to the rest of the system.
+
+Watch for three different successes. `status` reads the local files.
+`ping` reaches the paired device. Only the last command asks the daemon
+to verify the user's certificate and signature and start a shell.
 
 ```sh
 umask 077
@@ -320,7 +351,7 @@ window fails. Automatic rekey within one client requires no offsets.
 
 Each listener supports one command at a time. In ordinary mode existing
 PTYs must be detached. They keep running, and `sg sessions` lists only
-those shells. With [Linux privsep](PRIVSEP.md#linux-privsep), a listener
+those shells. With [Linux privsep](docs/PRIVSEP.md#linux-privsep), a listener
 can launch one shell **or** one command in its lifetime. Detach
 leaves the slot occupied. Resume and recovery reuse the existing job.
 
@@ -333,7 +364,7 @@ side effects.
 
 ## Recover one operation
 
-The [jobs experiment](JOBS.md) uses a dedicated `sgd --jobs` listener.
+The [jobs experiment](docs/JOBS.md) uses a dedicated `sgd --jobs` listener.
 It accepts one operation per process. Use a separate instance from an
 ordinary listener. Upgrade both ends together. This revision rejects the
 first experiment's marker because stopping used to destroy output.
@@ -498,8 +529,8 @@ records a local `stopped`, `timed-out` or `io-error` independently. Both
 can be null. A `reserved` state carries `generation` and a `ready` state
 carries `ready`. Both include `remaining_ms`.
 
-See the [security limits](DESIGN.md#one-operation-per-listener) and
-[experimental encoding](PROTOCOL.md#experimental-job-operations).
+See the [security limits](docs/DESIGN.md#one-operation-per-listener) and
+[experimental encoding](docs/PROTOCOL.md#experimental-job-operations).
 
 ## Detach, resume, and expiry
 
@@ -659,6 +690,9 @@ hop and packet loss. It does not exercise a real tailnet or its policy.
 
 ## How it works
 
+For a worked example, [trace a keystroke, a repaint, and a lost reply](docs/TOUR.md).
+The [engineering notebook](docs/NOTES.md) records why we made these choices.
+
 1. **Transport.** [iq-sanstun](https://crates.io/crates/iq-sanstun)
    handles the WireGuard handshake, encryption, replay checks, and rekeying.
    Each application message occupies one inner IPv6 packet with experimental
@@ -693,7 +727,7 @@ hop and packet loss. It does not exercise a real tailnet or its policy.
    and permitted predecessor state with a full 32-byte HMAC-BLAKE2s tag.
    The proof fits in one `MovePart`. The daemon commits the move once and
    confirms the new epoch. Every session record must match the ID, epoch,
-   and authorized handshake. See [handover and recovery](DESIGN.md#handover-and-recovery).
+   and authorized handshake. See [handover and recovery](docs/DESIGN.md#handover-and-recovery).
 4. **Input.** Keystrokes and resize events share a sequence space. The
    client retains one record of up to 960 bytes and retries every 180 ms
    until acknowledged. A short PTY write resumes at the unwritten suffix.
@@ -758,8 +792,19 @@ fixed timers. It has no local echo prediction or Mosh wire compatibility.
 
 ## Development checks
 
+See the [contributor instructions](AGENTS.md). To read the documentation
+for this checkout, including the internal modules of both Unix programs,
+run the following from the workspace root.
+
+```sh
+cargo doc --locked --workspace --no-deps --document-private-items
+```
+
+Open `target/doc/shellguard_protocol/index.html`. The [source map](docs/README.md#find-the-code)
+pairs each chapter with the code and tests that exercise it.
+
 Run `cargo run --locked -p sgd --example authorization` to compare the
-[authorization models](DESIGN.md#executable-authorization-model). The
+[authorization models](docs/DESIGN.md#executable-authorization-model). The
 ID-only and exposed-key counterexamples are expected. For live rekeys,
 run `cargo test --locked -p shellguard --test rekey` as a non-root user.
 The test runs the production client loop under a PTY against an `sgd`
@@ -769,7 +814,7 @@ The three recovery paths cover a retry on the new handshake and a further
 rekey with either the proof or the acknowledgment lost. One scenario
 drops the first `Welcome` and completes handover using the retried reply.
 Unit tests check rejection under a different key. See the
-[handover sizes](DESIGN.md#handover-sizes) for the cost of MACs and
+[handover sizes](docs/DESIGN.md#handover-sizes) for the cost of MACs and
 delegated signatures under the same delivery assumptions.
 
 ```sh

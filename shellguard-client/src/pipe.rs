@@ -1,10 +1,82 @@
-//! Client streams for one command attachment.
+//! Deliver stdin, stdout, and stderr for a command without a terminal.
 //!
-//! The caller authenticates the login, checks the scope and binding on every
-//! packet, and drives [`Streams::pump`] with elapsed monotonic time. Keep the
-//! streams across a handover. Start fresh on a new login, including recovery.
-//! Each output has a separate queue position and completed write position.
-//! Only completed writes advance the acknowledgments sent to the server.
+//! Each stream counts its own bytes from zero. An acknowledgment of `n`
+//! releases bytes in `[0, n)` and asks for byte `n` next. The server can
+//! discard that prefix, so the distinction between queuing a write and
+//! completing it matters if the connection breaks.
+//!
+//! # Follow three bytes through `cat`
+//!
+//! This example plays both sides of the exchange in memory after a
+//! successful command login. In a real client, wrap outgoing messages in
+//! [`Msg::Pipe`](crate::protocol::Msg::Pipe). Check the attachment scope
+//! and both receive and send bindings before passing a reply to
+//! [`Streams::receive`]. The inner messages below carry none of those checks.
+//!
+//! ```
+//! use core::time::Duration;
+//! use shellguard_client::{
+//!     pipe::Streams,
+//!     protocol::{SessionRequest, pipe::{Command, Exit, Message, Output::Stdout, Status}},
+//! };
+//!
+//! // The first four bytes are arguments. Wait for their acknowledgment
+//! // before reading the first three bytes of stdin.
+//! let (spec, argv) = Command::encode_bytes("build".parse().unwrap(), &[b"cat"], 60)?;
+//! let mut streams = Streams::new(SessionRequest::Exec(spec), argv)?;
+//! let now = Duration::ZERO;
+//! streams.pump(now, |_| Ok(true))?;
+//! assert!(!streams.can_read());
+//! streams.receive(Message::Status(Status { input: 4, ..Status::default() }))?;
+//! assert!(streams.can_read());
+//!
+//! // Input ends at offset 4 + 3 = 7. A poll can announce EOF even
+//! // before the final data frame arrives.
+//! streams.input(b"abc")?;
+//! streams.input(b"")?;
+//! streams.pump(now, |message| {
+//!     assert!(matches!(message, Message::Poll([0, 0], Some(7)) | Message::Input(4, b"abc")));
+//!     Ok(true)
+//! })?;
+//!
+//! // The program exited. The final lengths arrived before the data.
+//! streams.receive(Message::Status(Status {
+//!     input: 7, input_closed: true, base: [0, 0],
+//!     eof: [Some(3), Some(0)], exit: Some(Exit::Code(0)),
+//! }))?;
+//! streams.receive(Message::Output(Stdout, 0, b"abc"))?;
+//! let mut queued = Vec::new();
+//! streams.queue_output(Stdout, |bytes| {
+//!     queued.extend_from_slice(bytes);
+//!     Ok(true)
+//! })?;
+//! assert_eq!(queued, b"abc");
+//!
+//! // A short write of "a" leaves "bc" with the local writer. Only
+//! // after that suffix reaches the destination can we send Finish.
+//! streams.written(Stdout, 1)?;
+//! streams.pump(now, |msg| {
+//!     assert!(matches!(msg, Message::Poll([1, 0], Some(7))));
+//!     Ok(true)
+//! })?;
+//! assert_eq!(streams.finished(), None);
+//! streams.written(Stdout, 2)?;
+//! assert_eq!(streams.finished(), Some(([3, 0], Exit::Code(0))));
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+//!
+//! The [in-memory integration test](https://github.com/iqlusioninc/shellguard/blob/main/shellguard-server/tests/streams.rs)
+//! drives both endpoints and drops the first stdout packet. Watch which
+//! bytes the server still holds after each client poll.
+//!
+//! # Getting back online
+//!
+//! - After a [handover](crate::continuity), keep these streams and call
+//!   [`Streams::resend`] with the new scope installed in your event loop.
+//! - For a fresh `Recover` login, construct new streams with no argument
+//!   bytes. Stdin stays closed. An explicit starting offset for each
+//!   destination lets the client skip bytes it wrote just before losing
+//!   contact. An omitted offset can repeat bytes if a poll was lost.
 
 use crate::RETRY;
 use alloc::vec::Vec;
@@ -18,6 +90,8 @@ use shellguard_protocol::{
 use zeroize::Zeroizing;
 
 struct Destination {
+    // The receiver gives contiguous data to the local writer. Its offset
+    // can run ahead of the last completed write by the queued byte count.
     pending: Receiver,
     committed: u64,
     eof: Option<u64>,
@@ -56,6 +130,10 @@ pub struct Streams {
 impl Streams {
     /// Supply the exact encoded argument prefix for `Exec`, or an empty
     /// buffer for `Recover`. Wait for the welcome before sending any frames.
+    /// The two recovery offsets are ordered stdout, then stderr.
+    ///
+    /// Rejects an unrelated login operation, arguments that disagree with
+    /// the signed command, or new arguments in a recovery request.
     pub fn new(request: SessionRequest, header: Vec<u8>) -> Result<Self> {
         let header = Zeroizing::new(header);
         let requested = match request {
@@ -94,10 +172,17 @@ impl Streams {
         if self.header.is_empty() {
             return;
         }
+
+        // end() counts all bytes queued so far, even when the sender has
+        // already released an acknowledged prefix. It indexes the original
+        // argument vector directly until stdin is allowed to begin.
         while !self.input.full() && self.input.end() < self.header.len() as u64 {
             let rest = &self.header[self.input.end() as usize..];
             self.input.push(&rest[..rest.len().min(MAX_INPUT)]);
         }
+
+        // base() is the first byte still owed. Only an acknowledgment
+        // through the last NUL lets can_read() admit stdin.
         if self.input.base() >= self.header.len() as u64 {
             self.header = Zeroizing::default();
         }
@@ -115,6 +200,9 @@ impl Streams {
                 eof,
                 exit,
             }) => {
+                // Recovery can start in the middle of a frame. Pin any
+                // explicit positions before creating either writer. If a
+                // position was omitted, accept the first retained offset.
                 if self.outputs.is_none() {
                     ensure!(
                         self.requested
@@ -124,12 +212,18 @@ impl Streams {
                         "server changed requested output position"
                     );
                 }
+
+                // Status packets can arrive out of order. Initialize both
+                // cursors once and preserve a known EOF across older reports.
                 let outputs = self
                     .outputs
                     .get_or_insert_with(|| base.map(Destination::starting_at));
                 for (output, end) in outputs.iter_mut().zip(eof) {
                     output.eof = output.eof.or(end);
                 }
+
+                // A closed input supersedes outstanding writes. Otherwise
+                // a cumulative ACK frees send space for the next arguments.
                 if input_closed && !self.closed {
                     self.closed = true;
                     self.input = Sender::default();
@@ -138,6 +232,9 @@ impl Streams {
                     self.input.acknowledge(input);
                     self.fill_header();
                 }
+
+                // Remember the target lengths and result now. Only the
+                // local writers can establish that both lengths were met.
                 if let ([Some(out), Some(err)], Some(exit)) = (eof, exit) {
                     self.result = Some(([out, err], exit));
                 }
@@ -164,6 +261,8 @@ impl Streams {
     }
 
     /// Queue one read of stdin. An empty read marks permanent EOF.
+    /// On a nonblocking read that would block, skip this call. Report
+    /// EOF only when no further bytes can arrive.
     pub fn input(&mut self, bytes: &[u8]) -> Result<()> {
         ensure!(self.can_read(), "command input is not ready");
         ensure!(bytes.len() <= MAX_INPUT, "command input frame too large");
@@ -202,11 +301,16 @@ impl Streams {
 
     /// Commit the next `count` original stream bytes in order. Exclude
     /// escaping applied locally, including any extra terminal bytes.
+    /// Report just the written prefix after a short write and keep
+    /// its unwritten suffix in the local writer.
     pub fn written(&mut self, stream: Output, count: usize) -> Result<()> {
         let Some(outputs) = &mut self.outputs else {
             bail!("command output is not ready");
         };
         let output = &mut outputs[index(stream)];
+
+        // Both positions are absolute, even on recovery. Their difference
+        // gives the only bytes that the writer can confirm on this stream.
         ensure!(
             count as u64 <= output.pending.offset() - output.committed,
             "write exceeds queued command output"
@@ -231,7 +335,9 @@ impl Streams {
     }
 
     /// Return the offsets for `Finish` and the exit reason only after both
-    /// outputs have reached their final lengths.
+    /// outputs have reached their final lengths. The host sends
+    /// [`Message::Finish`] with these offsets. Loss of that final receipt
+    /// does not invalidate the result already held here.
     pub fn finished(&self) -> Option<([u64; 2], Exit)> {
         self.result.filter(|(ends, _)| *ends == self.acks())
     }
@@ -263,12 +369,17 @@ impl Streams {
         now: Duration,
         mut send: impl FnMut(Message<'_>) -> Result<bool>,
     ) -> Result<()> {
+        // A changed ACK or input length is useful immediately. Periodic
+        // repeats repair a lost poll even when all three streams go quiet.
         let acks = self.acks();
         if now >= self.next || self.sent != Some((acks, self.fin)) {
             send(Message::Poll(acks, self.fin))?;
             self.sent = Some((acks, self.fin));
             self.next = now.saturating_add(RETRY);
         }
+
+        // Each input frame has its own retransmission timer. An unchanged
+        // poll and even an announced EOF can coexist with a missing frame.
         if !self.closed {
             self.input
                 .pump_at(now, |offset, bytes| send(Message::Input(offset, bytes)))?;

@@ -9,7 +9,12 @@ use serde::{Deserialize, Serialize};
 use crate::Link;
 use crate::{LoginReply, SessionRequest, jobs::JobRef};
 
+/// An opaque identifier. Probes, login attempts, and attachments each
+/// get their own random value. Retries reuse the original ID.
 pub type Id = [u8; 16];
+
+/// A 32-byte field. Its purpose depends on the message, for example a
+/// challenge nonce, a digest, or a handshake binding.
 pub type Hash = [u8; 32];
 
 /// Maximum encoded message length, including the V0.1 marker.
@@ -18,8 +23,13 @@ pub const MAX_PAYLOAD: usize = 1100;
 /// Outcome of a send constrained to one authenticated WireGuard batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Delivery {
+    /// The local send succeeded on this binding. Only the corresponding
+    /// protocol reply can establish acceptance by the peer.
     Sent([u8; 32]),
+    /// Drive the transport and retry within the original deadline.
     Retry,
+    /// The sending keys differ from the requested binding. Suppress
+    /// the reply or pause the attachment for handover.
     BindingChanged,
 }
 
@@ -32,76 +42,171 @@ pub(crate) const MAGIC: &[u8; 3] = &[b'S', b'G', MARKER];
 // experiment (SGJ), whose Stop and reader Cancel destroyed output.
 pub(crate) const JOBS_MAGIC: &[u8; 3] = b"SGK";
 
+/// Largest terminal input record or pipe data frame in bytes. Even the
+/// widest counters must fit alongside it in [`MAX_PAYLOAD`].
 pub const MAX_INPUT: usize = 960;
+
+/// Maximum terminal width in character cells.
 pub const MAX_COLS: u16 = 200;
+
+/// Maximum terminal height in character cells.
 pub const MAX_ROWS: u16 = 80;
 
-/// A locator and a handover generation. Authorization also requires the
-/// exact approved WireGuard batch, checked independently on both sides.
+/// A locator and a handover generation. Both endpoints also check the
+/// binding of the actual WireGuard batch against the approved handshake.
+/// The server checks that the certificate still authorizes this attachment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Scope {
+    /// Fresh attachment ID from [`Msg::Welcome`]. A resumed shell gets
+    /// a new ID even if its slot and name stay the same.
     pub id: Id,
+    /// Starts at zero and advances once per committed handover.
     pub epoch: u64,
 }
 
+/// One application datagram, before WireGuard encryption or after decryption.
+///
+/// Follow a login through [`Hello`](Self::Hello), [`Challenge`](Self::Challenge),
+/// and [`Proof`](Self::Proof). Each carries the same attempt ID. A
+/// [`Welcome`](Self::Welcome) adds a **different** ID for the attachment.
+/// Subsequent traffic carries its [`Scope`], so the endpoint can distinguish
+/// delayed input from input to a newly resumed shell.
+///
+/// # Read a packet by hand
+///
+/// Three bytes select the format. Postcard writes the enum variant number
+/// next, then the fields in declaration order. [`Ping`](Self::Ping) is
+/// variant zero. Its fixed-size ID needs no length field, so the packet
+/// occupies exactly `3 + 1 + 16 = 20` bytes.
+///
+/// ```
+/// use shellguard_protocol::{MAX_PAYLOAD, Msg, parse};
+///
+/// let id = [42; 16]; // A fixed test value for this local round trip.
+/// let mut buffer = [0; MAX_PAYLOAD];
+/// let packet = Msg::Ping(id).encode(&mut buffer)?;
+/// assert_eq!(&packet[..4], b"SG\x05\x00");
+/// assert_eq!(&packet[4..], &id);
+/// assert!(matches!(parse(packet), Some(Msg::Ping(value)) if value == id));
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+///
+/// [`parse`] borrows variable-length data from the packet. Finish consuming
+/// it before reusing the buffer. Keep the receive binding with any work
+/// that outlives the handler.
+///
+/// See the [wire tables](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#wire-format)
+/// for every field and its direction. Reordering variants changes those tags.
 #[derive(Serialize, Deserialize)]
 pub enum Msg<'a> {
+    /// Probe the paired device with a fresh ID.
     Ping(Id),
+    /// Echo that ID. A successful probe says nothing about user access.
     Pong(Id),
+    /// Begin a login with an attempt ID, columns, rows, and requested action.
     Hello(Id, u16, u16, SessionRequest),
+    /// Pair the attempt with a server nonce for the signed login.
     Challenge(Id, [u8; 32]),
+    /// Deliver a complete login proof that fits in one packet.
     Proof(Id, &'a [u8]),
+    /// A decision without an attachment, including a successful listing.
     Login(Id, LoginReply),
+
+    /// Write bytes to the terminal. Sequence numbers start at one and
+    /// count whole records, including resizes.
     Input(Scope, u64, &'a [u8]),
+    /// Change columns and rows in the same order as keyboard input.
     Resize(Scope, u64, u16, u16),
+    /// Highest sequence fully accepted by the pseudo-terminal (PTY).
+    /// The program inside the PTY may still be waiting to read it.
     Ack(Scope, u64),
+    /// Ask for the latest screen or continue a partial transfer.
     Pull(Scope, Request),
+    /// Return one contiguous piece of a screen update.
     Frame(Scope, #[serde(borrow)] Chunk<'a>),
+    /// The image named in the pull still matches the screen.
     Current(Scope),
+    /// Request removal of the shell.
     Close(Scope),
-    /// Carry the last input sequence the PTY accepted in case its ACK was lost.
+    /// Carry the last sequence the PTY accepted in case its ACK was
+    /// lost. A pipe close uses zero.
     Closed(Scope, u64),
+
+    /// One piece of a large login proof, with total byte length and
+    /// zero-based index. Piece `i` begins at byte `1024 * i`.
     ProofPart(Id, u16, u8, &'a [u8]),
+    /// Bit `i` acknowledges proof piece `i`. A decision replaces the last
+    /// bitmap when the server assembles the whole proof.
     ProofAck(Id, u32),
+    /// Release this attachment while leaving its shell running.
     Detach(Scope),
+    /// Confirm the detach. A lost reply leaves the outcome uncertain.
     Detached(Scope),
-    // These IDs name handover attempts, never attachments.
+
+    /// Begin a handover on a new binding with a fresh attempt ID.
     MoveHello(Id),
+    /// Pair the move attempt with a nonce on that binding.
     MoveChallenge(Id, Hash),
+    /// Carry the entire handover proof. The length covers all bytes and
+    /// the index must be zero even though the login format allows splitting.
     MovePart(Id, u16, u8, &'a [u8]),
+    /// Confirm the move with its attempt ID, challenge nonce, and new epoch.
     Moved(Id, Hash, u64),
+    /// This scope cannot be served here. The job may still exist.
     Unavailable(Scope),
-    /// Only a live attachment can supply the final field. Borrow it for the
-    /// duration of this datagram instead of copying it into a receipt.
+    /// A successful login supplies the attempt ID, attachment ID, shell
+    /// slot (zero for commands), and 32-byte handover key. Borrow the key
+    /// from the live attachment for this send. Keep it out of retry receipts.
     Welcome(Id, Id, u8, &'a [u8]),
     /// Independent byte streams use the same live attachment checks as PTYs.
     Pipe(Scope, #[serde(borrow)] crate::pipe::Message<'a>),
+    /// Upload argument bytes for one experimental job and upload ID,
+    /// starting at the given absolute byte offset.
     JobPart(JobRef, Id, u32, &'a [u8]),
+    /// Acknowledge the exclusive end of an accepted upload fragment.
     JobAck(JobRef, Id, u32),
 }
 
+/// A viewer's progress on a screen transfer. Start with [`Request::default`]
+/// and send a [`Msg::Pull`]. A fresh pull retains `seen` and clears the
+/// two fields that describe an unfinished image.
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Request {
     /// Last completely reconstructed frame.
     pub seen: u64,
-    /// Incomplete transfer and the first byte still missing, or both zero.
+    /// Incomplete image ID, or zero to request a fresh image.
     pub partial: u64,
+    /// First missing byte within the changed middle of that image.
     pub offset: u32,
 }
 
+/// A piece of a screen update. Lengths count bytes of the encoded repaint,
+/// even when a boundary falls inside a character. Rebuild the image from
+/// the old prefix, the entire changed middle, and the old suffix before
+/// validating the terminal controls.
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Chunk<'a> {
+    /// New image ID. Every chunk of this transfer has the same ID.
     pub id: u64,
+    /// Image to copy the ends from, or zero for a complete replacement.
     pub base: u64,
+    /// Bytes to keep at the beginning of the base.
     pub prefix: u32,
+    /// Bytes to keep at the end of the base.
     pub suffix: u32,
+    /// Total length of the changed middle, possibly zero for a deletion.
     pub length: u32,
+    /// First byte in this chunk relative to the start of that middle.
     pub offset: u32,
+    /// Bytes to append once all earlier offsets have arrived.
     pub bytes: &'a [u8],
 }
 
 impl Msg<'_> {
     fn magic(&self) -> &'static [u8; 3] {
+        // Only the experimental operation, its decision, and the two
+        // upload messages use SGK. Both modes share the challenge,
+        // proof delivery, and live attachment messages.
         match self {
             Self::Hello(_, _, _, SessionRequest::Jobs(_))
             | Self::Login(_, LoginReply::Jobs(_))
@@ -113,12 +218,20 @@ impl Msg<'_> {
 
     /// Encode one message in caller-owned storage. The resulting plaintext
     /// may contain a handover key. Wipe the buffer after use, including on error.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if serialization fails or the marker and body
+    /// together exceed the smaller of `out.len()` and [`MAX_PAYLOAD`].
     pub fn encode<'a>(&self, out: &'a mut [u8]) -> Result<&'a [u8]> {
         let limit = out.len().min(MAX_PAYLOAD);
         let (prefix, body) = out[..limit]
             .split_at_mut_checked(MAGIC.len())
             .ok_or_else(|| anyhow!("buffer too small for ShellGuard marker"))?;
         prefix.copy_from_slice(self.magic());
+
+        // Return only the initialized prefix. Extra bytes from an earlier
+        // use of this buffer would make this a malformed datagram.
         let len = postcard::to_slice(self, body)
             .map_err(|e| anyhow!("encode ShellGuard message: {e}"))?
             .len();
@@ -128,6 +241,9 @@ impl Msg<'_> {
 
 #[cfg(feature = "std")]
 impl Msg<'_> {
+    /// Send an initial message such as a probe before selecting a binding.
+    /// Returns the binding used, or `None` if the transport needs a retry.
+    /// For a reply or active attachment, use [`Self::send_on`].
     pub fn send(&self, link: &mut Link) -> Result<Option<Hash>> {
         Ok(match link.transmit(self, None)? {
             Delivery::Sent(hash) => Some(hash),
@@ -136,18 +252,24 @@ impl Msg<'_> {
     }
 
     /// Send only if the outbound batch matches the authenticated request.
+    /// Check [`Delivery`] for each chunk and retry, since a rekey can occur
+    /// between two sends to the same UDP address.
     pub fn send_on(&self, link: &mut Link, binding: Hash) -> Result<Delivery> {
         link.transmit(self, Some(binding))
     }
 }
 
-/// Decode only ShellGuard Protocol V0.1 datagrams.
+/// Decode one ShellGuard Protocol V0.1 datagram after transport decryption.
+/// Returns `None` for a malformed envelope or trailing bytes. The endpoint
+/// still checks direction, field values, and authority in the current
+/// state. See [`Msg`] for a local round trip.
 pub fn parse(packet: &[u8]) -> Option<Msg<'_>> {
     decode(packet, false)
 }
 
 /// Also accept the opt-in jobs envelopes. Require the exact marker for
 /// each message, including the nested request or result of a login.
+/// A jobs listener still has to reject ordinary login selections.
 pub fn parse_jobs(packet: &[u8]) -> Option<Msg<'_>> {
     decode(packet, true)
 }
@@ -160,16 +282,24 @@ fn decode(packet: &[u8], jobs: bool) -> Option<Msg<'_>> {
     if prefix != MAGIC && !(jobs && prefix == JOBS_MAGIC) {
         return None;
     }
+
+    // Knowing that the prefix is allowed only selects a set of formats.
+    // The decoded variant determines which single prefix was required.
     let (msg, trailing) = postcard::take_from_bytes::<Msg<'_>>(body).ok()?;
     if prefix != msg.magic() {
         return None;
     }
+
+    // Postcard represents the borrowed key as a variable-length byte
+    // string. Check the protocol's fixed key size before exposing it.
     if matches!(&msg, Msg::Welcome(_, _, _, key) if key.len() != 32) {
         return None;
     }
     trailing.is_empty().then_some(msg)
 }
 
+/// Check a terminal's cell dimensions. A command's zero-by-zero login
+/// geometry is handled separately by the endpoint.
 pub fn valid_size(cols: u16, rows: u16) -> bool {
     (1..=MAX_COLS).contains(&cols) && (1..=MAX_ROWS).contains(&rows)
 }

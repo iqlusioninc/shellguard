@@ -1,6 +1,29 @@
 //! Linux single-use slot. The host manager supplies three identities and two
-//! fresh, private socket pairs. The listener combines transport, authorization
+//! fresh, private socket pairs. The listener combines transport, authorization,
 //! and guard duties. Only the manager can replenish this slot.
+//!
+//! # Who starts the shell?
+//!
+//! 1. A service manager starts a listener, a worker running as the login
+//!    user, and a [monitor] under separate unprivileged accounts. It
+//!    connects the listener to each of the others with a dedicated
+//!    [channel]. The two sockets arrive on the listener's stdin and stdout.
+//! 2. [`Slot::connect`] checks that registration agrees with local policy.
+//!    The monitor supplies a fresh instance ID and the latest time the
+//!    service may run. The worker confirms the designated login account.
+//! 3. When an authorized request needs a worker, [`Slot::dispatch`] first
+//!    waits for the monitor to arm the deadline. Then it sends a PTY slave
+//!    or three child pipe ends with the launch record. The listener keeps
+//!    the master or the service ends.
+//! 4. [`run_job`] is the receiving side. The worker checks the request
+//!    against its actual Unix account, starts the child, and reports
+//!    status. The manager must enforce teardown of the worker unit.
+//!
+//! The login account never needs the listener's private key. The listener
+//! still controls what runs under that account. See the [service model][privsep]
+//! for the trust assumptions and the external supervisor requirements.
+//!
+//! [privsep]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PRIVSEP.md
 
 mod channel;
 pub(crate) mod monitor;
@@ -91,6 +114,9 @@ fn local_user() -> Result<User> {
     User::from_uid(Uid::effective())?.context("missing local identity")
 }
 
+/// Validate one end of the listener-worker pair. The two accounts share
+/// a dedicated supplementary group to access the PTY slave. They keep
+/// distinct UIDs and primary groups so each record can identify its writer.
 fn endpoint(peer: &str, tty_gid: u32) -> Result<(Channel, User)> {
     let me = local_user()?;
     let other = identity(peer)?;
@@ -109,6 +135,9 @@ fn endpoint(peer: &str, tty_gid: u32) -> Result<(Channel, User)> {
             && groups.iter().all(|g| *g == me.gid || *g == private),
         "slot requires distinct accounts and a dedicated supplementary group"
     );
+
+    // Move the inherited channel out of standard input. Later children
+    // get their own streams, and an exec closes our private copy.
     harden()?;
     let socket = io::stdin().as_fd().try_clone_to_owned()?;
     rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
@@ -132,6 +161,9 @@ fn harden() -> Result<()> {
     Ok(())
 }
 
+/// One endpoint of the single-use worker connection. Only the listener
+/// also holds the monitor channel. Registration and launch share an ID
+/// so a response from another instance cannot complete this exchange.
 pub struct Slot {
     monitor: Option<monitor::Monitor>,
     channel: Channel,
@@ -198,6 +230,9 @@ impl Slot {
             .is_some_and(|monitor| monitor.covers(end))
     }
 
+    /// Obtain the slave directly from the master. Begin with owner-only
+    /// access, grant the dedicated group read/write permission, and
+    /// verify the result on the same open object before transferring it.
     pub fn open_pty(&self) -> Result<(File, OwnedFd)> {
         let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
         let master = pty::openpt(flags)?;
@@ -244,6 +279,9 @@ impl Slot {
         self.dispatch(grant, Some((spec, deadline)), argv, fds)
     }
 
+    /// Consume the listener's slot. The startup deadline bounds the
+    /// exchange with the monitor and worker. The command's own deadline
+    /// remains absolute, including time already spent staging arguments.
     fn dispatch<const N: usize>(
         mut self,
         grant: &Validity,
@@ -255,6 +293,7 @@ impl Slot {
         // A long command budget must never let a stalled worker exec a
         // queued request long after the listener gave up on startup.
         let start = now()?.checked_add(STARTUP).context("startup overflow")?;
+
         // The slot is already spent. Hold every child FD until the
         // independent monitor has armed the exact deadline and replied.
         ensure!(grant.live(), "expired before arming");
@@ -263,6 +302,9 @@ impl Slot {
             command.map(|(_, end)| end),
             start,
         )?;
+
+        // Send metadata and child descriptors in a single record. Drop
+        // our copies before waiting, so they cannot delay EOF at the job.
         let request: Request<'_> = (
             self.header(LAUNCH),
             grant.0.clone(),
@@ -275,11 +317,15 @@ impl Slot {
         self.channel.send(data, &fds.each_ref().map(AsFd::as_fd))?;
         drop(fds);
         drop(record);
+
+        // The monitor exchange consumed part of the startup interval.
+        // Spend only what remains on the worker's response.
         let wait = launch_by.saturating_sub(now()?);
         ensure!(readable(&self, Some(wait))?, "worker startup timed out");
         let mut buf = [0; 64];
         let (n, _) = self.channel.recv(&mut buf, Some(0))?;
         let (h, body) = postcard::take_from_bytes::<Header>(&buf[..n])?;
+
         // This is account-local status only. Even an explicit refusal
         // permanently consumes the slot and can never authorize a retry.
         let startup = if command.is_some() && h == self.header(LAUNCH_FAILED) && body.is_empty() {
@@ -403,6 +449,8 @@ fn run_shell(
     result
 }
 
+/// Register from the login worker. Confirm the account, shared group,
+/// and execution policy before accepting a terminal or command.
 pub fn run(listener: &str, tty_gid: u32, no_new_privs: bool) -> Result<()> {
     let (channel, user) = endpoint(listener, tty_gid)?;
     if getsid(None)? != getpid() {
@@ -427,6 +475,7 @@ pub fn run(listener: &str, tty_gid: u32, no_new_privs: bool) -> Result<()> {
             && user.shell.is_absolute(),
         "wrong slot registration"
     );
+
     let slot = Slot::new(channel, id, tty_gid);
     slot.channel
         .send(postcard::to_slice(&slot.header(READY), &mut buf)?, &[])?;
@@ -435,6 +484,8 @@ pub fn run(listener: &str, tty_gid: u32, no_new_privs: bool) -> Result<()> {
     run_job(slot, user)
 }
 
+/// Consume one launch record. The channel accepted exactly one or three
+/// descriptors. Match that count to the decoded request before use.
 fn run_job(slot: Slot, user: User) -> Result<()> {
     let mut record = Zeroizing::new(vec![0; MAX_RECORD]);
     let (n, fds) = slot.channel.recv(&mut record, None)?;
@@ -445,9 +496,11 @@ fn run_job(slot: Slot, user: User) -> Result<()> {
         h == slot.header(LAUNCH) && tail.is_empty() && grant.live() && now()? < launch_by,
         "invalid slot launch"
     );
+
     // Fail closed on a changed local account between registration and use.
     // Use the same snapshot for the executable and its environment.
     ensure!(local_user()? == user, "slot account changed");
+
     match command {
         None => {
             ensure!(argv.is_empty() && fds.len() == 1, "invalid shell launch");

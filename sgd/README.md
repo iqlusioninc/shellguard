@@ -45,6 +45,8 @@ that the crates.io release of `vt100` 0.18.1 lacks.
 ## Run on loopback
 
 Start with the [local demo](https://github.com/iqlusioninc/shellguard#open-a-terminal-by-hand).
+The [server reading guide](https://github.com/iqlusioninc/shellguard/tree/main/docs)
+connects the listener, job lifetimes, and worker processes to the protocol.
 It creates separate key directories for the client and daemon. The daemon
 reads these files from its configuration directory.
 
@@ -64,7 +66,7 @@ sgd --config-dir "$demo/host" --listen 127.0.0.1:51821
 The default address is loopback. In ordinary mode one [piped command](https://github.com/iqlusioninc/shellguard#commands-and-pipes)
 can run while shells are detached. Privsep allows one shell or one
 command per listener lifetime. A command has the same account privileges
-as a shell. The daemon exits after the last job closes. See the [design notes](https://github.com/iqlusioninc/shellguard/blob/main/DESIGN.md)
+as a shell. The daemon exits after the last job closes. See the [design notes](https://github.com/iqlusioninc/shellguard/blob/main/docs/DESIGN.md)
 for the deployment limits.
 
 Licensed under Apache-2.0 or MIT, at your option.

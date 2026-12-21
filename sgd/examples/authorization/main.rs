@@ -1,4 +1,4 @@
-//! Bounded authorization checker. See DESIGN.md for the trust assumptions.
+//! Bounded authorization checker. See docs/DESIGN.md for the trust assumptions.
 //! Run with cargo run --locked -p sgd --example authorization.
 
 mod explore;

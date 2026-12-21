@@ -25,11 +25,11 @@
 - Keep all three libraries usable with `no_std` and `alloc`. Accept time,
   entropy, and I/O from the host. Test both the pipes-only build and the
   `terminal` feature on a bare-metal target without the Unix binaries.
-- Read [PROTOCOL.md](PROTOCOL.md) before changing the wire format or session
+- Read [PROTOCOL.md](docs/PROTOCOL.md) before changing the wire format or session
   state machines. Update the specification and its test vectors alongside
   changes to encodings, authentication, delivery, or recovery.
 - Call the protocol **ShellGuard Protocol V0.1**. Keep the fixed header
-  and transcript encodings in [PROTOCOL.md](PROTOCOL.md) distinct from
+  and transcript encodings in [PROTOCOL.md](docs/PROTOCOL.md) distinct from
   the name. Describe alternatives by their design and tradeoffs. Preserve
   grant checks, epoch transitions, retries, and recovery tests when
   comparing proofs. Do not add negotiation or fallback.
@@ -38,15 +38,15 @@
   and `typos`. Run interactive tests as an unprivileged user with ssh-keygen.
 - Pin external actions by commit hash. Use Linux for the MSRV. If macOS CI
   returns, keep all native checks in one stable job per pull request.
-- Read [NOTES.md](NOTES.md) for the deployment and protocol rationale.
+- Read [NOTES.md](docs/NOTES.md) for the deployment and protocol rationale.
   Keep shipped behavior in [README.md](README.md) and proposed security
-  boundaries in [DESIGN.md](DESIGN.md) distinct.
+  boundaries in [DESIGN.md](docs/DESIGN.md) distinct.
 
 ## Security boundaries
 
-- Use [DESIGN.md](DESIGN.md) when changing authentication, session policy, PTY
+- Use [DESIGN.md](docs/DESIGN.md) when changing authentication, session policy, PTY
   handling, or the privilege model. Document any change to the trust model.
-- Consult [PRIVSEP.md](PRIVSEP.md) for the proposed fixed-UID services,
+- Consult [PRIVSEP.md](docs/PRIVSEP.md) for the proposed fixed-UID services,
   OpenSSH policy sources, and revocation rules. Keep proposed deployment
   requirements separate from the wire protocol and shipped behavior.
 - Require an authorized operation before allocating a PTY or exposing session
@@ -81,7 +81,7 @@
 
 For each change, identify who authorized the operation, which channel may
 carry the result, what proves success, and when the authority ends. The
-examples below are failures from the original spike. [DESIGN.md](DESIGN.md)
+examples below are failures from the original spike. [DESIGN.md](docs/DESIGN.md)
 distinguishes fixes in this tree from proposed deployment requirements.
 
 ### 1. Keep the authorization context with the operation

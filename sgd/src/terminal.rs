@@ -1,8 +1,21 @@
-//! A PTY and its authoritative screen, owned by the logged-in Unix user.
+//! Turn a stream of terminal output into a screen that a viewer can pull.
+//!
+//! A Unix pseudoterminal (PTY) has two connected ends. The shell uses
+//! the **slave** for stdin, stdout, and stderr. The daemon holds the
+//! **master**. A write to the master behaves like typing at the terminal.
+//! A read returns output, including any echo produced by the terminal
+//! driver. A shell can put another process group in the foreground to
+//! receive input and terminal signals while a command runs.
 //!
 //! As in Mosh (Winstein and Balakrishnan, USENIX ATC 2012, sections 2 and 3),
 //! every output byte updates a local terminal emulator. The network can skip
 //! any number of repaints without losing the effects of earlier escape codes.
+//!
+//! For example, a progress meter prints `10%\r20%\r30%`. Each carriage
+//! return moves the cursor back to column zero. [`drain`] processes each
+//! byte, but the next [snapshot](Terminal::snapshot) needs only the cells
+//! showing `30%` and the resulting terminal state. For exact output bytes
+//! use the [pipe path](crate::exec) instead.
 
 use crate::{
     handshake::Validity,
@@ -55,6 +68,11 @@ enum ShellWorker {
     Split(crate::slot::Slot),
 }
 
+/// Everything that stays with a shell while its viewer is away.
+///
+/// A buffered read may end halfway through a control sequence. The reader
+/// holds the unread bytes and the emulator remembers the parsed prefix.
+/// Both outlive the viewer's network connection.
 pub struct Terminal {
     worker: ShellWorker,
     reader: BufReader<File>,
@@ -94,6 +112,8 @@ pub(crate) fn configure(cmd: &mut Command) -> Result<()> {
 }
 
 impl Terminal {
+    /// Prepare a master and an emulator with the same dimensions, then
+    /// obtain launch confirmation from a local or preassigned worker.
     pub fn spawn(cols: u16, rows: u16, reaper: &Reaper, grant: &Validity) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if reaper.split() {
@@ -105,6 +125,10 @@ impl Terminal {
             let worker = ShellWorker::Split(slot.shell(slave, grant)?);
             return Ok(Self::new(master, worker, emulator));
         }
+
+        // In ordinary mode the local PTY worker inherits the account's
+        // environment as assembled by configure. It gets the slave when
+        // we start it and can then establish a controlling terminal.
         let mut cmd = Worker::command()?;
         configure(&mut cmd)?;
         cmd.arg("--interactive").env("TERM", "xterm-256color");
@@ -126,6 +150,7 @@ impl Terminal {
         }
         let master = File::from(pair.master);
         Self::prepare(&master, cols, rows)?;
+
         // PTY setup and account lookup can block. The worker rechecks
         // after re-exec, immediately before launching the shell.
         cmd.arg("--valid-after")
@@ -137,6 +162,8 @@ impl Terminal {
         Ok(Self::new(master, worker, emulator))
     }
 
+    /// Publish the initial size before the shell can query it. Only the
+    /// listener's end needs nonblocking I/O to service several PTYs.
     fn prepare(master: &File, cols: NonZeroU16, rows: NonZeroU16) -> Result<()> {
         tcsetwinsize(master, size(cols, rows))?;
         let flags = OFlag::from_bits_retain(fcntl(master.as_raw_fd(), FcntlArg::F_GETFL)?);
@@ -165,6 +192,8 @@ impl Terminal {
         }
     }
 
+    /// Update the kernel window size for the foreground program and the
+    /// emulator's grid for its next repaint. The parser takes rows first.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         let (cols, rows) = dimensions(cols, rows)?;
         tcsetwinsize(self.reader.get_ref(), size(cols, rows))?;
@@ -183,6 +212,8 @@ impl Terminal {
         })
     }
 
+    /// Produce a self-contained repaint. The [display protocol](shellguard_protocol::display)
+    /// can then omit bytes already present in the viewer's acknowledged image.
     pub fn snapshot(&mut self) -> Result<Vec<u8>> {
         self.emulator.with(|parser| render(parser.screen()))
     }
@@ -202,6 +233,9 @@ impl Terminal {
             #[cfg(target_os = "linux")]
             ShellWorker::Split(slot) => slot.try_wait()?.is_some(),
         };
+
+        // A process can finish with output waiting in the kernel. Delay
+        // the final snapshot across as many read turns as that requires.
         let start = Instant::now();
         let drained = self
             .emulator
@@ -263,6 +297,10 @@ fn render(screen: &vt100::Screen) -> Vec<u8> {
     // input modes we support on *every* frame in case a transition was lost.
     // Do not forward raw PTY strings such as clipboard or title requests.
     let mut frame = screen.contents_formatted();
+
+    // Two identical grids can expect different keystrokes. For example,
+    // application cursor mode changes what the local terminal sends for
+    // the arrow keys. Restore the remote application's input conventions.
     frame.push_str(if screen.application_keypad() {
         "\x1b="
     } else {

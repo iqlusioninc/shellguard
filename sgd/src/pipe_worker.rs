@@ -5,6 +5,20 @@
 //! The fixed-UID slot receives the child ends and returns status only.
 //! The worker then watches for cancellation and enforces the deadline even
 //! while the listener is busy. Neither control record passes through a pipe.
+//!
+//! # Follow the file descriptors
+//!
+//! For stdin, the listener writes and the child reads. For stdout and
+//! stderr, the child writes and the listener reads. Each pipe has a
+//! separate kernel buffer. A reader sees EOF only after the last writer
+//! closes and all buffered data has been read. A forgotten copy of the
+//! stdin writer could leave a command like `cat` waiting forever.
+//!
+//! In ordinary mode the worker sends the three listener ends back with
+//! its startup reply. A Linux split listener creates all three pairs
+//! itself, keeps the service ends, and sends the child ends with the
+//! one-use launch request. Both paths produce [`Pipes`], so the
+//! [stream adapter](crate::exec) can use the same I/O rules.
 
 #[cfg(target_os = "linux")]
 pub mod launch;
@@ -97,11 +111,15 @@ fn pipe_pairs() -> std::io::Result<([OwnedFd; 3], [OwnedFd; 3])> {
     ))
 }
 
+/// Keep kernel backpressure local to one stream. A full stdin pipe
+/// must leave the listener free to drain that same command's stdout.
 fn service_end(fd: OwnedFd) -> Result<Option<File>> {
     fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
     Ok(Some(File::from(fd)))
 }
 
+/// The listener's three independently closable descriptors and the
+/// control connection that supervises the worker.
 pub struct Pipes {
     worker: Worker,
     pub stdin: Option<File>,
@@ -110,6 +128,8 @@ pub struct Pipes {
 }
 
 impl Pipes {
+    /// Choose the worker from local policy. A consumed slot, timeout, or
+    /// malformed reply ends that attempt without a second, local launch.
     pub fn start(
         reaper: &worker::Reaper,
         spec: pipe::Command,
@@ -139,6 +159,10 @@ impl Pipes {
                 stderr,
             }));
         }
+
+        // Local workers start with fd 0 reserved for control. Send the
+        // signed description and the bytes it commits to separately so
+        // the worker can bound its allocation before reading argv.
         let mut cmd = worker::reexec("pipe-worker")?;
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
         terminal::configure(&mut cmd)?;
@@ -162,6 +186,8 @@ impl Pipes {
         }))
     }
 
+    /// Read the command's result on the control channel. The worker's
+    /// own exit code cannot recover it. The pipes may still hold output.
     pub fn try_wait(&mut self) -> Result<Option<Exit>> {
         let worker = match &mut self.worker {
             Worker::Local(worker) => worker,
@@ -179,6 +205,8 @@ impl Pipes {
     }
 }
 
+/// Run in the ordinary command worker. Detach from the invoking terminal,
+/// check the request, hand off the pipe ends, and supervise one child.
 pub fn run() -> Result<()> {
     let mut control = File::from(worker::control()?.as_fd().try_clone_to_owned()?);
     rustix::process::setsid()?;
@@ -190,6 +218,9 @@ pub fn run() -> Result<()> {
     ensure!(spec.valid(), "invalid command");
     let mut argv = Zeroizing::new(vec![0; spec.length as usize]);
     control.read_exact(&mut argv)?;
+
+    // Linux performs the final checks inside a helper that becomes the
+    // command on exec. Other Unix targets spawn the program directly.
     #[cfg(target_os = "linux")]
     let (cmd, launch) = {
         let _ = spec.decode(&argv)?;
@@ -205,6 +236,9 @@ pub fn run() -> Result<()> {
             .stderr(Stdio::piped());
         cmd
     };
+
+    // The caller may have gone away while we were setting up. Only a
+    // live grant with time left may reach the process boundary.
     ensure!(!cancelled(&control, 0)?, "cancelled command");
     ensure!(Validity(validity).live() && now()? < end, "expired command");
     let outcome = run_child(cmd, |child| {
@@ -227,10 +261,14 @@ pub fn run() -> Result<()> {
                 [stdin.as_fd(), stdout.as_fd(), stderr.as_fd()],
             )?;
         }
+
         // All the worker's pipe copies must be gone before we wait for EOF.
         drop(argv);
         supervise(&control, child, end)
     })?;
+
+    // Keep the refusal record distinct from every program exit code.
+    // In particular, a program can successfully start and return 127.
     if outcome == Exit::LaunchFailed {
         control.write_all(&[LAUNCH_FAILED])?;
         return Ok(());
@@ -241,6 +279,10 @@ pub fn run() -> Result<()> {
     Ok(())
 }
 
+/// Check the child ends before replacing standard I/O. Two descriptors
+/// can have different numbers yet point at the same pipe. Compare the
+/// device and inode pair to catch aliases and check access flags for
+/// the direction of each stream.
 #[cfg(target_os = "linux")]
 fn check_pipes(fds: &[OwnedFd; 3]) -> Result<()> {
     use rustix::fs::{FileType, fstat};
@@ -406,6 +448,9 @@ fn cancelled(control: &impl AsFd, millis: u16) -> Result<bool> {
     }
 }
 
+/// Bound the next poll by the time remaining on the original reservation.
+/// Saturating subtraction makes an overshoot a timeout. Repeated wakeups
+/// can spend time but cannot add time back to the command's budget.
 fn supervise(control: &impl AsFd, child: &mut Child, end: Duration) -> Result<Exit> {
     loop {
         let remaining = end.saturating_sub(now()?);

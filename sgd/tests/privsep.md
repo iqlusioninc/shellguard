@@ -1,7 +1,7 @@
 # Exercise Linux privilege separation in a disposable VM
 
 The [Rust test driver](../examples/privsep/vm.rs) runs the
-[Linux privsep implementation](../../PRIVSEP.md#linux-privsep)
+[Linux privsep implementation](../../docs/PRIVSEP.md#linux-privsep)
 against the real `sg` and `sgd` binaries on loopback. It mounts two devpts
 instances, starts transient system services, stops processes and kills
 one listener. **Use a fresh, isolated guest and discard it afterwards.**
@@ -143,7 +143,7 @@ This fixture tests one manager configuration. It gives the client the
 disposable CA and uses service-owned test keys. Neither arrangement is
 deployment guidance. The test driver verifies cleanup. Reconciliation
 inside a long-lived service, policy invalidation and parser isolation remain
-[open design work](../../PRIVSEP.md#linux-privsep).
+[open design work](../../docs/PRIVSEP.md#linux-privsep).
 
 ## Smaller experiments
 

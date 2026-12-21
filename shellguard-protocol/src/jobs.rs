@@ -1,18 +1,75 @@
-//! Experimental job operations. An operation ID identifies a submission
-//! before the client learns the immutable job reference. Neither grants access.
+//! Experimental job operations for an opt-in `sgd --jobs` listener.
+//!
+//! Suppose a build request gets through but its reply disappears. Sending a
+//! new submission could start a second build. Before submitting, the client
+//! saves an [`OperationId`]. A fresh signed [`Request::Lookup`] can then
+//! find the original [`JobRef`], even when the first reply never arrived.
+//! Both identifiers select records. Every action requires authorization.
+//!
+//! # Follow a build
+//!
+//! 1. Obtain a [window](Request::Window), add a fresh client nonce, and
+//!    [reserve](Request::Reserve) a command. Keep its exact arguments.
+//! 2. Ask to [stage](Request::Stage) them at the current upload generation.
+//!    Send the argument bytes as [`JobPart`](crate::Msg::JobPart) records
+//!    using the returned upload ID. Uploading the last byte only freezes
+//!    the plan. The server still needs a separate start decision.
+//! 3. [Inspect](Request::Inspect) the job for its [ready value](State::Ready).
+//!    Sign [`Request::Start`] for this exact reference and value. The server
+//!    consumes the dispatch decision before asking the host to launch.
+//!    [`Reply::Known`] alone cannot tell you whether the build succeeded.
+//! 4. [Recover](Request::Recover) the outputs by byte offset. The program
+//!    starts with stdin closed. A lost reader can return for retained
+//!    output without repeating a launch.
+//!
+//! A shell takes the shorter [`Request::Shell`] path. It spends the dispatch
+//! decision immediately. Use [`Request::Attach`] to become its viewer.
+//!
+//! # Distinguish a lookup from a status query
+//!
+//! A lookup names a submission. Once the owner has a job reference,
+//! [`Request::Inspect`] returns detailed [`State`]. A separately authorized
+//! reader can only use [`Request::Status`] for a coarse [`Summary`]. These
+//! are snapshots. A retry can recover the old answer, so start a fresh
+//! login to learn what changed.
+//!
+//! ```
+//! use shellguard_protocol::{LoginReply, MAX_PAYLOAD, Msg, parse, parse_jobs};
+//! use shellguard_protocol::jobs::{Reply, Summary};
+//!
+//! let job = "00000000000000000000000000000001".parse().unwrap();
+//! let reply = Reply::Summary(job, Summary::Complete);
+//! let mut buffer = [0; MAX_PAYLOAD];
+//! let packet = Msg::Login([7; 16], LoginReply::Jobs(reply)).encode(&mut buffer)?;
+//!
+//! // An ordinary listener ignores the experimental envelope.
+//! assert!(parse(packet).is_none());
+//! assert!(matches!(parse_jobs(packet),
+//!     Some(Msg::Login(_, LoginReply::Jobs(value))) if value == reply));
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+//!
+//! See the [experimental wire tables](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#experimental-job-operations)
+//! for the precise envelope and signed request fields.
 
 use crate::{Hash, Id, SessionName, pipe};
 use core::{fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 
 /// Server-issued admission window followed by an independent client nonce.
+/// The CLI prints both halves as 64 lowercase hexadecimal digits in total,
+/// including leading zeroes. Reuse both halves when retrying a submission.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct OperationId {
+    /// Names one server admission window. A restart invalidates old windows.
     pub window: Id,
+    /// Chosen by the client before the first submission attempt.
     pub nonce: Id,
 }
 
 /// Server-issued reference to one reservation or execution.
+/// The CLI prints this as 32 lowercase hexadecimal digits. Keep it for
+/// all later actions even if the human-readable label is reused.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct JobRef(pub Id);
 
@@ -26,6 +83,10 @@ pub fn parse_id(s: &str) -> Result<Id, &'static str> {
     {
         return Err(ERROR);
     }
+
+    // Big-endian bytes put the first pair of hex digits at index zero.
+    // Display reverses this mapping with a fixed width so a leading 00
+    // can never shift the boundary between a window and a nonce.
     u128::from_str_radix(s, 16)
         .map(u128::to_be_bytes)
         .map_err(|_| ERROR)
@@ -70,18 +131,32 @@ impl fmt::Display for JobRef {
 }
 
 /// Every operation is part of the signed, domain-separated login request.
+/// Use [`SessionRequest::Jobs`](crate::SessionRequest::Jobs) to include
+/// one in a login. Only [`Self::Attach`] and [`Self::Recover`] can return
+/// a [`Welcome`](crate::Msg::Welcome).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Request {
+    /// Ask for the current admission window. Repeating this request
+    /// during its 60-second lifetime leaves its deadline unchanged.
     Window,
+    /// Create a shell with this optional name, width, and height.
     Shell(OperationId, Option<SessionName>, u16, u16),
+    /// Bind an operation to its command and start the runtime budget.
     Reserve(OperationId, pipe::Command),
+    /// Ask whether a submission was recorded, using the original ID.
     Lookup(OperationId),
+    /// Request the owner's detailed snapshot in [`Reply::Status`].
     Inspect(JobRef),
     /// Exact reservation, expected generation, encoded argv length and digest.
     Stage(JobRef, u32, u32, Hash),
+    /// Authorize dispatch of a frozen plan using the ready value.
     Start(JobRef, Id),
+    /// Acquire a viewer for an existing shell.
     Attach(JobRef),
+    /// Read retained output from optional stdout and stderr positions.
     Recover(JobRef, [Option<u64>; 2]),
+    /// Prevent a pending start, retire a shell, or stop collecting
+    /// command output while preserving unread bytes.
     Stop(JobRef),
     /// Relinquish a command's retained result without stopping live work.
     Discard(JobRef),
@@ -92,50 +167,75 @@ pub enum Request {
 /// Decisions without an attachment. Only a welcome carries a handover key.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Reply {
+    /// Window ID to pair with the client's nonce.
     Window(Id),
+    /// The server recorded the operation. After Start this confirms the
+    /// dispatch decision even if the outcome of the launch is uncertain.
     Known(JobRef),
+    /// No record in the open window yet. A delayed submission could arrive.
     Unseen,
+    /// Insufficient history to decide. Execution is still possible.
     Unknown,
+    /// The operation ID was already used for a different signed plan.
     Conflict,
+    /// Job reference, fresh upload ID, and new upload generation.
     Upload(JobRef, Id, u32),
+    /// Detailed owner answer to [`Request::Inspect`].
     Status(JobRef, State),
+    /// Restricted reader answer to [`Request::Status`].
     Summary(JobRef, Summary),
     /// The reservation was refused before claim because its deadline cannot fit.
     DeadlineRefused,
 }
 
-/// The entire disclosure to a status reader. No arguments, challenges,
-/// attachment state, exit details, offsets or output.
+/// The entire disclosure to a status reader. This omits arguments,
+/// challenges, attachment state, exit details, offsets, and output.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Summary {
+    /// A command is reserved, uploading, or ready.
     Pending,
+    /// The dispatch decision was spent. Launch and liveness remain uncertain.
     DispatchPossible,
+    /// Output lengths are final. This includes failed and truncated results.
     Complete,
+    /// Dispatch was prevented.
     Cancelled,
+    /// The record survives after work and results became unavailable.
     Retired,
 }
 
 /// Local end of collection, independent of the worker's exit report.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Termination {
+    /// The original budget elapsed.
     TimedOut,
+    /// Local I/O failed.
     IoError,
+    /// The owner requested a stop before collection finished.
     Stopped,
 }
 
 /// Read-only view. Budgets count remaining milliseconds at observation time.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum State {
+    /// One-based shell slot and attachment flag.
     Shell(u8, bool),
+    /// Current upload generation and remaining budget in milliseconds.
     Reserved(u32, u64),
+    /// Start challenge for the verified plan and remaining milliseconds.
     Ready(Id, u64),
+    /// Dispatch was consumed but its outcome is uncertain.
     DispatchPossible,
-    /// Observed status, recovery ceilings, buffered ends (stdout first),
-    /// and any local abort. A process exit or a
-    /// confirmed launch failure does not imply EOF on either stream.
+    /// Observed status, highest sent offsets, buffered ends (stdout first),
+    /// and any local abort. Recover each stream between its retained base
+    /// and highest sent offset inclusive. Buffered bytes beyond that offset
+    /// have yet to be sent. A process exit can precede either output EOF.
     Command(pipe::Status, [u64; 2], [u64; 2], Option<Termination>),
+    /// Dispatch is permanently prevented.
     Cancelled,
+    /// Work and results are unavailable. Past execution may remain uncertain.
     Retired,
+    /// A previous viewer left a partial PTY write. Further attachment is blocked.
     InputBlocked,
 }
 

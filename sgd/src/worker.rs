@@ -5,6 +5,19 @@
 //! The shell then uses Rust's normal exec-error channel. The listener accepts
 //! only a complete success record, never EOF or a worker exit, as proof that
 //! the worker launched the shell.
+//!
+//! # Who waits for whom?
+//!
+//! In ordinary mode the listener spawns a copy of `sgd` and owns its
+//! [`Process`]. That worker spawns the shell and owns the shell's
+//! [`Child`]. Each parent waits only for its direct child. The four-byte
+//! launch record lets the listener recognize a foreground process group.
+//! The listener never uses the reported shell PID to signal a process.
+//!
+//! Dropping a terminal closes the control connection. The worker can
+//! then clean up the shell, and [`Reaper`] checks for worker exit on later
+//! turns. Waiting synchronously in every destructor could stall unrelated
+//! shells. Reaping the worker alone says nothing about its descendants.
 
 use std::{
     cell::RefCell,
@@ -47,6 +60,8 @@ pub fn keep_exit_status() -> io::Result<()> {
 const SLOTS: usize = shellguard_protocol::MAX_SHELLS + 1;
 const GRACE: Duration = Duration::from_millis(500);
 
+/// Shared by all local jobs on the listener thread. Cloning this handle
+/// shares the cleanup budget and, on Linux, any one-use launch slot.
 #[derive(Clone, Default)]
 pub struct Reaper(Rc<RefCell<Retired>>);
 
@@ -123,6 +138,8 @@ impl Reaper {
         }
     }
 
+    /// Move the preassigned worker to its only caller. Every later check
+    /// sees a spent slot even if no success record ever comes back.
     pub fn take_slot(&self) -> Result<crate::slot::Slot> {
         let mut state = self.0.borrow_mut();
         match std::mem::replace(&mut state.launch, Launch::Spent) {
@@ -145,6 +162,8 @@ impl Reaper {
         self.0.borrow_mut().poll();
     }
 
+    /// Start a local helper. Bound the number of unfinished cleanups
+    /// before admitting another job that might itself need cleanup.
     pub fn start(&self, mut cmd: Command) -> Result<Process> {
         #[cfg(target_os = "linux")]
         ensure!(!self.split(), "local launch forbidden for privsep listener");
@@ -153,6 +172,9 @@ impl Reaper {
             self.0.borrow().children.len() < SLOTS,
             "worker cleanup backlog"
         );
+
+        // Each worker gets a separate socket. A complete startup reply
+        // must arrive on the socket paired with this particular spawn.
         let (control, peer) = UnixStream::pair()?;
         let timeout = Some(Duration::from_secs(2));
         control.set_read_timeout(timeout)?;
@@ -201,6 +223,9 @@ impl Drop for Process {
             }
             Err(_) => {} // Defer another wait attempt. No signal on error.
         }
+
+        // Transfer the wait itself to the reaper. The timestamp starts
+        // the grace period for the worker to notice the closed socket.
         self.reaper
             .0
             .borrow_mut()
@@ -222,6 +247,7 @@ pub fn reexec(role: &str) -> Result<Command> {
     Ok(cmd)
 }
 
+/// A local PTY worker and the shell PID it reported after launch.
 pub struct Worker {
     process: Process,
     shell: u32,
@@ -239,6 +265,9 @@ impl Worker {
         // The worker retains the daemon's stderr for setup diagnostics.
         cmd.stdout(slave);
         let mut process = reaper.start(cmd)?;
+
+        // Only the worker can answer on this endpoint. A short record
+        // fails startup, which drops Process and requests cleanup.
         let mut record = [0; 4];
         process
             .control
@@ -299,6 +328,9 @@ pub fn still_running(child: &mut Child) -> io::Result<bool> {
     }
 }
 
+/// Run inside the local PTY worker. Start a new Unix session before
+/// acquiring its controlling terminal. The shell inherits that terminal
+/// and can hand it to foreground jobs.
 pub fn run(interactive: bool, grant: crate::handshake::Validity) -> Result<()> {
     let control = control()?;
     let tty = io::stdout();
@@ -336,6 +368,9 @@ fn supervise(control: &io::Stdin, child: &mut Child) -> Result<()> {
         mask.add(signal);
     }
     mask.thread_block()?;
+
+    // Complete the launch record only once the worker can safely wait
+    // through the first Ctrl-C. The listener reads the whole record.
     let pid = child.id().to_be_bytes();
     ensure!(
         rustix::io::retry_on_intr(|| rustix::io::write(control, &pid))? == pid.len(),

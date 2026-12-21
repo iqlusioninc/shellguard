@@ -1,5 +1,21 @@
-//! Interactive client. Retransmit the oldest unacknowledged input independently
-//! of display progress. Never concatenate intermediate frames after a stall.
+//! Share one login procedure across the CLI and drive an interactive shell.
+//!
+//! Imagine typing `make` and pressing Return just as the network stalls.
+//! The terminal might have received Return even if its acknowledgment
+//! never came back. Keep that record and its sequence number. A retry
+//! lets the server acknowledge it again without injecting another Return.
+//! The acknowledgment tells us the PTY accepted the record. The build
+//! itself might still be waiting to start.
+//!
+//! A successful build might scroll past a thousand lines in the same
+//! interval. The next [screen](crate::render) can show the prompt and
+//! the final lines immediately. The viewer needs a complete current
+//! image and can skip the intervening repaints.
+//!
+//! Follow [authentication](authenticate) into the [event loop](login).
+//! The [terminal state machine](Terminal) decides what can advance. This
+//! module polls the local keyboard, owns the terminal settings, and
+//! supplies elapsed time even on turns when no packets arrive.
 
 use std::{
     io::{self, IsTerminal, Write},
@@ -33,8 +49,13 @@ use shellguard_protocol::{
 #[path = "client/continuity.rs"]
 pub(crate) mod continuity;
 
+/// Sleep between polls of the nonblocking socket. The state machines
+/// keep their own retry deadlines, which usually span many polls.
 pub(crate) const TURN: Duration = Duration::from_millis(3);
 
+/// Test device pairing and reachability without loading a user identity.
+/// Match a fresh random echo so a late reply to another probe cannot
+/// complete this one. A successful ping still leaves user login untested.
 pub fn ping(mut link: Link, addr: SocketAddr) -> Result<()> {
     let id = random()?;
     let start = Instant::now();
@@ -75,6 +96,13 @@ fn print_sessions(sessions: shellguard_protocol::SessionList) {
     }
 }
 
+/// Ask the server to authorize one operation over a paired link.
+///
+/// Supply terminal dimensions only for a shell attachment. The returned
+/// [admission](Admission) distinguishes a one-shot answer (such as a list)
+/// from a live attachment with its own handover key. An application can
+/// lose the reply after the server acts. Let [`Login`] retry the same
+/// exchange instead of issuing another launch on timeout.
 pub(crate) fn authenticate(
     link: &mut Link,
     user: &str,
@@ -83,20 +111,31 @@ pub(crate) fn authenticate(
     request: SessionRequest,
     shutdown: Option<&Shutdown>,
 ) -> Result<Admission> {
+    // Only an explicit jobs request can expect the experimental envelopes.
+    // Both modes still use the ordinary challenge and proof packets.
     let decode = if matches!(request, SessionRequest::Jobs(_)) {
         parse_jobs
     } else {
         parse
     };
+
     let mut login = Login::new(random()?, size, request, Duration::ZERO)?;
     let start = Instant::now();
     loop {
         if let Some(shutdown) = shutdown {
             shutdown.check()?;
         }
+
+        // Processing a handshake can change the usable sending keys.
+        // Only lookup, inspect, and status can start one fresh exchange
+        // after such a change, within the original deadline.
         link.tick()?;
         let packet = link.recv()?;
         login.refresh_query(|| link.sending_binding(), random)?;
+
+        // Keep the binding of the packet that carried the challenge.
+        // Login calls the signer for that binding and checks the current
+        // sending binding separately when deciding whether to attach.
         if let Some((received, bytes)) = packet
             && let Some(message) = decode(&bytes)
             && let Some(admission) = login.accept(
@@ -109,6 +148,9 @@ pub(crate) fn authenticate(
         {
             return Ok(admission);
         }
+
+        // A hello can go over the first available handshake. Every proof
+        // fragment, including a retry, must use the channel we signed for.
         login.transmit(start.elapsed(), |binding, message| match binding {
             Some(binding) => message.send_on(link, binding),
             None => Ok(message.send(link)?.map_or(Delivery::Retry, Delivery::Sent)),
@@ -164,6 +206,12 @@ impl Drop for Shutdown {
     }
 }
 
+/// Borrow the local terminal for one attempt. Suppress echo while waiting
+/// for admission. Only an interactive shell then switches to raw input so
+/// control bytes such as Ctrl-C reach the remote line discipline.
+///
+/// On return, restoring the settings and flushing unread bytes are one
+/// operation. This also covers a paste larger than our one-record window.
 pub(crate) struct Tty<'a> {
     input: BorrowedFd<'a>,
     original: Termios,
@@ -172,6 +220,7 @@ pub(crate) struct Tty<'a> {
 impl<'a> Tty<'a> {
     pub(crate) fn enter(input: BorrowedFd<'a>) -> Result<Self> {
         let original = tcgetattr(input)?;
+
         // Typeahead during authentication belongs to this attempt. Suppress
         // echo but retain the caller's line discipline and Ctrl-C handling.
         let mut pending = original.clone();
@@ -198,6 +247,9 @@ impl Drop for Tty<'_> {
     }
 }
 
+/// Pair the temporary screen with the modes a remote repaint can change.
+/// Restore attributes, cursor visibility, normal cursor keys and keypad,
+/// and disable bracketed paste before returning to the local screen.
 struct AlternateScreen;
 
 impl Drop for AlternateScreen {
@@ -207,6 +259,8 @@ impl Drop for AlternateScreen {
     }
 }
 
+/// Read one available chunk without waiting for another keystroke.
+/// A record can span several keys or only part of a pasted line.
 fn keyboard() -> Result<Option<Record>> {
     let input = io::stdin();
     let mut fds = [PollFd::new(input.as_fd(), PollFlags::POLLIN)];
@@ -215,6 +269,7 @@ fn keyboard() -> Result<Option<Record>> {
         Err(e) => return Err(e.into()),
         _ => {}
     }
+
     let mut bytes = Zeroizing::new(vec![0; MAX_INPUT]);
     let len = read(input.as_raw_fd(), &mut bytes)?;
     ensure!(len > 0, "terminal closed");
@@ -222,6 +277,9 @@ fn keyboard() -> Result<Option<Record>> {
     Ok(Some(Record::Keys(bytes)))
 }
 
+/// Wait for a matching receipt on the current attachment. A lost reply
+/// may mean the server already retired it. On uncertainty, check
+/// `sg sessions HOST` before trying to resume.
 fn detach(link: &mut Link, mut detach: Detach, shutdown: &Shutdown) -> Result<()> {
     let start = Instant::now();
     loop {
@@ -238,6 +296,11 @@ fn detach(link: &mut Link, mut detach: Detach, shutdown: &Shutdown) -> Result<()
     }
 }
 
+/// List the user's shells or attach a local terminal to one shell.
+///
+/// `sg sessions` also works from a pipeline. Entering the alternate
+/// screen and taking over the keyboard require both a local terminal
+/// and a confirmed attachment.
 pub fn login(
     mut link: Link,
     user: &str,
@@ -255,8 +318,12 @@ pub fn login(
     } else {
         (0, 0)
     };
+
+    // Install the signal guard first. On early return Rust drops the
+    // terminal guard before restoring the previous signal mask.
     let shutdown = interactive.then(Shutdown::listen).transpose()?;
     let tty = interactive.then(|| Tty::enter(input.as_fd())).transpose()?;
+
     // Drop the user identity when authentication returns. Only this fresh
     // attachment key can authorize future transport changes.
     let result = authenticate(
@@ -268,6 +335,9 @@ pub fn login(
         shutdown.as_ref(),
     )?;
     drop(identity);
+
+    // A list can also answer an ambiguous resume. In that case show the
+    // choices and return an error so a script cannot mistake it for success.
     let (binding, session, number, key) = match result {
         Admission::Attached {
             binding,
@@ -301,6 +371,7 @@ pub fn login(
             LoginReply::Jobs(_) => bail!("unexpected jobs reply"),
         },
     };
+
     let (Some(shutdown), Some(tty)) = (shutdown.as_ref(), tty) else {
         bail!("unexpected attachment while listing sessions");
     };
@@ -311,6 +382,9 @@ pub fn login(
         "resumed"
     };
     eprintln!("sg: {action} session {number} (Ctrl-] to detach)");
+
+    // Install the screen guard before the first write. Even a partial
+    // write can switch screens, so an early error must attempt restoration.
     tty.raw()?;
     let alternate = AlternateScreen;
     let mut out = io::stdout().lock();
@@ -324,6 +398,9 @@ pub fn login(
         shutdown.check()?;
         link.tick()?;
         let now = start.elapsed();
+
+        // Drain a burst of screen chunks, leaving time for the keyboard
+        // and retransmission timers even if the socket stays readable.
         for _ in 0..32 {
             let Some((received, packet)) = link.recv()? else {
                 break;
@@ -331,9 +408,14 @@ pub fn login(
             let Some(message) = parse(&packet) else {
                 continue;
             };
-            // A receive can itself advance the transport.
+
+            // A receive can itself advance the transport. Check the
+            // packet's channel and the one we could send on now before
+            // letting an acknowledgment release the next keystroke.
             match shell.accept(now, received, link.sending_binding(), message)? {
                 Event::Screen(screen) => {
+                    // Screen assembly can finish in the middle of a burst.
+                    // Validate each complete image before writing any of it.
                     out.write_all(crate::render::screen(screen)?.as_bytes())?;
                     out.flush()?;
                 }
@@ -342,6 +424,9 @@ pub fn login(
             }
         }
 
+        // Without a usable handshake, wait or probe. With a different
+        // handshake, keep the pending input frozen until the peer confirms
+        // the handover. Only Ready lets us consume more of the local TTY.
         let local = link.sending_binding();
         match shell.poll(start.elapsed(), local)? {
             Action::Wait => {
@@ -366,7 +451,9 @@ pub fn login(
             Action::Ready => {}
         }
 
-        // Leave input in the TTY until the previous record has been accepted.
+        // A resize shares the same sequence as a keystroke. Sample the
+        // latest dimensions when the slot is free. A queued resize takes
+        // the slot, leaving the next key in the TTY until its ACK arrives.
         if !shell.pending() && now >= check_size {
             check_size = now + Duration::from_millis(150);
             let new_size = size()?;
@@ -375,6 +462,9 @@ pub fn login(
                 shell.queue(Record::Resize(dimensions.0, dimensions.1))?;
             }
         }
+
+        // Ctrl-] on its own is the local escape. Keep a literal 0x1d
+        // inside a larger read intact, including in a pasted command.
         if !shell.pending()
             && let Some(record) = keyboard()?
         {
@@ -388,6 +478,9 @@ pub fn login(
             }
             shell.queue(record)?;
         }
+
+        // Input and display run on separate timers. Keep pulling images
+        // during a lost input ACK and retry input even on a quiet screen.
         shell.transmit(start.elapsed(), |binding, msg| {
             msg.send_on(&mut link, binding)
         })?;

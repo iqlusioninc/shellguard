@@ -9,6 +9,8 @@ description: A roaming remote shell and reliable command streams over WireGuard.
 
 # ShellGuard Protocol V0.1
 
+[Reading guide](README.md) / [First packet](TOUR.md#start-with-a-ping) / [Test vectors](#test-vectors) / [Implementation](README.md#find-the-code)
+
 ShellGuard lets a client open a shell on a pseudoterminal (PTY) or run a
 program with pipes on a paired server. After a network interruption, a
 terminal user wants the current screen. A program reading an archive needs
@@ -714,9 +716,9 @@ A new `Exec` after cleanup or restart can repeat side effects.
 
 ### OpenSSH login
 
-The [OpenSSH proof](shellguard-protocol/tests/data/openssh-login-proof.b64)
+The [OpenSSH proof](../shellguard-protocol/tests/data/openssh-login-proof.b64)
 is the base64 encoding of a binary proof for `alice` under the
-[test CA](shellguard-protocol/tests/data/openssh-login-ca.pub). The binding
+[test CA](../shellguard-protocol/tests/data/openssh-login-ca.pub). The binding
 is 32 copies of `04` and the nonce is 32 copies of `05`. The request is
 `Resume` by name `build`. The final field of `M`, including its SSH string
 length, is
@@ -1157,7 +1159,7 @@ only actual EOF observations.
 
 ### Jobs test vectors
 
-In these [executable vectors](shellguard-protocol/src/jobs.rs), `A`, `J`,
+In these [executable vectors](../shellguard-protocol/src/jobs.rs), `A`, `J`,
 `R` and `U` denote 16 copies of byte `11`, `22`, `33` and `44`, respectively.
 `D` is 32 copies of `55` for a synthetic digest. The signed selections below
 include the SSH string length. The signed login begins with `00 00 00 4b`.

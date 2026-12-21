@@ -1,7 +1,56 @@
-//! Ordered byte streams for remote processes. Each direction keeps a bounded
-//! window of original bytes until the receiver has written them locally.
-//! Offsets count bytes, never datagrams. A rekey changes the enclosing scope
-//! without resetting any of the three streams.
+//! Deliver every byte of a remote command, in order within each stream.
+//!
+//! A screen can skip intermediate repaints. A file redirected from stdout
+//! must retain even one missing byte. Keep separate [`Sender`] and
+//! [`Receiver`] pairs for stdin, stdout, and stderr. The client sends stdin
+//! and receives the two outputs. Each direction has its own byte offsets
+//! and bounded window. A handover changes the enclosing [`Scope`](crate::Scope)
+//! while preserving the streams.
+//!
+//! # Repair a gap
+//!
+//! Split `abcd` into two frames and lose the first. The receiver saves
+//! `cd` but cannot pass it to the destination until `ab` arrives. A retry
+//! must preserve the original frame boundaries. Sending the entire string
+//! as one replacement frame would overlap the buffered `cd`.
+//!
+//! ```
+//! use core::time::Duration;
+//! use shellguard_protocol::pipe::{Receiver, Sender};
+//!
+//! let mut tx = Sender::default();
+//! let mut rx = Receiver::default();
+//! tx.push(b"ab");
+//! tx.push(b"cd");
+//! tx.pump_at(Duration::ZERO, |offset, bytes| {
+//!     if offset == 2 {
+//!         rx.insert(offset, bytes);
+//!     }
+//!     Ok(true) // Both local sends succeeded, but one packet got lost.
+//! })?;
+//! assert!(rx.front().is_none());
+//! assert_eq!((tx.sent(), rx.offset()), (4, 0));
+//!
+//! // Both frames are due. The duplicate at offset 2 does no harm.
+//! tx.pump_at(Duration::from_millis(150), |offset, bytes| {
+//!     rx.insert(offset, bytes);
+//!     Ok(true)
+//! })?;
+//! let mut file = Vec::new();
+//! while let Some(frame) = rx.front() {
+//!     file.extend_from_slice(frame);
+//!     rx.advance();
+//! }
+//! tx.acknowledge(rx.offset());
+//! assert_eq!(file, b"abcd");
+//! assert_eq!(tx.base(), 4);
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+//!
+//! In a real transfer the acknowledgment travels in [`Message::Poll`] for
+//! output or [`Message::Status`] for input. Report only completed writes
+//! or consumed argument bytes. If a host queues asynchronous writes,
+//! track their completion separately from the receiver's queue position.
 
 use crate::{Hash, MAX_INPUT, SessionName};
 use alloc::{
@@ -20,22 +69,52 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+/// Maximum encoded argument vector size in bytes, including NULs.
 pub const MAX_ARGS: usize = 32 * 1024;
+/// Largest command budget, in seconds, measured from reservation.
 pub const MAX_SECONDS: u32 = 24 * 60 * 60;
+/// Frames per stream. At [`MAX_INPUT`] bytes each, a full window holds
+/// at most 30,720 bytes, so even one legal argument vector may need
+/// multiple rounds of acknowledgments.
 pub const WINDOW: usize = 32;
 const RETRY: Duration = Duration::from_millis(150);
 
-/// Bind argv to the signed login without making a login datagram carry
-/// the arguments. The first `length` bytes of stdin encode the vector.
+/// Commit to a program and its argument boundaries in a signed login.
+///
+/// A login carries the length and digest of the argument vector. For
+/// [`Exec`](crate::SessionRequest::Exec), send the vector as the first
+/// `length` bytes of the input stream. Start the child's stdin in a separate
+/// frame at offset `length`. Experimental [jobs](crate::jobs) stage the
+/// vector separately and run with stdin closed.
+///
+/// ```
+/// use shellguard_protocol::pipe::Command;
+///
+/// let id = "build".parse().unwrap();
+/// let args: &[&[u8]] = &[b"printf", b"%s", b"a b", b""];
+/// let (command, prefix) = Command::encode_bytes(id, args, 30)?;
+/// assert_eq!(prefix, b"printf\0%s\0a b\0\0");
+/// assert!(command.decode_bytes(&prefix)?.eq(args.iter().copied()));
+///
+/// // Removing the final empty argument changes the signed plan.
+/// assert!(command.decode_bytes(&prefix[..prefix.len() - 1]).is_err());
+/// # Ok::<(), anyhow::Error>(())
+/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
+    /// User-supplied command label. Choose a unique one for each invocation.
     pub id: SessionName,
+    /// BLAKE2s-256 of the entire encoded vector, including separators.
     pub digest: Hash,
+    /// Encoded argument size in bytes.
     pub length: u32,
+    /// Original runtime budget. Time spent uploading arguments counts.
     pub seconds: u32,
 }
 
 impl Command {
+    /// Prepare a command and input prefix from Unix arguments, preserving
+    /// spaces, empty arguments, and non-UTF-8 bytes.
     #[cfg(feature = "std")]
     pub fn encode(id: SessionName, args: &[OsString], seconds: u32) -> Result<(Self, Vec<u8>)> {
         Self::from_argv(id, Self::argv(args)?, seconds)
@@ -48,11 +127,15 @@ impl Command {
     }
 
     /// Construct the signed command and the exact prefix to send on stdin.
+    /// Supply a nonempty program followed by zero or more literal arguments.
+    /// Rejects embedded NULs, oversized vectors, and out-of-range budgets.
     pub fn encode_bytes(id: SessionName, args: &[&[u8]], seconds: u32) -> Result<(Self, Vec<u8>)> {
         Self::from_argv(id, Self::argv_iter(args.iter().copied())?, seconds)
     }
 
     fn argv_iter<'a>(args: impl Iterator<Item = &'a [u8]>) -> Result<Vec<u8>> {
+        // One NUL terminates each argument. The strict length comparison
+        // reserves its byte even when the argument itself is empty.
         let mut bytes = Vec::new();
         for arg in args {
             ensure!(!arg.contains(&0), "NUL in argument");
@@ -60,6 +143,8 @@ impl Command {
             bytes.extend_from_slice(arg);
             bytes.push(0);
         }
+
+        // The first field is the executable. Subsequent fields may be empty.
         ensure!(bytes.first().is_some_and(|&b| b != 0), "empty program");
         Ok(bytes)
     }
@@ -80,10 +165,14 @@ impl Command {
         Ok((command, bytes))
     }
 
+    /// Check the declared limits before receiving the vector. The shortest
+    /// valid encoding is one program byte and its terminator. Check the
+    /// actual bytes with [`Self::decode_bytes`] before launch.
     pub fn valid(self) -> bool {
         (2..=MAX_ARGS as u32).contains(&self.length) && (1..=MAX_SECONDS).contains(&self.seconds)
     }
 
+    /// Verify the complete prefix and borrow the original Unix arguments.
     #[cfg(feature = "std")]
     pub fn decode(self, bytes: &[u8]) -> Result<impl Iterator<Item = &OsStr>> {
         Ok(self.decode_bytes(bytes)?.map(OsStr::from_bytes))
@@ -91,6 +180,7 @@ impl Command {
 
     /// Unix arguments may contain arbitrary bytes except NUL. Include the
     /// trailing separator in the digest to distinguish trailing empty args.
+    /// Returns an error if the framing, limits, length, or digest disagree.
     pub fn decode_bytes(self, bytes: &[u8]) -> Result<impl Iterator<Item = &[u8]>> {
         ensure!(
             self.valid()
@@ -100,24 +190,38 @@ impl Command {
                 && Self::digest(bytes) == self.digest,
             "argument vector does not match login"
         );
+
+        // Remove exactly one terminator. Splitting the remainder now
+        // preserves every empty argument without inventing an extra one.
         Ok(bytes[..bytes.len() - 1].split(|b| *b == 0))
     }
 }
 
+/// One of the two independently ordered streams from a command.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Output {
+    /// Program output.
     Stdout,
+    /// Diagnostic output.
     Stderr,
 }
 
+/// Index order for all pairs of output offsets and lengths.
 pub const OUTPUTS: [Output; 2] = [Output::Stdout, Output::Stderr];
 
+/// The wire distinguishes outcomes even when a CLI maps two to the same
+/// numeric exit code. For example, a program may itself return 127.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Exit {
+    /// The program returned an exit code.
     Code(u8),
+    /// The program terminated on this signal number.
     Signal(u8),
+    /// The budget expired. Collected output may be a prefix.
     TimedOut,
+    /// The requested program could not be launched.
     LaunchFailed,
+    /// Collection failed or a jobs operator stopped it.
     IoError,
 }
 
@@ -125,20 +229,34 @@ pub enum Exit {
 /// stream lengths and the exit reason, independent of arrival order.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Status {
+    /// Cumulative consumed input, including argument bytes.
     pub input: u64,
+    /// Stop sending stdin, even when some bytes remain unacknowledged.
     pub input_closed: bool,
+    /// First retained positions in [`OUTPUTS`] order.
     pub base: [u64; 2],
+    /// Final lengths in [`OUTPUTS`] order. `Some(0)` is an empty stream.
     pub eof: [Option<u64>; 2],
+    /// Pipe delivery publishes the result with both final lengths. A
+    /// [job inspection](crate::jobs::State::Command) can report an observed
+    /// process exit while output is still arriving.
     pub exit: Option<Exit>,
 }
 
+/// One [`Msg::Pipe`](crate::Msg::Pipe) payload. Offsets count bytes from
+/// the beginning of one stream, even after a handover or recovery.
 #[derive(Serialize, Deserialize)]
 pub enum Message<'a> {
+    /// Client to server, starting byte offset and input data.
     Input(u64, &'a [u8]),
+    /// Server to client, output stream, starting offset, and data.
     Output(Output, u64, &'a [u8]),
     /// Cumulative local writes and optional final input offset.
     Poll([u64; 2], Option<u64>),
+    /// Server acknowledgment and output progress.
     Status(Status),
+    /// Cancel the command in V0.1. On an experimental jobs recovery
+    /// attachment this only releases the reader, preserving unread output.
     Cancel,
     /// The client has consumed both streams and the final status.
     Finish([u64; 2]),
@@ -152,6 +270,10 @@ struct Frame {
     sent: Option<Duration>,
 }
 
+/// Retain one stream's unacknowledged bytes. Three exclusive positions
+/// describe its progress, with `base <= sent <= end`. The receiver can
+/// release bytes in `[base, sent)`. The bytes in `[sent, end)` are queued
+/// for their first send. See the [gap example](crate::pipe#repair-a-gap).
 #[derive(Default)]
 pub struct Sender {
     #[cfg(feature = "std")]
@@ -162,6 +284,7 @@ pub struct Sender {
 }
 
 impl Sender {
+    /// First retained byte, or [`Self::end`] after the last acknowledgment.
     pub fn base(&self) -> u64 {
         self.queue.front().map_or(self.end, |f| f.offset)
     }
@@ -171,14 +294,21 @@ impl Sender {
         self.sent
     }
 
+    /// Offset the next call to [`Self::push`] will use.
     pub fn end(&self) -> u64 {
         self.end
     }
 
+    /// Pause reading the source while all [`WINDOW`] frame slots are in use.
     pub fn full(&self) -> bool {
         self.queue.len() >= WINDOW
     }
 
+    /// Queue one frame and preserve its boundaries for retransmission.
+    ///
+    /// # Panics
+    ///
+    /// Panics for a full window or a frame outside `1..=MAX_INPUT` bytes.
     pub fn push(&mut self, bytes: &[u8]) {
         assert!(!self.full() && (1..=MAX_INPUT).contains(&bytes.len()));
         self.queue.push_back(Frame {
@@ -189,6 +319,8 @@ impl Sender {
         self.end += bytes.len() as u64;
     }
 
+    /// Can the receiver resume at this byte without asking for discarded
+    /// data or skipping data that never left the sender?
     pub fn can_resume(&self, offset: u64) -> bool {
         (self.base()..=self.sent).contains(&offset)
     }
@@ -199,6 +331,11 @@ impl Sender {
         if !self.can_resume(offset) {
             return;
         }
+
+        // An ACK covers [0, offset). Relative to the first retained
+        // frame, n = offset - f.offset bytes are covered. Pop whole
+        // frames until n falls short of a frame length, then retain
+        // that frame's suffix beginning at the acknowledged offset.
         while let Some(f) = self.queue.front_mut() {
             let n = offset - f.offset;
             if n < f.bytes.len() as u64 {
@@ -212,6 +349,8 @@ impl Sender {
         }
     }
 
+    /// Make all retained frames immediately eligible after a move or
+    /// recovery. Their absolute offsets and acknowledgment ceiling survive.
     pub fn resend(&mut self) {
         for frame in &mut self.queue {
             frame.sent = None;
@@ -231,6 +370,11 @@ impl Sender {
 
     /// Bound each send turn so a second stream and control packets progress.
     /// Supply monotonic time measured from a fixed origin.
+    ///
+    /// Offer at most 12 new or overdue frames per turn. Return `Ok(true)`
+    /// after a local send, `Ok(false)` to pause this turn, or an error to
+    /// propagate it to the caller. A successful send starts a 150 ms timer
+    /// for that frame. Only [`Self::acknowledge`] releases its bytes.
     pub fn pump_at(
         &mut self,
         now: Duration,
@@ -245,6 +389,9 @@ impl Sender {
             if !send(frame.offset, &frame.bytes)? {
                 break;
             }
+
+            // Retransmission may revisit an earlier frame. Keep the
+            // highest end ever sent so a later cumulative ACK stays valid.
             frame.sent = Some(now);
             self.sent = self.sent.max(frame.offset + frame.bytes.len() as u64);
         }
@@ -261,6 +408,8 @@ pub struct Receiver {
 }
 
 impl Receiver {
+    /// Resume a sink at its confirmed position. Use `default()` for a
+    /// new stream starting at zero.
     pub fn starting_at(next: u64) -> Self {
         Self {
             next,
@@ -268,11 +417,17 @@ impl Receiver {
         }
     }
 
+    /// First byte still needed by this queue. A sink with its own write
+    /// queue must acknowledge its actual completed writes separately.
     pub fn offset(&self) -> u64 {
         self.next
     }
 
+    /// Queue a frame at its original stream position. Ignore malformed,
+    /// overlapping, consumed, or out-of-window frames in their entirety.
     pub fn insert(&mut self, offset: u64, bytes: &[u8]) {
+        // Compute the exclusive end without wrapping. Bound the distance
+        // from the next byte as well as the count, since frames vary in size.
         let Some(end) = offset.checked_add(bytes.len() as u64) else {
             return;
         };
@@ -284,18 +439,31 @@ impl Receiver {
         {
             return;
         }
+
+        // Pending intervals never overlap. The rightmost one beginning
+        // before end is therefore the only candidate we need to test.
+        // If it ends at offset or earlier, so do all its predecessors.
         if let Some((&start, prev)) = self.pending.range(..end).next_back()
             && start + prev.len() as u64 > offset
         {
             return;
         }
+
         self.pending.insert(offset, Zeroizing::new(bytes.to_vec()));
     }
 
+    /// Borrow the next contiguous frame. A gap returns `None` even if later
+    /// bytes are waiting. On a short write, track the written prefix and
+    /// retry only the remaining bytes before advancing.
     pub fn front(&self) -> Option<&[u8]> {
         self.pending.get(&self.next).map(|v| v.as_slice())
     }
 
+    /// Consume the entire front frame and expose any contiguous successor.
+    ///
+    /// # Panics
+    ///
+    /// Panics when [`Self::front`] is `None`.
     pub fn advance(&mut self) {
         let frame = self.pending.remove(&self.next).expect("front frame");
         self.next += frame.len() as u64;

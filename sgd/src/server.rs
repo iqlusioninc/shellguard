@@ -1,6 +1,22 @@
-//! One paired peer, one attachment, up to four PTYs, and one pipe command.
-//! A shell outlives its attachment. Reattaching requires a fresh login and
-//! gives the new client a new input sequence space and a full screen.
+//! Drive one paired peer's shells, command, and current attachment.
+//!
+//! Think of [`serve`] as a loop around three different lifetimes.
+//!
+//! | Object | What persists | What ends or replaces it |
+//! | --- | --- | --- |
+//! | [`Shell`] | Running process, PTY, and terminal emulator | Exit, closure, failure, or idle expiry |
+//! | [`Attachment`] | Permission for one viewer to interact with a shell or command | Detach, replacement, expiry, or close |
+//! | [`ReplyPath`] | One handshake's binding for incoming and outgoing traffic | A new handshake gives a new binding |
+//!
+//! Take the shell named `build`. Moving between Wi-Fi networks can change
+//! the peer's address without changing any of these objects. A rekey needs
+//! a verified [move](Sessions::commit_handover) to carry the attachment
+//! onto the new binding. A signed resume creates a new attachment, so the
+//! first input or resize is record 1 and the first repaint needs no base image.
+//!
+//! Ordinary mode keeps up to four shells and one [pipe command](Job).
+//! Only one can have a viewer at a time. The [jobs] experiment adds a
+//! separate record of whether a single operation may have been dispatched.
 
 mod jobs;
 
@@ -36,6 +52,9 @@ const QUIET: Duration = Duration::from_secs(15);
 const CLOSE_WINDOW: Duration = Duration::from_secs(1);
 const TURN: Duration = Duration::from_millis(3);
 
+/// The [`Terminal`] owns the OS resources. The portable [`Session`] holds
+/// ordering and idle state and can be reset on resume. All of its time
+/// samples use this shell's `started` instant as their origin.
 struct Shell {
     number: u8,
     name: Option<SessionName>,
@@ -46,6 +65,10 @@ struct Shell {
 }
 
 impl Shell {
+    /// Try one write of the pending suffix. Suppose record 7 contains
+    /// `make\r` and the PTY accepts `ma`. The ACK stays at 6, and the
+    /// next attempt writes only `ke\r`, even if the sender repeats all
+    /// five bytes. ACK 7 tells us nothing about the outcome of `make`.
     fn flush(&mut self) -> Result<()> {
         if let Some(bytes) = self.session.pending() {
             let count = self.terminal.input(bytes)?;
@@ -61,15 +84,25 @@ impl Shell {
         if self.session.ended() || self.terminal.exited()? {
             return Ok(self.session.poll_exit(elapsed, attached.is_some()));
         }
+
+        // A live viewer may have filled the kernel input queue. Try
+        // again on a later turn without waiting for a network retry.
         if self.session.pending().is_some() && attached.is_some_and(Validity::live) {
             self.flush()?;
         }
+
+        // A terminal printing a clock can be idle. A silent compiler can
+        // be busy. Consult the foreground group when the idle timer asks.
         Ok(self
             .session
             .expired(elapsed, || self.terminal.shell_in_foreground()))
     }
 }
 
+/// One live grant. The scope identifies the attachment and its handover
+/// epoch. The binding identifies the channel allowed to use that scope.
+/// The screen cache lives here because its base is what *this* viewer
+/// acknowledged, even if the PTY itself is much older.
 struct Attachment {
     scope: Scope,
     binding: ReplyPath,
@@ -114,6 +147,8 @@ impl CloseReceipt {
     }
 }
 
+/// Detaching keeps the shell. A repeated request may recover the same
+/// answer without detaching whichever shell the user opened next.
 struct DetachReceipt {
     scope: Scope,
     binding: ReplyPath,
@@ -142,9 +177,12 @@ impl Sessions {
         })
     }
 
-    // Recheck the exact grant after off-thread MAC verification.
-    // Handover preserves input (including an unwritten suffix), ownership
-    // and every deadline. Only the display transfer starts over.
+    /// Apply a verified handover only if the predecessor is still live.
+    ///
+    /// While the worker checked the MAC, another turn could have closed
+    /// this attachment. Match the exact ID, binding, and epoch again.
+    /// Keep pending input, the job, the key, and every deadline. Reset
+    /// the screen transfer so the new channel can start with a full image.
     pub(super) fn commit_handover(
         &mut self,
         id: Id,
@@ -166,6 +204,9 @@ impl Sessions {
         {
             return false;
         }
+
+        // Switch scope and binding together before reporting success.
+        // A committed move also proves the viewer received its key.
         active.scope.epoch = next;
         active.binding = to;
         active.confirmed = true;
@@ -173,12 +214,16 @@ impl Sessions {
         true
     }
 
+    /// End this viewer's access while leaving the job in the inventory.
+    /// The next viewer cannot safely finish an earlier viewer's paste.
     fn retire(&mut self) -> Option<Attachment> {
         let previous = self.active.take()?;
         if let Some(job) = &mut self.job {
             job.close_input();
         } else if let Some(shell) = self.shells.last_mut() {
             if let Some(jobs) = &mut self.jobs {
+                // The PTY may already have acted on the prefix. Jobs mode
+                // keeps inspection and stop available but blocks reattach.
                 jobs.input_blocked |= shell.session.partial_input();
             }
             shell.session.discard_input();
@@ -186,6 +231,8 @@ impl Sessions {
         Some(previous)
     }
 
+    /// The certificate gates both live I/O and retransmitted results.
+    /// Apply the same wall clock sample to all three paths.
     fn expire(&mut self, now: SystemTime) {
         if self
             .active
@@ -217,9 +264,15 @@ impl Sessions {
             .map(|a| a.scope.id)
     }
 
+    /// Project recency order into stable, one-based slot numbers.
+    ///
+    /// Quiet time changes whether another signed login can select this
+    /// shell. Silence alone neither kills the process nor moves a binding.
     fn list(&self, now: Instant) -> SessionList {
         let mut list = [None; MAX_SHELLS];
         for (i, shell) in self.shells.iter().enumerate() {
+            // Both elapsed values start at shell creation. Their difference
+            // is time without contact, including time after the last pull.
             let attached = self.job.is_none()
                 && self.active.is_some()
                 && i + 1 == self.shells.len()
@@ -283,12 +336,17 @@ impl Sessions {
         }
     }
 
+    /// Apply a verified request to the inventory the listener has *now*.
+    /// The verifier had no view of pending writes or workers already in use.
     pub(crate) fn login(&mut self, grant: Grant) -> Result<Admission> {
+        // A separately enrolled status reader may ask exactly this question.
+        // It must never enter owner selection or see the shell inventory.
         if let SessionRequest::Jobs(shellguard_protocol::jobs::Request::Status(job)) = grant.request
         {
             return Ok(self.status_login(&grant, job));
         }
         self.expire(SystemTime::now());
+
         // A paired WireGuard key alone cannot list or resume a shell.
         // Check the certified subject before revealing names or occupancy.
         if self.subject.is_some_and(|key| key != grant.owner)
@@ -301,6 +359,9 @@ impl Sessions {
         {
             return Ok(Admission::Reply(LoginReply::Denied));
         }
+
+        // Choose the protocol at listener startup. A request cannot switch
+        // modes to avoid a prior decision about dispatching the operation.
         match (self.jobs.is_some(), grant.request) {
             (true, SessionRequest::Jobs(request)) => self.jobs_login(grant, request),
             (true, _) | (false, SessionRequest::Jobs(_)) => {
@@ -310,6 +371,8 @@ impl Sessions {
         }
     }
 
+    /// Select a shell before changing any resources. A name collision,
+    /// ambiguous resume, or listing can be answered without a new viewer.
     fn ordinary_login(&mut self, grant: Grant) -> Result<Admission> {
         if matches!(
             grant.request,
@@ -324,6 +387,7 @@ impl Sessions {
         ) {
             return self.login_job(grant);
         }
+
         let Grant {
             owner,
             binding,
@@ -338,6 +402,7 @@ impl Sessions {
         if let Decision::Reply(reply) = decision {
             return Ok(Admission::Reply(reply));
         }
+
         // Generate both values before modifying a PTY. A resumed job always
         // starts with a fresh attachment and an independent handover key.
         let id = random()?;
@@ -384,6 +449,9 @@ impl Sessions {
             }
             Decision::Reply(reply) => return Ok(Admission::Reply(reply)),
         };
+
+        // Both paths now have a working PTY. Push the selected shell last
+        // so receive and poll agree on which terminal owns this viewer.
         let number = shell.number;
         self.shells.push(shell);
         self.detached = None;
@@ -398,6 +466,9 @@ impl Sessions {
         Ok(Admission::Welcome(id, number))
     }
 
+    /// For an ordinary `Exec`, welcome reserves a command. The worker
+    /// starts later, once the input stream supplies the signed argument
+    /// vector. Recovery reopens retained output with stdin closed.
     fn login_job(&mut self, grant: Grant) -> Result<Admission> {
         let Grant {
             owner,
@@ -451,6 +522,7 @@ impl Sessions {
         Ok(Admission::Welcome(id, 0))
     }
 
+    /// Supervise and drain the command even when nobody is collecting it.
     fn poll_job(&mut self, link: &mut ServerLink) -> Result<()> {
         let Some(job) = &mut self.job else {
             return Ok(());
@@ -461,11 +533,17 @@ impl Sessions {
             self.retire_operation();
             return Ok(());
         }
+
+        // Only a confirmed grant can supply new input or dispatch argv.
+        // The worker's absolute deadline still applies without a reader.
         let live = self
             .active
             .as_ref()
             .filter(|a| a.confirmed && a.validity.live());
         job.poll(live.map(|a| &a.validity));
+
+        // Output has another condition. Stop transmitting after a quiet
+        // interval and check validity again for each individual packet.
         if let Some(active) = live
             && job.contact.elapsed() < QUIET
         {
@@ -579,6 +657,8 @@ impl Sessions {
         self.finish(link)
     }
 
+    /// Route one decrypted attachment record. Check the lease, scope, and
+    /// binding before mutating a job, even if the message is a duplicate.
     fn receive(&mut self, link: &mut ServerLink, binding: ReplyPath, msg: Msg<'_>) -> Result<()> {
         self.expire(SystemTime::now());
         let scope = match msg {
@@ -598,6 +678,9 @@ impl Sessions {
             | Msg::Detach(scope) => scope,
             _ => return Ok(()),
         };
+
+        // Beyond the generic Unavailable response, only detach and close
+        // receipts can answer a former viewer. Both require the old path.
         let Some(active) = self
             .active
             .as_mut()
@@ -615,6 +698,9 @@ impl Sessions {
             binding.send(link, reply)?;
             return Ok(());
         };
+
+        // A pipe and a PTY can coexist. Keep their record types separate
+        // so a pipe reader can never type into the last detached shell.
         if let Msg::Pipe(_, message) = msg {
             if let Some(job) = &mut self.job
                 && active.validity.live()
@@ -640,10 +726,14 @@ impl Sessions {
         let Some(shell) = self.shells.last_mut() else {
             return Ok(());
         };
+
         // Only a record on the authorized binding for this epoch can affect
         // the quiet timer. The handover path alone can move the attachment.
         active.confirmed = true;
         shell.session.contact(shell.started.elapsed());
+
+        // Input and resize share a sequence. A retransmission reports
+        // the last complete operation, even if the next write is partial.
         match msg {
             Msg::Input(_, seq, data) if !shell.session.ended() => {
                 if shell.session.queue(seq, data)
@@ -666,6 +756,8 @@ impl Sessions {
                 }
             }
             Msg::Pull(_, req) => {
+                // A pull can continue an old transfer or sample a new
+                // screen. The grant can expire in the middle of a burst.
                 let current = match active.screens.reply(
                     req,
                     || shell.terminal.snapshot(),
@@ -679,6 +771,9 @@ impl Sessions {
                     Ok(current) => current,
                     Err(error) => return self.failed(link, error),
                 };
+
+                // Only a pull acknowledging the final image lets us close
+                // early. Merely sending the last chunk proves no receipt.
                 if current && active.validity.live() {
                     if shell.session.ended() {
                         return self.finish(link);
@@ -705,6 +800,16 @@ impl Sessions {
     }
 }
 
+/// Drive ShellGuard Protocol V0.1 from one listener thread.
+///
+/// Each turn services timers and Unix I/O, applies finished verification
+/// work, and then receives a bounded batch of messages. A detached terminal
+/// still drains when the network is idle. A busy peer still gives the
+/// daemon a chance to observe certificate expiry between batches.
+///
+/// [`TURN`] is the sleep between passes. Parsing a screen, starting a
+/// worker, and other synchronous operations also cost time. Command
+/// workers therefore enforce their own deadlines.
 pub fn serve(
     mut link: ServerLink,
     authority: Authority,
@@ -720,6 +825,8 @@ pub fn serve(
         parse
     };
     loop {
+        // Advance local time before accepting more work. A worker may
+        // have exited or an authorization expired since the last packet.
         link.tick()?;
         if sessions.expire_jobs()? {
             return Ok(());
@@ -728,12 +835,16 @@ pub fn serve(
             sessions.finish(&mut link)?;
         }
         sessions.poll_job(&mut link)?;
+
+        // The verifier can propose a move. Only this thread can commit
+        // it. A successful move can retire an outstanding Welcome.
         if let Some(mv) = moves.poll(&mut link)
             && sessions.commit_handover(mv.id, mv.from, mv.epoch, mv.to)
         {
             moves.confirm(&mut link, mv)?;
         }
         handshake.expire(sessions.unconfirmed());
+
         // Once the last job closes, service final ACK retries for the
         // remaining receipt lifetime. Never commit another grant while draining.
         if sessions.draining(started) {
@@ -745,6 +856,7 @@ pub fn serve(
             // A failed first launch may have consumed our only worker.
             started |= !sessions.empty() || sessions.reaper.spent();
         }
+
         // Bound both the packet batch and each PTY read turn. A busy peer
         // cannot starve a quiet detached job of output processing or expiry.
         for _ in 0..64 {
@@ -752,6 +864,9 @@ pub fn serve(
                 break;
             };
             let Some(msg) = decode(&packet) else { continue };
+
+            // Keep the path returned with this plaintext. Later receives
+            // may have a different handshake, even for the same device.
             match msg {
                 Msg::JobPart(job, id, offset, bytes) => {
                     sessions.job_part(&mut link, binding, job, id, offset, bytes)?;

@@ -4,6 +4,31 @@
 //! actual sending binding before processing and committing a move, and
 //! rechecks its live grant before installing the successor. All responses
 //! must use the authenticated target path.
+//!
+//! # Moving a live attachment
+//!
+//! Roaming to a new address under the same transport keys needs no move.
+//! A new handshake changes the binding. Preserve the shell or command,
+//! pending writes, offsets, and deadlines while updating the attachment's
+//! binding and epoch (its successive connection number).
+//!
+//! - Reply to `MoveHello` with [`Handover::challenge`]. The client needs
+//!   a fresh challenge on the transport it plans to use.
+//! - On `MovePart`, supply the **current** attachment to [`Handover::proof`].
+//!   For [`Action::Verify`], run [`Proof::verify`] with its handover key.
+//!   Pass the result to [`Handover::finish`] on the serving thread.
+//! - Recheck the resulting [`Commit`] against live state, install the new
+//!   binding at the next epoch, and reset any screen transfer. Record the
+//!   move with [`Handover::confirm`] **before** sending `Moved`.
+//!
+//! Suppose the client last saw epoch 7 on A, tried B, then rekeyed to C
+//! before hearing back. The client can authorize both possible predecessors
+//! in one [handover proof][spec]. If the first proof was lost, the server
+//! still has A and installs C at 8. If only the acknowledgement was lost,
+//! it has B at 8 and installs C at 9. The server always increments its
+//! own current epoch once.
+//!
+//! [spec]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#uncertain-handover
 
 use alloc::vec::Vec;
 use anyhow::Result;
@@ -19,8 +44,11 @@ const INTERVAL: Duration = Duration::from_millis(100);
 /// The current attachment with a live grant. The host retains its key.
 #[derive(Clone, Copy)]
 pub struct Active<B> {
+    /// Attachment identifier issued in the welcome.
     pub id: Id,
+    /// Last binding installed by the listener.
     pub binding: B,
+    /// Starts at zero and advances on each committed handover.
     pub epoch: u64,
 }
 
@@ -35,9 +63,13 @@ struct Offer<B> {
 /// A verified move within its deadline. The host must still check that
 /// the same attachment is live at `(from, epoch)` and can reply on `to`.
 pub struct Commit<B> {
+    /// Original attachment, which must still hold a valid grant.
     pub id: Id,
+    /// Expected binding immediately before commit.
     pub from: B,
+    /// Expected epoch **before** commit. Advance once with checked arithmetic.
     pub epoch: u64,
+    /// Target selected from the authenticated receive path.
     pub to: B,
     attempt: Id,
     nonce: Hash,
@@ -64,6 +96,12 @@ pub struct Verified<B>(Commit<B>);
 
 impl<B: Copy> Proof<B> {
     /// Map local paths to their authenticated handshake hashes.
+    /// These are the bindings captured when the proof arrived. Looking up
+    /// the latest handshake here could select a different transport.
+    ///
+    /// # Errors
+    /// Rejects a malformed claim, an unexpected predecessor, or a mismatched
+    /// authentication tag. Check the successor epoch at commit time.
     pub fn verify(self, key: &HandoverKey, hash: impl Fn(B) -> Hash) -> Result<Verified<B>> {
         let candidate = self.0;
         Challenge {
@@ -130,6 +168,10 @@ impl<B: Copy + Eq> Handover<B> {
 
     /// Answer a MoveHello even without a live attachment. Supply fresh
     /// cryptographic randomness only when a new challenge is required.
+    /// Repeating the same pending request preserves its 30-second deadline.
+    ///
+    /// # Errors
+    /// Propagates a nonce generation failure without replacing a live offer.
     pub fn challenge(
         &mut self,
         now: Duration,
@@ -155,6 +197,9 @@ impl<B: Copy + Eq> Handover<B> {
     }
 
     /// Process a MovePart only with an independently checked live grant.
+    /// Reject split proofs. A matching [`Action::Retry`] recovers the
+    /// acknowledgement for up to 30 seconds after the previous commit.
+    /// `None` means there is no work or response.
     pub fn proof(
         &mut self,
         now: Duration,
@@ -167,6 +212,7 @@ impl<B: Copy + Eq> Handover<B> {
             return None;
         };
         let proof = accept(total, index, bytes)?;
+
         if active.binding == target {
             // Only the exact proof on the still-live successor can recover
             // a lost ACK. Repeating the move would advance the epoch twice.
@@ -181,6 +227,9 @@ impl<B: Copy + Eq> Handover<B> {
             }
             return None;
         }
+
+        // On a new target the challenge must still be open. Only one
+        // verifier can own a candidate, with at least 100 ms between starts.
         let p = self.pending.as_ref()?;
         if p.attempt != attempt
             || p.target != target
@@ -189,6 +238,7 @@ impl<B: Copy + Eq> Handover<B> {
         {
             return None;
         }
+
         // Consuming an offer on dispatch would reveal a live attachment
         // to a peer repeating MoveHello after an invalid proof.
         self.verifying = Some(*p);
@@ -205,6 +255,8 @@ impl<B: Copy + Eq> Handover<B> {
     }
 
     /// Release the verifier slot and enforce the original challenge deadline.
+    /// Pass `None` on failure, including an inability to schedule verification.
+    /// The verifier's snapshot and the latest pending offer can differ.
     pub fn finish(&mut self, now: Duration, verified: Option<Verified<B>>) -> Option<Commit<B>> {
         let offer = self.verifying.take()?;
         let Verified(commit) = verified?;
@@ -213,6 +265,8 @@ impl<B: Copy + Eq> Handover<B> {
 
     /// Record the move after the host commits it and before sending the ACK.
     /// Consume only the matching offer, preserving any newer challenge.
+    /// An unrepresentable successor epoch yields `None`. Reject overflow
+    /// before installing a successor in the host.
     pub fn confirm(&mut self, now: Duration, commit: Commit<B>) -> Option<Msg<'static>> {
         if self.pending.as_ref().is_some_and(|p| p.matches(&commit)) {
             self.pending = None;
