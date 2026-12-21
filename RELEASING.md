@@ -39,6 +39,10 @@ cargo test --workspace --locked
 cargo publish --workspace --locked --dry-run
 ```
 
+For a daemon release, check that [Linux privilege separation](.github/workflows/privsep.yml)
+passed on the release commit. If path filters skipped that commit, run the
+workflow on the candidate branch or [run the VM locally](sgd/tests/privsep.md).
+
 The workspace dry run builds dependent packages together. A tag build
 resolves its dependencies from crates.io, so publish the protocol first.
 The following sequence uses `0.1.0-pre`.

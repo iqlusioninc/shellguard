@@ -13,6 +13,7 @@ use nix::{
 use rustix::net::{AddressFamily, SocketFlags, SocketType, socketpair, sockopt};
 use shellguard_protocol::keys::random;
 use std::{
+    collections::BTreeSet,
     fs::{self, File},
     io::{Read, Write},
     os::{
@@ -87,6 +88,22 @@ fn pin(src: &str, reader: &str, dst: &str, writer: &str) -> Result<()> {
 
 struct Process(Child);
 impl Process {
+    fn require_running(&mut self, role: &str) -> Result<()> {
+        if let Some(status) = self.0.try_wait()? {
+            let mut diagnostic = Vec::new();
+            if let Some(stderr) = self.0.stderr.as_mut() {
+                // A descendant may still hold the writer after systemd-run exits.
+                rustix::fs::fcntl_setfl(&*stderr, rustix::fs::OFlags::NONBLOCK)?;
+                let _ = stderr.take(4096).read_to_end(&mut diagnostic);
+            }
+            anyhow::bail!(
+                "{role} failed during startup ({status}): {:?}",
+                String::from_utf8_lossy(&diagnostic)
+            );
+        }
+        Ok(())
+    }
+
     fn wait(&mut self) -> Result<ExitStatus> {
         wait_until("process exit", || Ok(self.0.try_wait()?.is_some()))?;
         Ok(self.0.wait()?)
@@ -419,10 +436,7 @@ impl Pair {
         let mut guard = Process(listener.spawn()?);
         drop(listener);
         wait_until("listener unit", || {
-            ensure!(
-                guard.0.try_wait()?.is_none(),
-                "listener failed during startup"
-            );
+            guard.require_running("listener")?;
             Ok(program("systemctl")
                 .args(["is-active", "--quiet", &name])
                 .status()?
@@ -472,7 +486,7 @@ impl Pair {
                 .spawn()?,
         );
         wait_until("timer unit", || {
-            ensure!(monitor.0.try_wait()?.is_none(), "monitor failed at startup");
+            monitor.require_running("monitor")?;
             Ok(program("systemctl")
                 .args(["is-active", "--quiet", &timer])
                 .status()?
@@ -675,7 +689,15 @@ impl Pair {
                 .trim()
                 .to_owned())
         };
-        for missing in [true, false] {
+        for fault in [
+            Staged::Missing,
+            Staged::Stop,
+            Staged::WorkerDeath,
+            Staged::MonitorDeath,
+            Staged::BeforeArm,
+            Staged::StalledWorker,
+        ] {
+            println!("Testing staged command with {fault:?}");
             let mut units = self.start_with(
                 true,
                 true,
@@ -694,6 +716,8 @@ impl Pair {
             };
             check_denial(observer()?.arg("prepare").output()?, "denied")?;
             let slot = Slot::capture(units.slot.clone(), "--system")?;
+            let monitor = Slot::capture(units.timer.clone(), "--system")?;
+            let listener = Slot::capture(units.name.clone(), "--system")?;
             let op = call(&["prepare"])?;
             // The default budget exceeds this monitor's lifetime. The
             // refused reservation must leave the operation and slot free.
@@ -702,10 +726,21 @@ impl Pair {
                 .output()?;
             check_denial(denied, "try a shorter --timeout")?;
             let mut args = vec!["submit", &op, "--job", "demo", "--timeout", "60", "--"];
-            if missing {
+            // An independent witness counts real launches, including a
+            // duplicate that might otherwise leave the same stdout prefix.
+            // Only the login UID ever opens this path.
+            let witness = format!("{}/launches-{fault:?}", account(&self.login)?.dir.display());
+            checked(as_user(&self.login, "touch")?.arg(&witness))?;
+            if fault == Staged::Missing {
                 args.push("/run/sglab/missing");
             } else {
-                args.extend(["/bin/sh", "-c", "printf ready; exec sleep 90"]);
+                args.extend([
+                    "/bin/sh",
+                    "-c",
+                    r#"printf x >> "$1" || exit 1; sleep 90 & printf ready; wait"#,
+                    "probe",
+                    &witness,
+                ]);
             }
             let job = call(&args)?;
             ensure!(checked(observer()?.args(["status", &job]))? == b"pending\n");
@@ -715,38 +750,73 @@ impl Pair {
             };
             let ready = inspect()?;
             let token = ready["ready"].as_str().context("missing start token")?;
+            // Stall each side of the handoff in turn. The listener must
+            // bound startup even when it cannot tell whether exec ran.
+            match fault {
+                Staged::BeforeArm => freeze(&units.timer, &monitor, 1)?,
+                Staged::StalledWorker => freeze(&units.slot, &slot, 1)?,
+                _ => {}
+            }
             ensure!(call(&["start", &job])? == job);
-            if missing {
-                ensure!(inspect()?["exit"]["kind"] == "launch-failed");
-            } else {
+            let launched = matches!(
+                fault,
+                Staged::Stop | Staged::WorkerDeath | Staged::MonitorDeath
+            );
+            if launched {
                 wait_until("retained prefix", || Ok(inspect()?["stdout"]["end"] == 5))?;
-                slot.status()?;
-                call(&["stop", &job])?;
-                ensure!(inspect()?["termination"] == "stopped");
+                if fault == Staged::Stop {
+                    call(&["stop", &job])?;
+                } else {
+                    freeze(&units.slot, &slot, 3)?;
+                    let victim = if fault == Staged::WorkerDeath {
+                        &units.slot
+                    } else {
+                        &units.timer
+                    };
+                    kill_main(victim)?;
+                }
             }
             wait_until("one-use worker teardown", || slot.retired())?;
+            wait_until("monitor teardown", || monitor.retired())?;
+            ensure!(listener.status()?.contains("ActiveState=active"));
+            let result = inspect()?;
+            match fault {
+                Staged::Missing => ensure!(result["exit"]["kind"] == "launch-failed", "{result}"),
+                Staged::Stop => ensure!(result["termination"] == "stopped", "{result}"),
+                _ => ensure!(
+                    result["termination"] == "io-error"
+                        && result.get("exit").is_some_and(serde_json::Value::is_null),
+                    "uncertain outcome must not invent an exit: {result}"
+                ),
+            }
             ensure!(checked(observer()?.args(["status", &job]))? == b"complete\n");
             check_denial(observer()?.args(["discard", &job]).output()?, "denied")?;
             ensure!(call(&["lookup", &op])? == job);
             ensure!(call(&["start", &job, token])? == job);
             let out = client()?.args(["recover", &job]).output()?;
-            if missing {
-                ensure!(
-                    out.status.code() == Some(127) && out.stdout.is_empty(),
-                    "{out:?}"
-                );
-            } else {
-                ensure!(
-                    out.status.code() == Some(255) && out.stdout == b"ready",
-                    "{out:?}"
-                );
-            }
+            let code = if fault == Staged::Missing { 127 } else { 255 };
+            let expected = if launched { "ready" } else { "" };
+            ensure!(
+                out.status.code() == Some(code) && out.stdout == expected.as_bytes(),
+                "{out:?}"
+            );
             ensure!(
                 units.guard.wait()?.success(),
                 "listener failed after collection"
             );
+            // Two bytes suffice to distinguish zero, one and duplicate runs.
+            let count = checked(as_user(&self.login, "head")?.args(["-c", "2", &witness]))?;
+            let expected_count: &[u8] = if launched { b"x" } else { b"" };
+            ensure!(
+                count == expected_count,
+                "unexpected launch witness: {count:?}"
+            );
+            println!(
+                "PASS {fault:?} teardown and retry, {} executions, {} bytes recovered, client exit {code}",
+                count.len(),
+                out.stdout.len()
+            );
         }
-        println!("PASS staged launch failure and stopped output survived worker teardown");
         Ok(())
     }
 
@@ -780,60 +850,24 @@ impl Pair {
         client.0.kill()?;
         client.wait()?;
         let evidence = Slot::capture(units.slot.clone(), "--system")?;
-        let pids = evidence
-            .read("cgroup.procs")?
-            .lines()
-            .map(str::parse::<u32>)
-            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
-        ensure!(pids.len() >= 3, "expected worker, command and descendant");
-        checked(program("systemctl").args([
-            "kill",
-            "--kill-whom=all",
-            "--signal=STOP",
-            &units.slot,
-        ]))?;
-        wait_until("stopped worker subtree", || {
-            for pid in &pids {
-                let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
-                if !status.lines().any(|l| l.starts_with("State:\tT")) {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        })?;
-        evidence.status()?;
+        freeze(&units.slot, &evidence, 3)?;
         timer.status()?;
         match scenario {
-            Failure::Listener => {
-                checked(program("systemctl").args([
-                    "kill",
-                    "--kill-whom=main",
-                    "--signal=KILL",
-                    &units.name,
-                ]))?;
-            }
+            Failure::Listener => kill_main(&units.name)?,
             Failure::Deadline => {}
-            Failure::StalledListener => {
-                checked(program("systemctl").args([
-                    "kill",
-                    "--kill-whom=all",
-                    "--signal=STOP",
-                    &units.name,
-                ]))?;
-                wait_until("stopped listener", || all_stopped(&listener))?;
-            }
-            Failure::Monitor => {
-                checked(program("systemctl").args([
-                    "kill",
-                    "--kill-whom=main",
-                    "--signal=STOP",
-                    &units.timer,
-                ]))?;
-            }
+            Failure::StalledListener => freeze(&units.name, &listener, 1)?,
+            Failure::Monitor => freeze(&units.timer, &timer, 1)?,
         }
         wait_until("independent teardown", || evidence.retired())?;
+        if matches!(scenario, Failure::Listener) {
+            wait_until("listener teardown", || listener.retired())?;
+            wait_until("monitor teardown after listener death", || timer.retired())?;
+        }
         if matches!(scenario, Failure::StalledListener) {
-            ensure!(all_stopped(&listener)?, "listener resumed before teardown");
+            ensure!(
+                all_stopped(&members(&listener)?)?,
+                "listener resumed before teardown"
+            );
             checked(program("systemctl").args([
                 "kill",
                 "--kill-whom=all",
@@ -892,11 +926,46 @@ impl Pair {
     }
 }
 
-fn all_stopped(unit: &Slot) -> Result<bool> {
-    let tasks = unit.read("cgroup.procs")?;
-    ensure!(!tasks.trim().is_empty(), "empty listener group");
-    for pid in tasks.lines() {
-        let status = fs::read_to_string(format!("/proc/{}/status", pid.parse::<u32>()?))?;
+// Only signal the main process. Systemd must clean up any descendants.
+fn kill_main(unit: &str) -> Result<()> {
+    checked(program("systemctl").args(["kill", "--kill-whom=main", "--signal=KILL", unit]))?;
+    Ok(())
+}
+
+// A running command must have at least the worker, shell and one descendant.
+// Keep the original invocation and cgroup open across the fault.
+fn freeze(unit: &str, evidence: &Slot, minimum: usize) -> Result<()> {
+    let pids = members(evidence)?;
+    ensure!(
+        pids.len() >= minimum,
+        "expected {minimum} tasks in {unit}: {pids:?}"
+    );
+    checked(program("systemctl").args(["kill", "--kill-whom=all", "--signal=STOP", unit]))?;
+    wait_until("stopped unit", || all_stopped(&pids))?;
+    evidence.status()?;
+    ensure!(
+        members(evidence)? == pids,
+        "tasks changed while stopping {unit}"
+    );
+    Ok(())
+}
+
+fn members(unit: &Slot) -> Result<BTreeSet<u32>> {
+    let pids = unit
+        .read("cgroup.procs")?
+        .lines()
+        .map(str::parse::<u32>)
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    ensure!(
+        !pids.is_empty() && !pids.contains(&0),
+        "invalid service group"
+    );
+    Ok(pids)
+}
+
+fn all_stopped(pids: &BTreeSet<u32>) -> Result<bool> {
+    for pid in pids {
+        let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
         if !status.lines().any(|l| l.starts_with("State:\tT")) {
             return Ok(false);
         }
@@ -943,6 +1012,16 @@ fn verify_bit(status: &str, expected: bool) -> Result<()> {
         "unexpected NoNewPrivs: {bit:?}"
     );
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Staged {
+    Missing,
+    Stop,
+    WorkerDeath,
+    MonitorDeath,
+    BeforeArm,
+    StalledWorker,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1045,7 +1124,13 @@ pub(super) fn run() -> Result<()> {
     a.shell(true, true)?;
     first.finish()?;
     println!("PASS resumed first shell after independent teardown");
+    // Give the sibling a fresh service lifetime for the staged cases.
+    let sibling = a.start(true, true)?;
+    a.shell(false, true)?;
     b.staged()?;
+    a.shell(true, true)?;
+    sibling.finish()?;
+    println!("PASS resumed sibling shell after staged failures");
     for pts in [a.pts, b.pts] {
         checked(program("umount").arg(pts))?;
     }
