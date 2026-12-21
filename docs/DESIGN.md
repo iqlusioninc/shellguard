@@ -900,6 +900,12 @@ platform guarantees as separate work.
   trust changes atomically and log identity, operation, and policy decisions
   with stable identifiers. Keep secrets, input, and screen contents out of
   authorization logs.
+- On multi-peer `sgd` listeners (`--extra-peer`), keep one independent
+  `sanstun::Tunnel` and learned endpoint per pinned peer static public key.
+  Route replies strictly by matching the outbound batch's handshake hash,
+  never by UDP address alone. Refuse unconstrained sends when more than one
+  peer is configured, and never let a second peer's handshake disturb an
+  active attachment's binding or endpoint.
 
 ## Future work on privilege separation
 

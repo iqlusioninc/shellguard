@@ -90,6 +90,10 @@ struct Cli {
     /// Status grant lifetime from job claim, in seconds (1..=86400).
     #[arg(long, requires = "status_reader", value_parser = clap::value_parser!(u32).range(1..=86400))]
     status_seconds: Option<u32>,
+    /// Additional pinned peer WireGuard public key files (up to 15 extra peers).
+    /// Repeat to allow multiple devices on this listener socket.
+    #[arg(long = "extra-peer", value_name = "PATH")]
+    extra_peer: Vec<PathBuf>,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
     #[arg(long, default_value = "127.0.0.1:51821")]
     listen: SocketAddr,
@@ -378,13 +382,29 @@ fn main() -> Result<()> {
     let authority = Authority::load(&cli.user_ca.unwrap_or_else(|| dir.join("user_ca.pub")))?;
     let socket = UdpSocket::bind(cli.listen).with_context(|| format!("bind {}", cli.listen))?;
     let bound = socket.local_addr()?;
-    let link = Link::new_with_protocol(
-        socket,
-        None,
-        keys::secret(&dir)?,
-        keys::peer(&dir)?,
-        protocol,
-    )?;
+    let secret = keys::secret(&dir)?;
+    let mut peers = vec![keys::peer(&dir)?];
+    if !cli.extra_peer.is_empty() {
+        ensure!(
+            cli.extra_peer.len() < shellguard_protocol::MAX_PEERS,
+            "too many --extra-peer entries (max {})",
+            shellguard_protocol::MAX_PEERS - 1
+        );
+        for path in &cli.extra_peer {
+            let key = keys::peer_file(path)?;
+            ensure!(
+                !peers.contains(&key),
+                "duplicate peer key in {}",
+                path.display()
+            );
+            peers.push(key);
+        }
+    }
+    let link = if peers.len() == 1 {
+        Link::new_with_protocol(socket, None, secret, peers[0], protocol)?
+    } else {
+        Link::new_server_with_peers(socket, secret, &peers, protocol)?
+    };
 
     #[cfg(target_os = "linux")]
     eprintln!(
@@ -410,6 +430,25 @@ fn handshake_selection() {
     );
     #[cfg(not(feature = "ml-kem"))]
     assert!(hybrid.is_err());
+}
+
+#[test]
+fn extra_peer_is_repeatable() {
+    let cli = Cli::try_parse_from([
+        "sgd",
+        "--extra-peer",
+        "/etc/shellguard/peer-b.pub",
+        "--extra-peer",
+        "/etc/shellguard/peer-c.pub",
+    ])
+    .unwrap();
+    assert_eq!(
+        cli.extra_peer,
+        vec![
+            PathBuf::from("/etc/shellguard/peer-b.pub"),
+            PathBuf::from("/etc/shellguard/peer-c.pub"),
+        ]
+    );
 }
 
 #[cfg(all(test, target_os = "linux"))]

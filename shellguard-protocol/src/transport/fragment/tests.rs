@@ -160,7 +160,7 @@ fn receive(server: &mut Peer, src: SocketAddr, bytes: &[u8]) -> Vec<Vec<u8>> {
 fn framing_never_substitutes_for_handshake_authentication() {
     // Bypass only ShellGuard's framing on a second deterministic pair.
     // Compare both directions with iq-sanstun's native wire format.
-    let raw = peer(true)
+    let raw = peer(true).slots[0]
         .tunnel
         .initiate_handshake(now())
         .unwrap()
@@ -180,7 +180,7 @@ fn framing_never_substitutes_for_handshake_authentication() {
     for part in frames(&corrupt) {
         assert!(receive(&mut server, addr(1), &part).is_empty());
     }
-    assert!(server.endpoint.is_none());
+    assert!(server.slots[0].endpoint.is_none());
     assert!(receive(&mut server, addr(1), &pair[1]).is_empty());
     assert_eq!(server.deadline(), Some(now() + LIFETIME));
     server
@@ -190,7 +190,7 @@ fn framing_never_substitutes_for_handshake_authentication() {
         .unwrap();
     assert!(receive(&mut server, addr(1), &pair[0]).is_empty());
     assert!(receive(&mut server, addr(3), &pair[1]).is_empty());
-    assert!(server.endpoint.is_none());
+    assert!(server.slots[0].endpoint.is_none());
     let reply = receive(&mut server, addr(1), &pair[1]);
     assert_eq!(reply.len(), 1);
     assert_eq!(reply[0].len(), 1196);
@@ -200,7 +200,7 @@ fn framing_never_substitutes_for_handshake_authentication() {
     else {
         panic!("expected native hybrid initiation");
     };
-    let expected = native
+    let expected = native.slots[0]
         .tunnel
         .handle_handshake_initiation(init, server.now)
         .unwrap();
@@ -208,7 +208,7 @@ fn framing_never_substitutes_for_handshake_authentication() {
     for part in &pair {
         assert!(receive(&mut server, addr(3), part).is_empty());
     }
-    assert_eq!(server.endpoint, Some(addr(1)));
+    assert_eq!(server.slots[0].endpoint, Some(addr(1)));
 }
 
 #[test]
@@ -221,7 +221,7 @@ fn only_a_complete_pair_can_get_a_cookie_and_the_retry_stays_fragmented() {
     let cookie = receive(&mut server, addr(1), &original[1]);
     assert_eq!(cookie.len(), 1);
     assert_eq!(cookie[0].len(), 64);
-    assert!(server.endpoint.is_none());
+    assert!(server.slots[0].endpoint.is_none());
     assert!(receive(&mut client, addr(2), &cookie[0]).is_empty());
     let mut retry = Vec::new();
     for seconds in [6, 7] {
@@ -243,7 +243,7 @@ fn only_a_complete_pair_can_get_a_cookie_and_the_retry_stays_fragmented() {
     let response = receive(&mut server, addr(1), &retry[0]);
     assert_eq!(response.len(), 1);
     assert_eq!(response[0].len(), 1196);
-    assert_eq!(server.endpoint, Some(addr(1)));
+    assert_eq!(server.slots[0].endpoint, Some(addr(1)));
 }
 
 #[test]

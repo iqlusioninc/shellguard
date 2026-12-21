@@ -78,6 +78,17 @@ and address while having a different binding. An implementation that knows
 only the latest handshake cannot determine which binding carried a delayed
 packet.
 
+### Multi-peer listeners
+
+An `sgd` listener may accept up to `MAX_PEERS` (16) distinct pinned peer
+static public keys on one `sanstun::Interface` and UDP socket via repeatable
+`--extra-peer <PATH>` flags. Each peer owns an independent `Tunnel` and
+learned endpoint. Initiations route strictly by `peer_static_public()`;
+responses, cookies, and transport data route strictly by `tunnel_id()`.
+Outbound replies with `expected = Some(binding)` encrypt and emit solely on
+the matching peer slot's tunnel and endpoint. Unconstrained sends
+(`expected = None`) are refused when more than one peer is configured.
+
 ## Wire format
 
 ShellGuard Protocol V0.1 uses a fixed marker. Its encoding is
