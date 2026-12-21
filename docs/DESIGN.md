@@ -564,10 +564,14 @@ remain outside this guarantee.
   key before formatting output. Other private keys have the same encoding
   as public keys and cannot be identified by this comparison.
 - Local UDP buffer pressure counts as packet loss. A [message size error](https://man7.org/linux/man-pages/man7/udp.7.html)
-  on the first hybrid initiation tells the client that the datagram
+  on the first unfragmented hybrid initiation tells the client that it
   could not be sent. Report it before waiting for a reply. Listeners and
   established links treat size errors as loss, including during rekey.
-  Reducing the application payload cannot shrink a handshake.
+  Reducing the application payload cannot shrink a handshake. The
+  [optional framing](PROTOCOL.md#fragmented-hybrid-initiations) splits
+  only hybrid initiations. Four fixed slots bound storage while fragments
+  wait for a match. A flood can still evict an honest half and delay
+  establishment or rekey. No partial assembly can steer a reply.
 
 ## Proposed authorization and session lifetime
 

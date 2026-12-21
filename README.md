@@ -659,23 +659,46 @@ fallback. The handshake adds ephemeral ML-KEM-768 to X25519 to protect
 recorded traffic. Device authentication still uses X25519. SSH certificate
 and user key choices are independent.
 
-The first UDP payload grows to 1,348 bytes. Without fragmentation, allow
+With `--ml-kem` the first UDP payload grows to 1,348 bytes. Allow
 at least 1,376 bytes of IPv4 path MTU or 1,396 bytes for IPv6, plus any
 extra headers. Check the entire route, including any outer tunnel.
 ShellGuard has no DERP relay path. Data packets keep their usual size.
 
-If the local UDP stack rejects the initial hybrid handshake as too large,
+If the local UDP stack rejects this first datagram as too large,
 `sg` reports the size and a path MTU hint. An intermediate hop that silently
 drops the packet still causes a timeout. A later change in path MTU can
 prevent rekeying even while ordinary data packets still get through.
+
+### Hybrid handshakes on small paths
+
+For a path with a 1,280-byte MTU, select `--ml-kem-fragmented` on both ends
+in place of `--ml-kem`. This experimental ShellGuard framing needs the
+same Cargo feature. With the previous listener stopped, try
+
+```sh
+HOME="$demo/host" SHELL=/bin/sh "$sgd" --config-dir "$demo/host" --ml-kem-fragmented &
+listener=$!
+"$sg" --config-dir "$demo/client" ping --ml-kem-fragmented 127.0.0.1
+"$sg" --config-dir "$demo/client" --ml-kem-fragmented -i "$demo/login/id_mldsa" 127.0.0.1
+wait "$listener"
+```
+
+Every initiation travels as two 695-byte UDP payloads. The 1,196-byte
+response is now the largest datagram, 1,244 bytes with UDP and ordinary
+IPv6 headers. Data packets are unchanged. Losing either piece costs a
+handshake retry, typically about five seconds. There is no mode negotiation
+or automatic fallback. Use the same flag for all commands, including
+`sessions`, `jobs`, and resume. See the [framing and limits](docs/PROTOCOL.md#fragmented-hybrid-initiations).
 
 ## Through a Tailscale bastion
 
 The intended path uses an existing [Tailscale subnet router](https://tailscale.com/kb/1019/subnets).
 [Tailscale's 1,280-byte MTU](https://tailscale.com/docs/reference/troubleshooting/network-configuration/tcp-connection-two-devices)
-is smaller than the hybrid initiation. A successful default ping tests the
-classical path only. Before relying on hybrid mode, run `sg ping --ml-kem`
-against a hybrid listener over each route you expect to use.
+is smaller than an unfragmented hybrid initiation. The examples below
+use classical WireGuard. For hybrid key exchange through a subnet router,
+add `--ml-kem-fragmented` to both ends. Test each route with
+`sg ping --ml-kem-fragmented HOST`. A default ping tests only the
+classical path.
 
 The laptop needs a route and permission to reach the destination UDP port.
 Use the host's private address. With an example address of `10.0.0.42`,

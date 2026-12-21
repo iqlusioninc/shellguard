@@ -12,6 +12,9 @@
 //!
 //! [noise]: https://noiseprotocol.org/noise.html#channel-binding
 
+#[cfg(feature = "ml-kem")]
+mod fragment;
+
 use alloc::vec::Vec;
 use core::{
     net::{Ipv6Addr, SocketAddr},
@@ -66,6 +69,38 @@ pub const MAX_DATAGRAM: usize = {
         MAX_DATA
     }
 };
+
+/// Out-of-band selection of handshake and UDP framing. The same mode
+/// applies to every initiation, including retries and either peer's rekeys.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TransportMode {
+    /// One UDP datagram per WireGuard packet.
+    Native(HandshakeProtocol),
+    /// ShellGuard framing for hybrid initiations on 1,280-byte paths.
+    /// Both peers must explicitly select this experimental mode.
+    #[cfg(feature = "ml-kem")]
+    FragmentedHybrid,
+}
+
+impl TransportMode {
+    /// The underlying handshake. Framing never changes the Noise transcript.
+    pub const fn protocol(self) -> HandshakeProtocol {
+        match self {
+            Self::Native(protocol) => protocol,
+            #[cfg(feature = "ml-kem")]
+            Self::FragmentedHybrid => HandshakeProtocol::TailscaleHybrid,
+        }
+    }
+
+    /// Largest outer UDP payload for this mode, including handshakes.
+    pub fn max_datagram(self) -> usize {
+        match self {
+            Self::Native(p) => MAX_DATA.max(p.initiation_size()).max(p.response_size()),
+            #[cfg(feature = "ml-kem")]
+            Self::FragmentedHybrid => self.protocol().response_size(),
+        }
+    }
+}
 
 /// Authenticated plaintext owned by the receiver.
 ///
@@ -202,6 +237,8 @@ pub struct Peer {
     client: bool,
     interface: Interface,
     tunnel: Tunnel,
+    #[cfg(feature = "ml-kem")]
+    fragments: Option<fragment::Fragments>,
     now: Timestamp,
 }
 
@@ -236,6 +273,27 @@ impl Peer {
         now: Timestamp,
         protocol: HandshakeProtocol,
     ) -> Result<Self> {
+        Self::new_with_mode(
+            remote,
+            secret,
+            peer,
+            seed,
+            now,
+            TransportMode::Native(protocol),
+        )
+    }
+
+    /// Like [`Peer::new_with_protocol`], with an explicit UDP framing choice.
+    /// In fragmented mode `emit` must send each call as a separate datagram.
+    pub fn new_with_mode(
+        remote: Option<SocketAddr>,
+        secret: Zeroizing<[u8; 32]>,
+        peer: [u8; 32],
+        seed: Zeroizing<[u8; 32]>,
+        now: Timestamp,
+        mode: TransportMode,
+    ) -> Result<Self> {
+        let protocol = mode.protocol();
         // Cargo combines features across users of sanstun. A different
         // dependency may enable a larger handshake without increasing
         // this crate's buffer. Check both directions before creating state.
@@ -265,6 +323,8 @@ impl Peer {
             client: remote.is_some(),
             interface,
             tunnel,
+            #[cfg(feature = "ml-kem")]
+            fragments: (mode == TransportMode::FragmentedHybrid).then(fragment::Fragments::new),
             now,
         })
     }
@@ -280,8 +340,24 @@ impl Peer {
             && let Some(endpoint) = self.endpoint
             && let Some(init) = self.tunnel.initiate_handshake(self.now)
         {
-            emit(&init, endpoint)?;
+            self.send_initiation(&init, endpoint, &mut emit)?;
         }
+        Ok(())
+    }
+
+    // sanstun emits an initiation either synchronously or as a timer
+    // event. Route both through the same framing, including listener rekeys.
+    fn send_initiation(
+        &self,
+        init: &[u8],
+        endpoint: SocketAddr,
+        emit: &mut impl FnMut(&[u8], SocketAddr) -> Result<bool>,
+    ) -> Result<()> {
+        #[cfg(feature = "ml-kem")]
+        if self.fragments.is_some() {
+            return fragment::send(init, endpoint, emit);
+        }
+        emit(init, endpoint)?;
         Ok(())
     }
 
@@ -308,7 +384,16 @@ impl Peer {
     /// Earliest transport timeout. Wake the event loop by this instant,
     /// or earlier if a login, pending input, or screen pull is due.
     pub fn deadline(&self) -> Option<Timestamp> {
-        self.tunnel.poll_timeout()
+        let tunnel = self.tunnel.poll_timeout();
+        #[cfg(feature = "ml-kem")]
+        if let Some(expiry) = self
+            .fragments
+            .as_ref()
+            .and_then(fragment::Fragments::deadline)
+        {
+            return Some(tunnel.map_or(expiry, |t| t.min(expiry)));
+        }
+        tunnel
     }
 
     /// Advance the transport clock before processing incoming or outgoing
@@ -321,17 +406,30 @@ impl Peer {
         // A clock correction cannot undo a timeout. First let the tunnel
         // advance its internal state, then drain every event now ready.
         self.now = self.now.max(now);
+        #[cfg(feature = "ml-kem")]
+        if let Some(fragments) = &mut self.fragments {
+            fragments.expire(self.now);
+        }
         self.tunnel.handle_timeout(self.now);
 
         while let Some(event) = self.tunnel.poll_event() {
             match event {
-                Event::SendHandshakeInitiation(packet) | Event::SendKeepalive(packet) => {
+                Event::SendHandshakeInitiation(packet) => {
+                    if let Some(endpoint) = self.endpoint {
+                        self.send_initiation(&packet, endpoint, &mut emit)?;
+                    }
+                }
+                Event::SendKeepalive(packet) => {
                     if let Some(endpoint) = self.endpoint {
                         emit(&packet, endpoint)?;
                     }
                 }
                 Event::Established { .. } => {}
                 Event::ConnectionExpired => {
+                    #[cfg(feature = "ml-kem")]
+                    if let Some(fragments) = &mut self.fragments {
+                        fragments.clear();
+                    }
                     // Keep the interface's handshake replay state across outages.
                     let peer = self.tunnel.remote_static_public();
                     let config = TunnelConfig::default()
@@ -458,6 +556,16 @@ impl Peer {
             return Ok(None);
         }
 
+        #[cfg(feature = "ml-kem")]
+        let packet = if let Some(fragments) = &mut self.fragments {
+            let Some(complete) = fragments.receive(src, packet, self.now) else {
+                return Ok(None);
+            };
+            complete
+        } else {
+            packet
+        };
+
         // This peer has one fixed handshake. Reject other formats before
         // sanstun can count them against the handshake budget or send a
         // cookie. Data (including keepalives) and cookies are 16-byte aligned.
@@ -577,13 +685,30 @@ impl Link {
         peer: [u8; 32],
         protocol: HandshakeProtocol,
     ) -> Result<Self> {
+        Self::new_with_mode(
+            socket,
+            remote,
+            secret,
+            peer,
+            TransportMode::Native(protocol),
+        )
+    }
+
+    /// Like [`Link::new_with_protocol`], with an explicit UDP framing choice.
+    pub fn new_with_mode(
+        socket: UdpSocket,
+        remote: Option<SocketAddr>,
+        secret: Zeroizing<[u8; 32]>,
+        peer: [u8; 32],
+        mode: TransportMode,
+    ) -> Result<Self> {
         socket.set_nonblocking(true)?;
         let now = Timestamp::now();
         let mut seed = Zeroizing::new([0u8; 32]);
         SysRng
             .try_fill_bytes(&mut *seed)
             .context("could not seed WireGuard")?;
-        let mut peer = Peer::new_with_protocol(remote, secret, peer, seed, now, protocol)?;
+        let mut peer = Peer::new_with_mode(remote, secret, peer, seed, now, mode)?;
         let clock = Instant::now();
         peer.connect(|bytes, endpoint| {
             send_result(socket.send_to(bytes, endpoint), bytes.len(), true)
@@ -882,28 +1007,28 @@ mod tests {
     }
 
     fn pair() -> Result<(Link, Link)> {
-        pair_with_protocol(HandshakeProtocol::WireGuard)
+        pair_with_mode(TransportMode::Native(HandshakeProtocol::WireGuard))
     }
 
-    fn pair_with_protocol(protocol: HandshakeProtocol) -> Result<(Link, Link)> {
+    fn pair_with_mode(mode: TransportMode) -> Result<(Link, Link)> {
         let client = Zeroizing::new(rand::random::<[u8; 32]>());
         let server = Zeroizing::new(rand::random());
         let public = |key| PublicKey::from(&sanstun::StaticSecret::from(key)).to_bytes();
-        let mut listener = Link::new_with_protocol(
+        let mut listener = Link::new_with_mode(
             UdpSocket::bind("127.0.0.1:0")?,
             None,
             server,
             public(client.clone()),
-            protocol,
+            mode,
         )?;
         let peer = listener.socket.local_addr()?;
         assert!(listener.send(b"early")?.is_none());
-        let dialer = Link::new_with_protocol(
+        let dialer = Link::new_with_mode(
             UdpSocket::bind("127.0.0.1:0")?,
             Some(peer),
             client,
             listener.peer.interface.static_public().to_bytes(),
-            protocol,
+            mode,
         )?;
         Ok((dialer, listener))
     }
@@ -985,14 +1110,17 @@ mod tests {
 
     #[test]
     fn delayed_packet_keeps_its_original_binding_across_rekey() -> Result<()> {
-        check_rekey(HandshakeProtocol::WireGuard)?;
+        check_rekey(TransportMode::Native(HandshakeProtocol::WireGuard))?;
         #[cfg(feature = "ml-kem")]
-        check_rekey(HandshakeProtocol::TailscaleHybrid)?;
+        {
+            check_rekey(TransportMode::Native(HandshakeProtocol::TailscaleHybrid))?;
+            check_rekey(TransportMode::FragmentedHybrid)?;
+        }
         Ok(())
     }
 
-    fn check_rekey(protocol: HandshakeProtocol) -> Result<()> {
-        let (mut client, mut server) = pair_with_protocol(protocol)?;
+    fn check_rekey(mode: TransportMode) -> Result<()> {
+        let (mut client, mut server) = pair_with_mode(mode)?;
         let hash = deliver(&mut client, &mut server, b"before")?;
 
         // Leave a packet queued on the old socket while negotiating new keys.
@@ -1066,22 +1194,25 @@ mod tests {
 
     #[test]
     fn loopback_expiry_creates_a_fresh_binding() -> Result<()> {
-        check_expiry(HandshakeProtocol::WireGuard)?;
+        check_expiry(TransportMode::Native(HandshakeProtocol::WireGuard))?;
         #[cfg(feature = "ml-kem")]
-        check_expiry(HandshakeProtocol::TailscaleHybrid)?;
+        {
+            check_expiry(TransportMode::Native(HandshakeProtocol::TailscaleHybrid))?;
+            check_expiry(TransportMode::FragmentedHybrid)?;
+        }
         Ok(())
     }
 
-    fn check_expiry(protocol: HandshakeProtocol) -> Result<()> {
-        let (mut client, mut server) = pair_with_protocol(protocol)?;
+    fn check_expiry(mode: TransportMode) -> Result<()> {
+        let (mut client, mut server) = pair_with_mode(mode)?;
         let hash = deliver(&mut client, &mut server, b"before")?;
         // Advance beyond WireGuard's longest inactivity deadline.
         for link in [&mut client, &mut server] {
             link.peer.now += Duration::from_secs(600);
         }
         assert_ne!(deliver(&mut client, &mut server, b"after")?, hash);
-        assert_eq!(client.peer.tunnel.handshake_protocol(), protocol);
-        assert_eq!(server.peer.tunnel.handshake_protocol(), protocol);
+        assert_eq!(client.peer.tunnel.handshake_protocol(), mode.protocol());
+        assert_eq!(server.peer.tunnel.handshake_protocol(), mode.protocol());
         assert_eq!(
             server.send_for(b"receipt", Some(hash))?,
             Delivery::BindingChanged
