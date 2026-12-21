@@ -842,8 +842,10 @@ disposable keys. By default Cargo builds the server from the workspace.
 Set `SHELLGUARD_TEST_SGD` to an absolute executable path to test a prebuilt
 server. CI runs the per-crate tests and checks the Rust 1.91 MSRV on Linux.
 The [Kani proofs](docs/KANI.md) check authorization decisions across retries,
-expiry, revocation, and worker handoff. Run them with `bash scripts/kani.sh`
-after installing Kani and jq.
+expiry, revocation, and worker handoff. They also check that partial PTY
+writes leave the ACK unchanged and that only a matching reply can confirm
+outstanding input after a handover.
+Run them with `bash scripts/kani.sh` after installing Kani and jq.
 See [Releasing](RELEASING.md) for package checks and the tag order.
 
 ## License

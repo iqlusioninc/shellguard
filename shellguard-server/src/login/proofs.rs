@@ -24,7 +24,8 @@ fn decision() -> Decision<u8> {
 fn welcome_requires_current_certificate_when_recorded() {
     let start = kani::any();
     let end = kani::any();
-    let validity = kani::any::<bool>().then_some(start..end);
+    let present = kani::any::<bool>();
+    let validity = present.then_some(start..end);
     let now = Time {
         elapsed: Duration::ZERO,
         unix: kani::any(),
@@ -45,7 +46,7 @@ fn welcome_requires_current_certificate_when_recorded() {
         "valid from the first second"
     );
     kani::cover!(
-        start < end && now.unix == Some(end),
+        present && start < end && now.unix == Some(end),
         "exclusive upper bound"
     );
 }

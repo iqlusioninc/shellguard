@@ -276,6 +276,9 @@ impl Session {
     }
 }
 
+#[cfg(kani)]
+mod input_proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

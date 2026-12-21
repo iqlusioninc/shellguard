@@ -6,26 +6,47 @@ reports=$(mktemp -d)
 trap 'rm -rf -- "$reports"' EXIT
 
 # Kani can report success even if a cover property has become impossible.
-# Check every harness and keep a floor on the number discovered in each run.
+# Match each harness and its cover count so an addition cannot mask a deletion.
 verify() {
-    local report="$reports/$1.json" minimum=$2 covers=$3
-    shift 3
+    local report="$reports/$1.json" expected=$2
+    shift 2
     "$@" --output-format terse -Z unstable-options --export-json "$report"
-    jq -er --argjson minimum "$minimum" --argjson covers "$covers" '
+    jq -er --argjson expected "$expected" '
         .verification_results.summary as $s |
         [.property_details[].property_details] as $p |
-        ([$p[].satisfied] | add) as $n |
-        if $s.status == "completed" and $s.executed >= $minimum and
+        (.property_details | map({key: .harness_id, value: .property_details.satisfied})
+                           | from_entries) as $actual |
+        if $actual != $expected then
+            error("Expected \($expected), got \($actual) in " + input_filename)
+        elif $s.status == "completed" and $s.executed == ($expected | length) and
            $s.successful == $s.total_harnesses and $s.executed == ($p | length) and
-           $n >= $covers and all($p[];
+           all($p[];
                .passed > 0 and .failed == 0 and .undetermined == 0 and
                .solver_error == 0 and .satisfied > 0 and .unsatisfiable == 0)
-        then "\($s.executed)/\($s.total_harnesses) passed, all \($n) cover properties satisfied"
+        then "\($s.executed)/\($s.total_harnesses) passed, all \([$p[].satisfied] | add) cover properties satisfied"
         else error("Incomplete verification or unreachable cover property in " + input_filename)
         end
     ' "$report"
 }
 
-verify launch 1 2 kani sgd/src/worker/launch.rs
-verify libraries 7 19 cargo kani --lib --no-default-features \
+verify launch '{
+    "a_spent_slot_stays_spent_and_never_becomes_local": 2
+}' kani sgd/src/worker/launch.rs
+
+verify libraries '{
+    "handover::proofs::a_lost_reply_allows_only_the_two_adjacent_histories": 3,
+    "jobs::proofs::command_reservation_respects_the_signed_budget": 3,
+    "jobs::proofs::shell_retry_cannot_reopen_a_claim_even_after_retirement": 2,
+    "jobs::proofs::start_consumes_only_the_exact_live_plan_once": 3,
+    "jobs::proofs::status_requires_a_live_reader_at_query_and_delivery": 4,
+    "login::proofs::welcome_requires_current_certificate_when_recorded": 2,
+    "login::proofs::welcome_retry_requires_the_original_live_exchange": 2
+}' cargo kani --lib --no-default-features \
     -p shellguard-protocol -p shellguard-server -Z stubbing
+
+verify terminal '{
+    "session::input_proofs::only_a_complete_record_advances_the_pty_ack": 7,
+    "terminal::input_proofs::handover_retries_input_until_the_matching_ack": 5,
+    "terminal::input_proofs::only_an_exact_final_receipt_confirms_pending_input": 5
+}' cargo kani --lib --no-default-features --features terminal \
+    -p shellguard-client -p shellguard-server --harness input_proofs -Z stubbing

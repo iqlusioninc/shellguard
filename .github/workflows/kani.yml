@@ -37,7 +37,7 @@ jobs:
           curl --proto '=https' -fsSL --retry 3 "$url/$asset" -o "$asset"
           echo "$KANI_SHA256  $asset" | sha256sum --check
           cargo-kani setup --use-local-bundle "$PWD/$asset"
-      - name: Verify authorization decisions and check reachability
+      - name: Verify authorization, terminal input, and cover reachability
         run: |
           cargo fetch --locked --target x86_64-unknown-linux-gnu
           bash scripts/kani.sh
