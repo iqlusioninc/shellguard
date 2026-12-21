@@ -419,7 +419,11 @@ fn main() -> Result<()> {
         Some(Command::Status) => keys::show(&dir()?),
         Some(Command::Ping { host, transport }) => {
             let addr = resolve(&host, None)?;
-            client::ping(transport.connect(&dir()?, addr)?, addr)
+            client::ping(
+                transport.connect(&dir()?, addr)?,
+                addr,
+                transport.protocol(),
+            )
         }
         Some(Command::Serve { args }) => {
             let daemon = env::current_exe()?.with_file_name("sgd");

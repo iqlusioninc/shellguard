@@ -42,8 +42,8 @@ use shellguard_client::{
     terminal::{Action, Detach, Event, Record, Terminal},
 };
 use shellguard_protocol::{
-    Delivery, Link, LoginReply, MAX_COLS, MAX_INPUT, MAX_ROWS, Msg, SessionRequest, auth::Identity,
-    keys::random, parse, parse_jobs,
+    Delivery, HandshakeProtocol, Link, LoginReply, MAX_COLS, MAX_INPUT, MAX_ROWS, Msg,
+    SessionRequest, auth::Identity, keys::random, parse, parse_jobs,
 };
 
 #[path = "client/continuity.rs"]
@@ -56,14 +56,18 @@ pub(crate) const TURN: Duration = Duration::from_millis(3);
 /// Test device pairing and reachability without loading a user identity.
 /// Match a fresh random echo so a late reply to another probe cannot
 /// complete this one. A successful ping still leaves user login untested.
-pub fn ping(mut link: Link, addr: SocketAddr) -> Result<()> {
+pub fn ping(mut link: Link, addr: SocketAddr, protocol: HandshakeProtocol) -> Result<()> {
     let id = random()?;
     let start = Instant::now();
-    let mut next = start;
+    // A successful send requires a completed handshake. Until then the
+    // transport drives initiation retries and there is no ping to retry.
+    let mut next = None;
     while start.elapsed() < LOGIN_TIMEOUT {
         link.tick()?;
-        if Instant::now() >= next && Msg::Ping(id).send(&mut link)?.is_some() {
-            next = Instant::now() + RETRY;
+        if next.is_none_or(|deadline| Instant::now() >= deadline)
+            && Msg::Ping(id).send(&mut link)?.is_some()
+        {
+            next = Some(Instant::now() + RETRY);
         }
         if let Some((_, bytes)) = link.recv()?
             && matches!(parse(&bytes), Some(Msg::Pong(echo)) if echo == id)
@@ -76,7 +80,24 @@ pub fn ping(mut link: Link, addr: SocketAddr) -> Result<()> {
         }
         thread::sleep(TURN);
     }
-    bail!("no authenticated reply from {addr} within 15 seconds")
+    Err(ping_timeout(addr, protocol, next.is_some()))
+}
+
+fn ping_timeout(addr: SocketAddr, protocol: HandshakeProtocol, sent: bool) -> anyhow::Error {
+    let seconds = LOGIN_TIMEOUT.as_secs();
+    match (protocol, sent) {
+        #[cfg(feature = "ml-kem")]
+        (HandshakeProtocol::TailscaleHybrid, false) => anyhow::anyhow!(
+            "no encrypted ping sent to {addr} within {seconds} seconds. \
+             Check that sgd uses --ml-kem and the path MTU allows a {}-byte UDP payload",
+            protocol.initiation_size()
+        ),
+        #[cfg(feature = "ml-kem")]
+        (HandshakeProtocol::TailscaleHybrid, true) => anyhow::anyhow!(
+            "hybrid handshake with {addr} completed, but no matching pong arrived within {seconds} seconds"
+        ),
+        _ => anyhow::anyhow!("no authenticated reply from {addr} within {seconds} seconds"),
+    }
 }
 
 fn print_sessions(sessions: shellguard_protocol::SessionList) {
@@ -493,6 +514,28 @@ mod tests {
     use super::*;
     use nix::{pty::openpty, sys::pthread::pthread_kill, unistd::write};
     use std::os::unix::thread::JoinHandleExt;
+
+    #[test]
+    fn classical_ping_timeout_is_unchanged() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 51821));
+        for sent in [false, true] {
+            assert_eq!(
+                ping_timeout(addr, HandshakeProtocol::WireGuard, sent).to_string(),
+                "no authenticated reply from 127.0.0.1:51821 within 15 seconds"
+            );
+        }
+    }
+
+    #[cfg(feature = "ml-kem")]
+    #[test]
+    fn hybrid_mtu_hint_only_before_sending_a_ping() {
+        let addr = SocketAddr::from(([0u16; 8], 51821));
+        let hybrid = HandshakeProtocol::TailscaleHybrid;
+        let before = ping_timeout(addr, hybrid, false).to_string();
+        assert!(before.contains("--ml-kem") && before.contains("1348-byte UDP payload"));
+        let after = ping_timeout(addr, hybrid, true).to_string();
+        assert!(after.contains("no matching pong") && !after.contains("MTU"));
+    }
 
     #[test]
     fn termination_restores_tty_and_signal_mask() -> Result<()> {
