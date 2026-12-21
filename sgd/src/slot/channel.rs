@@ -1,6 +1,13 @@
 //! Dedicated Linux socket pairs for the worker and monitor. SO_PEERCRED
 //! identifies the creator. Check the writer of each record here.
 //! The manager enables SO_PASSCRED on both ends before starting either side.
+//!
+//! Each Unix `SOCK_SEQPACKET` message preserves a record boundary.
+//! [`Channel::recv`] reads the bytes and two kinds of ancillary data
+//! together. `SCM_CREDENTIALS` supplies the sender's identity for this
+//! record. `SCM_RIGHTS` transfers open file descriptions into the
+//! receiver's descriptor table. A descriptor number in the sender alone
+//! would have no meaning to the receiver.
 
 use anyhow::{Result, ensure};
 use rustix::{
@@ -20,6 +27,7 @@ use std::{
 
 const MAX_FDS: usize = 3;
 
+/// A manager-provided socket and the expected peer's UID and primary GID.
 pub(super) struct Channel {
     socket: OwnedFd,
     peer_uid: u32,
@@ -82,6 +90,9 @@ impl Channel {
         Ok(())
     }
 
+    /// Require the expected descriptor count. When the request type is
+    /// encoded in the payload, pass `None` and check the exact launch
+    /// variant after decoding. Registration and replies use `Some(0)`.
     pub(super) fn recv(
         &self,
         buf: &mut [u8],
@@ -125,6 +136,7 @@ impl Channel {
             writer == Some((self.peer_uid, self.peer_gid)),
             "unexpected slot credentials"
         );
+
         // A worker can receive either a PTY or a set of child pipe ends.
         // The caller must match the exact count to the decoded launch kind.
         let count_ok = match expected_fds {

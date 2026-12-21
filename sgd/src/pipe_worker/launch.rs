@@ -1,5 +1,16 @@
 //! Linux command handoff. Run setup in a fresh single-threaded copy of sgd.
 //! Its PID becomes the command PID. The private socket never reaches user code.
+//!
+//! [`start`] runs in the supervising worker. [`exec`] runs in its child.
+//! The child installs the three pipes and reports `READY`. The worker
+//! checks that the listener still wants the launch, then sends `EXEC`.
+//! The helper checks the grant and deadline as it searches for the
+//! program. On success the kernel replaces the helper and closes its
+//! private socket. An ordinary exec error returns `FAILED`.
+//!
+//! Losing the helper after `EXEC` can also close that socket. Treating
+//! EOF as startup here lets supervision continue. It does not prove that
+//! the program executed any particular instruction.
 
 use super::{HEADER, Request, Startup, cancelled, now, recv_pipes, send_pipes};
 use crate::{handshake::Validity, worker};
@@ -52,12 +63,15 @@ pub(super) fn start(
     launch.write_all(argv)?;
     send_pipes(&launch, PIPES, pipes.each_ref().map(AsFd::as_fd))?;
     drop(pipes);
+
     let mut ready = [0];
     launch.read_exact(&mut ready)?;
     ensure!(ready == [READY], "command setup failed");
+
     // Do not commit a pending launch if the listener closed during setup.
     ensure!(!cancelled(control, 0)?, "cancelled command");
     launch.write_all(&[EXEC])?;
+
     // Only the helper's explicit refusal after EXEC establishes failure.
     // On exec its last copy closes. EOF before READY is an error above.
     let mut reply = [0];
@@ -103,10 +117,14 @@ pub fn exec() -> Result<()> {
     stdio::dup2_stdin(input)?;
     stdio::dup2_stdout(output)?;
     stdio::dup2_stderr(errors)?;
+
+    // The control socket now survives only in our private descriptor.
+    // Reporting readiness gives the parent one last cancellation point.
     launch.write_all(&[READY])?;
     let mut decision = [0];
     launch.read_exact(&mut decision)?;
     ensure!(decision == [EXEC], "command launch cancelled");
+
     // On success execv closes the socket. Return a distinct failure byte
     // for every ordinary error, including expiration during PATH lookup.
     let result = run(&args, Validity(validity), end);
@@ -120,6 +138,7 @@ fn run(args: &[CString], grant: Validity, end: Duration) -> Result<()> {
         ensure!(grant.live() && now()? < end, "expired command");
         Ok(())
     };
+
     // execvp may interpret an unrecognized executable with /bin/sh.
     // Search the worker's fixed PATH with execv, preserving argv[0].
     if program.as_bytes().contains(&b'/') {

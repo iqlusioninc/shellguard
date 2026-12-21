@@ -1,4 +1,40 @@
-//! ShellGuard terminal and command client.
+//! `sg` connects a Unix terminal or pipeline to a remote account.
+//!
+//! # Follow a command
+//!
+//! With both ends [configured][setup], try `sg -S build alice@host`.
+//! Start a build, press `Ctrl-]` on its own, and run `sg sessions alice@host`.
+//! The server still owns the shell and its pseudo-terminal (PTY). To see
+//! the current screen, run `sg -r -S build alice@host`. Resuming requires
+//! a new login even though the shell process survived.
+//!
+//! 1. [Parse the invocation](Cli::invocation) and [choose an operation](Login::request).
+//!    `-S build` names a new shell. Adding `-r` changes the signed request
+//!    to a resume. A missing shell makes that request fail.
+//! 2. [Open the destination](Destination::open). WireGuard authenticates
+//!    the paired device. [Login](client::authenticate) uses the user's
+//!    key to sign a request for this operation on this encrypted channel.
+//! 3. [Drive the terminal](client::login). Send ordered keystrokes, pull
+//!    the latest screen, and [check the repaint](render) before displaying it.
+//!    A [handover](client::continuity) lets this same invocation continue
+//!    through a WireGuard rekey, including any unacknowledged input.
+//!
+//! # Which command do I need?
+//!
+//! | Goal | Command | Follow the code |
+//! | --- | --- | --- |
+//! | Check local key configuration | `sg status` | [Local files](keys::show) |
+//! | Reach the paired device | `sg ping host` | [Encrypted round trip](client::ping) |
+//! | List shells without a terminal | `sg sessions host` | [Authenticated listing](client::login) |
+//! | Collect exact bytes | `sg host -- cat report >copy` | [Pipes](exec) |
+//! | Identify one operation before submitting it | `sg jobs host prepare` | [Experimental jobs](jobs) |
+//!
+//! The [client library](shellguard_client) owns the protocol state. This
+//! binary supplies a clock, entropy, signing keys, UDP, and Unix I/O. Start
+//! with the library to build another client, or follow this adapter to see
+//! where each event and acknowledgment comes from.
+//!
+//! [setup]: https://github.com/iqlusioninc/shellguard#try-it
 
 mod client;
 mod exec;
@@ -43,6 +79,8 @@ struct Cli {
     login: Login,
 }
 
+// A top-level invocation can request a shell, run a program, or recover
+// a command. The argument vector after `--` selects pipe mode.
 #[derive(Args, Default, PartialEq)]
 struct Login {
     #[command(flatten)]
@@ -76,6 +114,7 @@ struct Login {
     stderr_offset: Option<u64>,
 }
 
+// Where to send packets, which account to request, and how to sign for it.
 #[derive(Args, Default, PartialEq)]
 struct Destination {
     #[command(flatten)]
@@ -99,6 +138,8 @@ struct Destination {
 }
 
 impl Login {
+    /// Select a shell by intent. Numbers identify slots assigned by the
+    /// listener, so only an existing shell can be selected by number.
     fn request(&self) -> Result<SessionRequest> {
         match (self.resume, self.session) {
             (true, selector) => Ok(SessionRequest::Resume(selector)),
@@ -111,6 +152,9 @@ impl Login {
     }
 
     fn run(self, dir: &Path) -> Result<()> {
+        // A recovery supplies two independent read positions and no program.
+        // An interrupted caller can ask for the remaining result without
+        // granting permission to run the original command again.
         let (id, request, header) = if let Some(id) = self.recover {
             (
                 id,
@@ -121,10 +165,16 @@ impl Login {
             let id = match self.job {
                 Some(id) => id,
                 None => {
+                    // Keep 120 random bits (30 hex digits). A leading 'j'
+                    // makes even an all-decimal draw an unambiguous name.
                     let value = u128::from_be_bytes(keys::random()?) >> 8;
                     format!("j{value:030x}").parse().expect("valid job name")
                 }
             };
+
+            // The login signs a compact description including the length
+            // and digest of argv. Send the exact encoded bytes as the first
+            // part of the reliable input stream after admission.
             let (spec, header) =
                 pipe::Command::encode(id, &self.argv, self.timeout.unwrap_or(pipe::MAX_SECONDS))?;
             (id, SessionRequest::Exec(spec), header)
@@ -136,6 +186,7 @@ impl Login {
             let request = self.request()?;
             return self.destination.run(dir, request);
         };
+
         self.destination.run_pipe(
             dir,
             request,
@@ -147,6 +198,9 @@ impl Login {
 }
 
 impl Destination {
+    /// Run a command or collect its result. A successful exchange yields
+    /// the remote status. A link failure and a remote program can both
+    /// return 255, so the exit code alone cannot tell us whether a launch happened.
     fn run_pipe(
         self,
         dir: &Path,
@@ -171,6 +225,7 @@ impl Destination {
         } else {
             None
         };
+
         let result = self.open(dir).and_then(|(link, user, identity)| {
             exec::run(link, &user, identity, request, header, remote_stderr)
         });
@@ -188,6 +243,9 @@ impl Destination {
         client::login(link, &user, identity, request)
     }
 
+    /// Load the user's SSH signing identity and initiate the device handshake.
+    /// The host and port select a UDP destination. The configured peer
+    /// pin determines which device can complete the handshake there.
     fn open(self, dir: &Path) -> Result<(Link, String, Identity)> {
         let target = self.target.context("missing host")?;
         let (user, host) = match target.rsplit_once('@') {
@@ -196,6 +254,9 @@ impl Destination {
         };
         ensure!(!user.is_empty(), "missing login name");
         let addr = resolve(host, self.port)?;
+
+        // Follow ssh's convention even for a custom -i path. Appending
+        // preserves any filename extension and non-UTF-8 bytes in the path.
         let key = self.identity.unwrap_or_else(|| dir.join("id_ed25519"));
         let cert = self.certificate.unwrap_or_else(|| {
             let mut path = key.as_os_str().to_owned();
@@ -203,6 +264,7 @@ impl Destination {
             path.into()
         });
         let identity = Identity::load(&key, &cert)?;
+
         Ok((self.transport.connect(dir, addr)?, user, identity))
     }
 }
@@ -244,6 +306,8 @@ enum Command {
     },
 }
 
+/// Parse a bare IPv6 address before treating a colon as a port separator.
+/// Use `[::1]:51821` for an inline port or `-p 51821 ::1` for a separate one.
 fn resolve(host: &str, port: Option<u16>) -> Result<SocketAddr> {
     ensure!(!host.is_empty(), "missing host");
     let addr = if let Ok(ip) = host.parse::<IpAddr>() {
@@ -266,6 +330,9 @@ fn resolve(host: &str, port: Option<u16>) -> Result<SocketAddr> {
     Ok(addr)
 }
 
+// Select one handshake before connecting. Enabling the `ml-kem` Cargo
+// feature makes the experimental flag available. Both peers still need
+// to select it explicitly. Routing over Tailscale does not select it.
 #[derive(Args, Default, PartialEq)]
 struct Transport {
     /// Require the experimental X25519 + ML-KEM-768 handshake on both ends.
@@ -300,6 +367,9 @@ impl Transport {
 }
 
 impl Cli {
+    /// Preserve the exact boundary between the local CLI and remote argv.
+    /// In `sg host -- cat 'a b'`, the local shell has already removed the
+    /// quotes. Forward the resulting single filename without splitting it.
     fn invocation(args: &[OsString]) -> clap::error::Result<Self> {
         // A bare "--" before the host still escapes a subcommand name
         // (sg -- status). Clap's last positional mode would steal that host.
@@ -309,6 +379,10 @@ impl Cli {
             Some(Command::Ssh(login)) => login,
             _ => return Ok(cli),
         };
+
+        // Clap has already counted the program and its arguments. Count
+        // back from the end to check the separator, even if a later argument
+        // is itself the literal string "--".
         if (!login.argv.is_empty() && args[args.len() - login.argv.len() - 1] != "--")
             || (login.argv.is_empty() && args.last().is_some_and(|a| a == "--"))
         {
@@ -323,12 +397,16 @@ impl Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::invocation(&env::args_os().collect::<Vec<_>>()).unwrap_or_else(|e| e.exit());
+
     // A global --config-dir is allowed on either side of a subcommand.
     // Never silently discard a login target or its options on a utility command.
     ensure!(
         cli.command.is_none() || cli.login == Login::default(),
         "login arguments cannot be combined with a subcommand"
     );
+
+    // Key filters like `sg pubkey` work entirely on stdin and stdout.
+    // Resolve a configuration directory only for a command that needs one.
     let dir = || config_dir(cli.config_dir);
     match cli.command {
         None => cli.login.run(&dir()?),

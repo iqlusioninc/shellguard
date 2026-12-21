@@ -17,6 +17,21 @@ handover, and ordered byte streams. The
 [client](https://docs.rs/shellguard-client) and
 [server](https://docs.rs/shellguard-server) libraries drive these operations.
 
+Start with [one shell on two networks](https://github.com/iqlusioninc/shellguard/blob/main/docs/TOUR.md)
+for the story behind the protocol. In rustdoc, open [`Peer`] to run
+both ends of a handshake and a ping with no sockets. Then follow one
+request through these types.
+
+| Question | Read |
+| --- | --- |
+| Which handshake carried these bytes? | [`Peer::receive`], [`Packet`], and [`Peer::transmit`] |
+| How do the bytes become a request? | [`parse`], [`Msg`], and [`SessionRequest`] |
+| How can a login proof span many packets? | [`proof`] |
+| Can this attachment continue after a rekey? | [`Scope`] and [`handover`] |
+| Which state can a returning viewer skip? | [`Request`] and [`Chunk`] |
+| Which bytes must a program keep? | [`pipe`] |
+| What if the submitting client disappears? | [`jobs`] and the [one-operation design](https://github.com/iqlusioninc/shellguard/blob/main/docs/JOBS.md) |
+
 ## Feature selection
 
 The default features are `std` and `terminal`. With both disabled, the
@@ -75,12 +90,12 @@ offset. It cannot start a new process.
 
 ## Compatibility
 
-This experimental API implements [ShellGuard Protocol V0.1](https://github.com/iqlusioninc/shellguard/blob/main/PROTOCOL.md).
+This experimental API implements [ShellGuard Protocol V0.1](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md).
 Use matching builds at both ends. The `test-driver` feature is for the workspace's
 loopback tests. Leave it disabled in applications.
 
 See the [protocol overview](https://github.com/iqlusioninc/shellguard#how-it-works)
-and [design notes](https://github.com/iqlusioninc/shellguard/blob/main/DESIGN.md)
+and [design notes](https://github.com/iqlusioninc/shellguard/blob/main/docs/DESIGN.md)
 for the packet format, trust boundaries, and deployment limits.
 
 Licensed under Apache-2.0 or MIT, at your option.

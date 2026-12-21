@@ -1,6 +1,71 @@
-//! V0.1 handover. The listener provisions one independent HMAC key per
-//! successful interactive login. Its grant fixes the owner, device, service,
-//! and job. Each move authenticates the predecessor and target bindings.
+//! Move an authorized attachment across a WireGuard rekey.
+//!
+//! Imagine Alice switches from Wi-Fi to mobile data. If only the UDP
+//! address changes, the same transport keys can still carry packets.
+//! A new WireGuard handshake, even from the original address, gives the
+//! packets a different [channel binding][noise]. Alice signed her login on
+//! the old binding. How does the listener know she wants to keep typing
+//! into the same shell on this one?
+//!
+//! When Alice attached, the listener gave her a fresh [`HandoverKey`] inside
+//! the encrypted [`Msg::Welcome`]. That shared secret belongs to this one
+//! attachment. Both sides keep it through moves and retire it with the
+//! attachment. Resuming a detached shell requires a new login and key.
+//! A handover preserves the original grant and its expiry.
+//!
+//! # Follow one move
+//!
+//! 1. Pause session traffic. Keep pending input and the last confirmed
+//!    [`Point`]. Send [`Msg::MoveHello`] with a fresh attempt ID on the
+//!    locally observed target binding.
+//! 2. On [`Msg::MoveChallenge`], [authenticate](Claim::sign) the exact
+//!    attachment, allowed predecessor, attempt, nonce, and target. Return
+//!    one [`Msg::MovePart`]. Both peers obtain the target from their own
+//!    transport. It never needs to be named in the proof.
+//! 3. The listener [verifies](Challenge::verify) the proof, rechecks the
+//!    live attachment and deadline, and commits the new binding. It advances
+//!    the epoch once and records the result before replying with [`Msg::Moved`].
+//! 4. Match the attempt, nonce, and [epoch](Claim::accepts). Resume only
+//!    while that same target is both the receiving and sending binding.
+//!    Retry outstanding input with its original sequence or stream offset.
+//!
+//! # What if the reply goes missing?
+//!
+//! On the same target, retry the exact proof. The listener can use its
+//! [receipt] to repeat the answer without advancing the epoch again.
+//! If **another handshake** completes first, there are two possible
+//! histories. Suppose Alice last confirmed binding A at epoch 7 and sent
+//! a proof to move to B. Now her transport uses C.
+//!
+//! | What was lost? | Listener before moving to C | Reply on C |
+//! | --- | --- | --- |
+//! | The proof on B | A at epoch 7 | Epoch 8 |
+//! | The reply on B | B at epoch 8 | Epoch 9 |
+//!
+//! Alice can authorize those two starting points in one [`Claim`] because
+//! she knows the exact move she prepared. She uses a fresh attempt and
+//! challenge on C. The listener still moves forward exactly one step from
+//! its own current point.
+//!
+//! ```
+//! use shellguard_protocol::handover::{Claim, Point};
+//!
+//! // Synthetic IDs and bindings model the two possible histories.
+//! let a = Point { binding: [1; 32], epoch: 7 };
+//! let b = [2; 32];
+//! let direct = Claim { id: [4; 16], from: a, alternate: None };
+//! assert!(direct.accepts(8));
+//! assert!(!direct.accepts(9));
+//!
+//! // Only an outstanding proof for B can justify the second possibility.
+//! let uncertain = Claim { alternate: Some(b), ..direct };
+//! assert!(uncertain.accepts(8));
+//! assert!(uncertain.accepts(9));
+//! assert!(!uncertain.accepts(10));
+//! ```
+//!
+//! [noise]: https://noiseprotocol.org/noise.html#channel-binding
+//! [receipt]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#handover-proof
 
 use crate::{Hash, Id, Msg, protocol::MARKER};
 use alloc::vec::Vec;
@@ -16,10 +81,15 @@ use zeroize::Zeroizing;
 const PURPOSE: &[u8] = b"shellguard-handover-mac@iqlusion.io\0";
 const TAG_LEN: usize = 32;
 
-/// Either holder can authorize moves for this attachment. Keep the key out
-/// of general message types, diagnostics, and detached job state. This
-/// wrapper wipes its owned storage on drop. RustCrypto's SimpleHmac 0.13.0
-/// does not guarantee erasure of its internal outer pad.
+/// Shared secret for one live attachment, independent of the WireGuard keys.
+///
+/// Both endpoints use the same key. Anyone who can verify a move with
+/// this secret can also create one. Keep it out of diagnostics, receipt
+/// caches, and retained job state. For an eligible `Welcome` retry, borrow
+/// [the original bytes](Self::welcome_bytes) from the live attachment.
+///
+/// This wrapper wipes its owned storage on drop. RustCrypto's `SimpleHmac`
+/// 0.13.0 does not guarantee erasure of its internal outer pad.
 pub struct HandoverKey(Zeroizing<[u8; 32]>);
 
 impl HandoverKey {
@@ -37,7 +107,10 @@ impl HandoverKey {
         Ok(key)
     }
 
-    /// Import only from a welcome on the authenticated login binding.
+    /// Copy the 32 bytes from a validated [`Msg::Welcome`] into owned storage.
+    ///
+    /// The caller must first match the attempt, login binding, and kind
+    /// of job. This function only checks the length of the supplied slice.
     pub fn from_welcome(bytes: &[u8]) -> Result<Self> {
         let mut key = Self(Zeroizing::new([0; 32]));
         ensure!(bytes.len() == key.0.len(), "invalid handover key length");
@@ -50,10 +123,11 @@ impl HandoverKey {
         &self.0[..]
     }
 
-    // RFC 2104 section 2 with BLAKE2s-256. The purpose and fixed-width
-    // protocol marker separate this transcript from other protocol messages.
-    // The challenge selects a single attempt on the target transport. The
-    // header binds the grant and its permitted predecessors.
+    // RFC 2104 section 2 defines HMAC using two applications of the hash.
+    // Here H is unkeyed BLAKE2s-256 (RFC 7693), K is the 32-byte secret
+    // padded with zeros to a 64-byte block, and || means concatenation.
+    // SimpleHmac computes H((K xor opad) || H((K xor ipad) || message))
+    // with opad and ipad filled with 0x5c and 0x36 respectively.
     fn authenticator(
         &self,
         attempt: Id,
@@ -63,8 +137,15 @@ impl HandoverKey {
     ) -> Result<SimpleHmac<Blake2s256>> {
         let mut mac = SimpleHmac::<Blake2s256>::new_from_slice(&self.0[..])
             .map_err(|_| anyhow::anyhow!("invalid handover key length"))?;
+
+        // Each update appends bytes to the same message. Start with a
+        // NUL-terminated purpose and a fixed-width marker so this use of the
+        // key has its own domain, including for experimental job attachments.
         mac.update(PURPOSE);
         mac.update(&u32::from(MARKER).to_be_bytes());
+
+        // The first three fields come from the local exchange. Only the
+        // header (attachment and predecessors) travels alongside the tag.
         mac.update(&attempt);
         mac.update(&nonce);
         mac.update(&target);
@@ -73,35 +154,51 @@ impl HandoverKey {
     }
 }
 
+/// One attachment's approved channel at a particular step in its lifetime.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Point {
+    /// Final Noise handshake hash of the approved transport.
     pub binding: Hash,
+    /// Starts at zero on attachment and increases once per committed move.
     pub epoch: u64,
 }
 
+/// The client's exact set of permitted starting points for the next move.
+/// See the [lost reply example](crate::handover#what-if-the-reply-goes-missing).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Claim {
+    /// Attachment ID received in the original welcome.
     pub id: Id,
+    /// Last binding and epoch the client confirmed.
     pub from: Point,
     /// Exact target of one locally authorized but unconfirmed move. Its only
-    /// permissible epoch is from.epoch + 1. Never learned from a peer.
+    /// permissible epoch is `from.epoch + 1`. Never learned from a peer.
     pub alternate: Option<Hash>,
 }
 
 impl Claim {
-    /// A matched receipt identifies which of the two possible moves committed.
+    /// Check only the epoch of a [`Msg::Moved`] reply.
+    ///
+    /// After matching both bindings, the attempt, and the nonce, the client
+    /// accepts `e + 1` from the confirmed state or `e + 2` if an earlier move
+    /// to the alternate had already committed. Neither increment can wrap.
     pub fn accepts(self, epoch: u64) -> bool {
         self.from.epoch.checked_add(1) == Some(epoch)
             || (self.alternate.is_some() && self.from.epoch.checked_add(2) == Some(epoch))
     }
 
     fn permits(self, current: Point) -> bool {
+        // The server compares the state *before* the move. This is one
+        // epoch earlier than the result the client checks in accepts().
         self.from == current
             || (self.alternate == Some(current.binding)
                 && self.from.epoch.checked_add(1) == Some(current.epoch))
     }
 
     fn check(self, target: Hash) -> Result<()> {
+        // Each possible history needs a distinct binding. The base epoch
+        // must leave room for the next step. An alternate still requires
+        // the server to check its own increment before committing.
         ensure!(
             self.from.binding != target
                 && self.alternate != Some(target)
@@ -128,6 +225,12 @@ impl Claim {
     }
 
     /// Authenticate exactly one move with a full HMAC-BLAKE2s tag.
+    ///
+    /// Use the nonce from the matching challenge and the locally observed
+    /// target. Keep this proof for [retransmission](fragments). Its header
+    /// takes `16 + 8 + 32 + 1 = 57` bytes for the ID, epoch, binding, and
+    /// presence flag. Adding the 32-byte tag gives 89 bytes, or 121 bytes
+    /// when the alternate binding adds another 32.
     pub fn sign(
         self,
         key: &HandoverKey,
@@ -135,8 +238,13 @@ impl Claim {
         nonce: Hash,
         target: Hash,
     ) -> Result<Vec<u8>> {
+        // Encode the predecessor set once. The same bytes become both the
+        // final input to the MAC and the prefix of the transmitted proof.
         self.check(target)?;
         let mut body = self.header();
+
+        // The receiver already has the attempt, nonce, and target, so
+        // append only the tag. Both sides reconstruct the other inputs.
         let mac = key.authenticator(attempt, nonce, target, &body)?;
         body.extend(mac.finalize().into_bytes());
         Ok(body)
@@ -149,11 +257,18 @@ impl Claim {
         let (id, bytes) = header.split_first_chunk::<16>()?;
         let (epoch, bytes) = bytes.split_first_chunk::<8>()?;
         let (binding, bytes) = bytes.split_first_chunk::<32>()?;
+
+        // After the fixed fields, accept exactly one byte for absence
+        // or a presence byte followed by one whole binding. Converting
+        // the entire tail into a fixed array rejects any trailing bytes.
         let alternate = match bytes {
             [0] => None,
             [1, rest @ ..] => Some(rest.try_into().ok()?),
             _ => return None,
         };
+
+        // Keep the original header slice for verification. No allocating
+        // or re-encoding is needed on the receiving path.
         Some((
             Claim {
                 id: *id,
@@ -169,19 +284,33 @@ impl Claim {
     }
 }
 
-/// Captured from local state, including the authenticated receiving batch.
-/// The listener must check the live grant again before committing the move.
+/// The listener's local evidence for one requested move.
+///
+/// Capture the current attachment separately from the new handshake that
+/// carried the request. Keep this snapshot with any deferred verification.
 #[derive(Clone, Copy)]
 pub struct Challenge {
+    /// Live attachment to which the verification key belongs.
     pub id: Id,
+    /// Last point committed by the listener.
     pub current: Point,
+    /// Binding of the authenticated receiving batch on the new channel.
     pub target: Hash,
+    /// Identifier of the pending move, distinct from the attachment ID.
     pub attempt: Id,
+    /// Listener-generated challenge for this attempt and target.
     pub nonce: Hash,
 }
 
 impl Challenge {
+    /// Verify the move against this snapshot without changing any state.
+    ///
+    /// Reject malformed proofs, stale predecessors, and invalid tags. Before
+    /// committing, recheck the offer deadline, live grant, unchanged current
+    /// point and attachment ID, and the actual sending binding.
     pub fn verify(self, key: &HandoverKey, proof: &[u8]) -> Result<()> {
+        // Reject impossible claims cheaply. The decoded fields remain
+        // untrusted until the full header has been authenticated.
         let (claim, header, tag) =
             Claim::parse(proof).ok_or_else(|| anyhow::anyhow!("malformed handover"))?;
         claim.check(self.target)?;
@@ -189,21 +318,30 @@ impl Challenge {
             claim.id == self.id && claim.permits(self.current),
             "stale handover"
         );
+
+        // Rebuild the prefix from local evidence and verify the tag over
+        // the original header bytes, including any alternate predecessor.
         key.authenticator(self.attempt, self.nonce, self.target, header)?
             .verify_slice(tag)
             .map_err(|_| anyhow::anyhow!("invalid handover tag"))
     }
 }
 
-/// Both canonical proofs fit in one datagram. Retransmit the original bytes.
+/// Wrap the original [`Claim::sign`] bytes in one [`Msg::MovePart`].
+///
+/// Both canonical proofs fit in a single datagram. The iterator is empty
+/// for a malformed layout. Framing alone does not authenticate the tag.
 pub fn fragments(attempt: Id, proof: &[u8]) -> impl Iterator<Item = Msg<'_>> {
     Claim::parse(proof)
         .map(|_| Msg::MovePart(attempt, proof.len() as u16, 0, proof))
         .into_iter()
 }
 
-/// A V0.1 proof must be complete in one part. The caller still checks the
-/// tag and grant for a fresh move or exact proof equality for a receipt.
+/// Check for a complete, correctly framed proof at part zero.
+///
+/// A new move still needs [`Challenge::verify`] and a live grant. To recover
+/// a lost receipt, require exact equality with the original proof on the
+/// same attempt and still-live successor binding and epoch.
 pub fn accept(total: u16, index: u8, bytes: &[u8]) -> Option<&[u8]> {
     (index == 0 && usize::from(total) == bytes.len() && Claim::parse(bytes).is_some())
         .then_some(bytes)

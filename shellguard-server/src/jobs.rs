@@ -4,6 +4,56 @@
 //! instance/account and supplies fresh random identifiers. Once claimed,
 //! keep the record until that instance is fenced. Restart with a new window.
 //! Only a first shell submission or a successful start yields dispatch work.
+//!
+//! # Did my request reach the worker?
+//!
+//! A client may lose its answer after the listener has already dispatched a
+//! job. The experimental jobs protocol gives it a stable question to ask.
+//! The client knows its [`OperationId`] before the first submission. The
+//! listener assigns a [`JobRef`] on acceptance. Retrying with the same intent
+//! recovers the reference, even when it is too late to accept new work.
+//!
+//! In this example the original answer is lost. The second claim cannot
+//! launch another shell. The owner and IDs stand in for an authenticated
+//! identity and independent random values. No real process is created.
+//!
+//! ```
+//! use core::time::Duration;
+//! use shellguard_server::{
+//!     jobs::{Decision, Plan, Window},
+//!     protocol::{LoginReply, jobs::{JobRef, OperationId, Reply}},
+//! };
+//!
+//! let owner = [1_u8; 32];
+//! let op = OperationId { window: [2; 16], nonce: [3; 16] };
+//! let mut window = Window::<_, [u8; 32]>::new(owner, op.window, Duration::ZERO);
+//! let job = JobRef([4; 16]);
+//! let plan = Plan::Shell(None, 80, 24);
+//! let mut guard = window.authorize(&owner).unwrap();
+//! let first = guard.claim(op, job, plan, Duration::from_secs(1), None);
+//! assert!(matches!(first, Decision::Proceed(())));
+//!
+//! // The 60-second admission window has elapsed. A fresh signed request
+//! // with the original operation ID still finds the original decision.
+//! let mut guard = window.authorize(&owner).unwrap();
+//! let retry = guard.claim(op, JobRef([5; 16]), plan, Duration::from_secs(70), None);
+//! assert!(matches!(retry, Decision::Reply(LoginReply::Jobs(Reply::Known(id))) if id == job));
+//! ```
+//!
+//! # Commands have a separate start
+//!
+//! A shell claim consumes the dispatch decision immediately. A command
+//! claim reserves a budget. Use [`Guard::stage`] to open an upload and
+//! [`Window::part`] to assemble the arguments. Once [`Guard::inspect`] reports
+//! a ready token, require a new signed `Start` for that exact job and token.
+//! Only [`Guard::start`] can release the argument vector to
+//! [`crate::pipe::Job::start_staged`]. A lost reply at the worker boundary
+//! leaves execution uncertain, so keep the decision even after retirement.
+//!
+//! The [jobs specification][spec] separates this opt-in listener from
+//! ordinary `Exec`, which receives its argument prefix over the input pipe.
+//!
+//! [spec]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#experimental-job-operations
 
 use crate::login::Time;
 use alloc::vec::Vec;
@@ -22,7 +72,9 @@ const UPLOAD: Duration = Duration::from_secs(15);
 /// Only the launch-affecting fields participate in intent equality.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Plan {
+    /// Optional name and initial terminal size in columns and rows.
     Shell(Option<SessionName>, u16, u16),
+    /// Signed name, digest, byte length, and runtime limit.
     Command(Command),
 }
 
@@ -30,15 +82,20 @@ pub enum Plan {
 /// successful duplicate yields a reply without a second effect.
 #[must_use]
 pub enum Decision<T> {
+    /// The caller acquired this step once. Keep the decision on worker error.
     Proceed(T),
+    /// Send the decision without repeating any side effect.
     Reply(LoginReply),
 }
 
 /// Only the exact dispatched command can retain output on Stop.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stop {
+    /// Staging is over. The command cannot start.
     Cancelled,
+    /// Ask the host to stop collection and preserve the command result.
     Command,
+    /// Retire the shell or acknowledge a previous retirement.
     Retired,
 }
 
@@ -88,6 +145,11 @@ pub struct StatusReceipt {
 }
 
 /// A window belongs to one stable subject under the host's pinned CA.
+///
+/// `O` compares authenticated subjects across logins. `B` compares the
+/// handshake bindings that carry an upload. A reissued certificate for
+/// the same subject can authorize a new request without reviving a stale
+/// upload. Use the same monotonic origin for the window and its job.
 pub struct Window<O, B> {
     owner: O,
     reader: Option<StatusReader<O>>,
@@ -104,6 +166,8 @@ pub struct Guard<'a, B> {
 }
 
 impl<O: Eq, B: Eq> Window<O, B> {
+    /// Offer one unused window for 60 seconds with a fresh random ID.
+    /// Keep it while the host can still receive submissions for this instance.
     pub fn new(owner: O, id: Id, now: Duration) -> Self {
         Self {
             owner,
@@ -116,6 +180,8 @@ impl<O: Eq, B: Eq> Window<O, B> {
 
     /// Enroll one distinct, status-only subject at window creation.
     /// There is no reader replacement or renewal within a window.
+    /// The reader's nonzero lifetime begins at the successful claim.
+    /// The owner and a zero lifetime are rejected with `None`.
     pub fn with_status_reader(
         owner: O,
         id: Id,
@@ -145,6 +211,9 @@ impl<O: Eq, B: Eq> Window<O, B> {
 
     /// Authenticate the subject and certificate interval in the host.
     /// Query the host for command completion only after authorization.
+    /// Use a separately verified status credential. Return the same denial
+    /// for every `None` so a reader cannot distinguish an unknown job from
+    /// one outside its grant. A complete result can include truncated output.
     pub fn status(
         &self,
         subject: &O,
@@ -156,6 +225,10 @@ impl<O: Eq, B: Eq> Window<O, B> {
             return None;
         }
         let record = self.readable(job, now)?;
+
+        // The reader gets only a coarse answer. In particular, neither
+        // the upload token needed for Start nor the output offsets for
+        // recovery belong in this snapshot.
         let summary = match &record.phase {
             Phase::Staging { deadline, .. } if now < *deadline => Summary::Pending,
             Phase::Staging { .. } | Phase::Cancelled => Summary::Cancelled,
@@ -172,6 +245,9 @@ impl<O: Eq, B: Eq> Window<O, B> {
 
     /// The login cache separately checks the exact proof, attempt, binding
     /// and certificate. A retry repeats the original snapshot.
+    /// Recheck this reader lease at delivery and deny the request if
+    /// the grant expired or was revoked. For a new snapshot, require a
+    /// fresh signed status query.
     pub fn resolve_status(&self, receipt: StatusReceipt, now: Duration) -> Option<Reply> {
         if self.id != receipt.window {
             return None;
@@ -186,6 +262,9 @@ impl<O: Eq, B: Eq> Window<O, B> {
         self.record.is_none() && now >= self.until
     }
 
+    /// Borrow the window for one authenticated owner operation. Check the
+    /// signature, certificate, and account policy before calling. A reader
+    /// uses [`Self::status`] instead and cannot obtain this guard.
     pub fn authorize(&mut self, owner: &O) -> Option<Guard<'_, B>> {
         (&self.owner == owner).then_some(Guard {
             id: self.id,
@@ -196,6 +275,8 @@ impl<O: Eq, B: Eq> Window<O, B> {
 
     /// Expiration can discard partial data without changing the generation.
     /// A complete plan survives the upload lease until start or job expiry.
+    /// Returns `true` on the transition to cancelled so the host can release
+    /// its reservation. Losing only a partial upload leaves it reserved.
     pub fn expire(&mut self, now: Duration) -> bool {
         if let Some(r) = &mut self.record
             && let Phase::Staging {
@@ -218,6 +299,11 @@ impl<O: Eq, B: Eq> Window<O, B> {
 
     /// Accept only a contiguous prefix or an exact duplicate on the
     /// authenticated upload binding. Never interpret bytes as process input.
+    ///
+    /// Supply a fresh random token through `ready`. Return the accepted
+    /// fragment's exclusive end in `JobAck`, or send nothing on `None`.
+    /// For example, receiving 20 bytes again at offset 0 acknowledges 20,
+    /// even if a later fragment already extended the buffer to 40.
     pub fn part(
         &mut self,
         time: Time,
@@ -250,6 +336,9 @@ impl<O: Eq, B: Eq> Window<O, B> {
         {
             return None;
         }
+
+        // A contiguous buffer makes one offset a cumulative ACK. Refuse
+        // gaps and partial overlaps, even if the overlapping bytes match.
         let end = offset.checked_add(bytes.len() as u32)?;
         if end > spec.length {
             return None;
@@ -259,6 +348,9 @@ impl<O: Eq, B: Eq> Window<O, B> {
         } else if u.bytes.get(offset as usize..end as usize) != Some(bytes) {
             return None;
         }
+
+        // Freeze the upload only after checking the complete signed argv.
+        // A repeated final fragment must recover the same ready state.
         if end == spec.length && u.ready.is_none() {
             let _ = spec.decode_bytes(&u.bytes).ok()?;
             u.ready = Some(ready()?);
@@ -278,6 +370,8 @@ impl<O: Eq, B: Eq> Window<O, B> {
 }
 
 impl<B> Guard<'_, B> {
+    /// Return the open window ID without extending its deadline. A claim
+    /// keeps this listener busy even when its result has been discarded.
     pub fn window(&self, now: Duration) -> LoginReply {
         if self.record.is_some() {
             LoginReply::Busy
@@ -288,6 +382,9 @@ impl<B> Guard<'_, B> {
         }
     }
 
+    /// Look for a submission, including after the window closes. `Known`
+    /// means a decision exists. `Unseen` describes an open window at this
+    /// instant. `Unknown` gives no evidence about prior execution.
     pub fn lookup(&self, op: OperationId, now: Duration) -> Reply {
         match self.record.as_ref() {
             Some(r) if r.operation == op => Reply::Known(r.job),
@@ -311,6 +408,9 @@ impl<B> Guard<'_, B> {
     }
 
     /// Use the absolute reservation deadline, never a new budget at start.
+    /// Supply a fresh host-generated job reference. A shell takes `None`
+    /// and consumes dispatch immediately. A command takes the deadline of
+    /// the already reserved [`crate::pipe::Job`] and enters staging.
     pub fn claim(
         &mut self,
         op: OperationId,
@@ -322,6 +422,10 @@ impl<B> Guard<'_, B> {
         if let Some(reply) = self.prior(op, plan, now) {
             return Decision::Reply(reply);
         }
+
+        // A delayed claim may have less time left than the signed budget.
+        // Compare the remaining duration so a stale deadline cannot wrap
+        // and a new deadline cannot lengthen the original authorization.
         let phase = match (plan, deadline) {
             (Plan::Shell(_, cols, rows), None) if valid_size(cols, rows) => Phase::Spent(None),
             (Plan::Command(spec), Some(end))
@@ -337,6 +441,9 @@ impl<B> Guard<'_, B> {
             }
             _ => return Decision::Reply(LoginReply::Denied),
         };
+
+        // Install the identity and intent before letting the host touch
+        // a worker. A duplicate must find this record even on launch error.
         *self.record = Some(Record {
             claimed: now,
             operation: op,
@@ -357,6 +464,9 @@ impl<B> Guard<'_, B> {
         matches!(r.phase, Phase::Spent(_)).then_some(r.plan)
     }
 
+    /// Combine the retained decision with the host's observation of this
+    /// job. For a dispatched job without an observation, report uncertainty.
+    /// Staging reports the remaining budget in whole milliseconds.
     pub fn inspect(&self, job: JobRef, now: Duration, observed: Option<State>) -> Reply {
         let Some(r) = self.matching(job) else {
             return Reply::Unknown;
@@ -385,6 +495,8 @@ impl<B> Guard<'_, B> {
 
     /// Compare-and-replace prevents delayed login completions from
     /// invalidating a successor upload. Its fresh ID never authorizes Start.
+    /// Pass the verified login binding and half-open certificate interval in
+    /// Unix seconds. Uploads last up to 15 seconds within the command budget.
     pub fn stage(
         &mut self,
         now: Duration,
@@ -416,6 +528,9 @@ impl<B> Guard<'_, B> {
         {
             return None;
         }
+
+        // Only a request naming the current generation can replace it.
+        // Do not wrap to zero, which would make the first request new again.
         *generation = generation.checked_add(1)?;
         *upload = Some(Upload {
             id,

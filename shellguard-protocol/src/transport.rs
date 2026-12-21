@@ -1,8 +1,16 @@
 //! One WireGuard peer and a private IPv6 path for shell messages.
 //!
-//! The outer endpoint can roam. The peer's static key and inner addresses are fixed.
-//! Each operation returns the Noise hash of the batch that actually carried the
-//! message so a delayed packet still has the right binding after a rekey.
+//! A UDP address tells us where to send a packet. A pinned public key tells
+//! us which device we paired. The [Noise handshake hash][noise] tells us
+//! which exchange supplied the keys for a particular packet. Keep these
+//! facts separate. A laptop can change ports without changing keys, and a
+//! delayed packet can arrive after a new handshake at the same address.
+//!
+//! Start with [`Peer`] for an in-memory round trip. The Unix adapter adds a
+//! socket, a source of entropy, and a clock. Authentication of a user and
+//! the choice to move an attachment live above both adapters.
+//!
+//! [noise]: https://noiseprotocol.org/noise.html#channel-binding
 
 use alloc::vec::Vec;
 use core::{
@@ -27,14 +35,27 @@ use zeroize::Zeroizing;
 
 use crate::{Delivery, MAX_PAYLOAD, Msg};
 
+// This is the fixed inner IPv6 header. The host's network stack adds the
+// outer IP and UDP headers only after we hand it a WireGuard datagram.
 const HEADER: usize = 40;
 
-/// WireGuard section 5.4.6 pads to a multiple of 16, then adds a 16-byte header
-/// and 16-byte tag. Including UDP and IPv6 this fits the 1280-byte minimum MTU.
+/// The largest encrypted data packet, measured at the UDP payload boundary.
+///
+/// [WireGuard section 5.4.6][data] pads the inner IP packet, then adds a
+/// 16-byte transport header and a 16-byte tag. A maximum message occupies
+/// `40 + 1100 = 1140` inner bytes. Rounding up gives 1152, so the caller
+/// needs `1152 + 32 = 1184` bytes before the outer headers.
+///
+/// [data]: https://www.wireguard.com/papers/wireguard.pdf#page=12
 const MAX_DATA: usize = (HEADER + MAX_PAYLOAD).next_multiple_of(16) + 32;
 
-/// Largest UDP payload, including handshakes. The hybrid initiation is
-/// larger than both its response and a full ShellGuard data packet.
+/// Size a receive buffer for the largest supported UDP payload.
+///
+/// Standard WireGuard needs at most 1,184 bytes here. With `ml-kem` the
+/// hybrid initiation needs 1,348, even though [`MAX_PAYLOAD`] still limits
+/// every encoded application message to 1,100. Set aside one extra byte
+/// when a datagram API silently truncates packets to the supplied buffer.
+/// A return of more than `MAX_DATAGRAM` then identifies an oversized packet.
 pub const MAX_DATAGRAM: usize = {
     #[cfg(feature = "ml-kem")]
     {
@@ -46,8 +67,14 @@ pub const MAX_DATAGRAM: usize = {
     }
 };
 
-/// An inbound plaintext can contain an attachment key. Keep it out of Debug,
-/// and wipe the owned buffer when the handler finishes, even on early returns.
+/// Authenticated plaintext owned by the receiver.
+///
+/// Borrow these bytes through [`crate::parse`] or, on the dedicated jobs
+/// listener, [`crate::parse_jobs`]. The resulting message can borrow fields
+/// from this packet. Carry the accompanying binding through deferred work.
+///
+/// A welcome can contain an attachment key. This type omits `Debug` and
+/// wipes its buffer on drop. A copy you make has its own lifetime.
 pub struct Packet(Zeroizing<Vec<u8>>);
 
 impl core::ops::Deref for Packet {
@@ -65,11 +92,16 @@ type Message = ([u8; 32], Packet);
 #[cfg(feature = "test-driver")]
 #[derive(Clone, Copy, Default)]
 pub enum TestAction {
+    /// Pass the message to the next layer.
     #[default]
     Pass,
+    /// Simulate loss after local transmission or before local delivery.
     Drop,
+    /// Pass this message, then initiate another handshake on the next tick.
     Rekey,
+    /// Lose this message and request the next handshake together.
     DropAndRekey,
+    /// Use another loopback source port on the next tick, keeping the keys.
     Roam,
 }
 
@@ -78,10 +110,91 @@ type Filter = dyn FnMut(bool, [u8; 32], &crate::Msg<'_>) -> TestAction + Send;
 
 /// A paired WireGuard transport with caller-supplied datagrams and time.
 ///
-/// Call `connect` once on the client, then drive `tick` and `receive`.
-/// Every emit callback gets a complete UDP payload and its destination.
-/// Return true only when the datagram has been accepted for transmission.
-/// The caller owns retries of application messages.
+/// Use this when your runtime owns the socket or has no operating system.
+/// With `std`, `Link` supplies the nonblocking Unix socket adapter.
+///
+/// 1. Construct one peer per end. Call [`connect`](Self::connect) on the client.
+/// 2. Call [`tick`](Self::tick) before traffic and on [`deadline`](Self::deadline)
+///    even if the line goes quiet. Keep the application's timers separately.
+/// 3. Pass entire datagrams to [`receive`](Self::receive). A handshake can
+///    produce an outgoing datagram without delivering any plaintext.
+/// 4. Carry the returned binding through processing. Supply it to
+///    [`transmit`](Self::transmit) when replying, including on every retry.
+///
+/// Each `emit` callback borrows a UDP payload for the duration of the call.
+/// Copy it if the device queues sends. Return `Ok(true)` when the local
+/// queue accepted the whole datagram. Only the application can tell when
+/// the other side has acknowledged an operation.
+///
+/// # A WireGuard round trip without a socket
+///
+/// Two vectors stand in for the network. This fixture uses the workspace's
+/// `sanstun` dependency (package `iq-sanstun`) to derive the public keys.
+/// Its inputs are public test values. For a real connection provision
+/// independent device keys, use fresh unpredictable seeds, and supply a
+/// clock that advances.
+///
+/// ```
+/// use core::net::SocketAddr;
+/// use sanstun::{PublicKey, StaticSecret};
+/// use shellguard_protocol::{Delivery, Msg, PORT, Peer, Timestamp, parse};
+/// use zeroize::Zeroizing;
+///
+/// let now = Timestamp::from_second(1_800_000_000)?;
+/// let laptop = SocketAddr::from(([192, 0, 2, 1], 30000));
+/// let host = SocketAddr::from(([192, 0, 2, 2], PORT));
+/// let fixture = |byte| Zeroizing::new([byte; 32]);
+/// let public = |byte| PublicKey::from(&StaticSecret::from(fixture(byte))).to_bytes();
+/// let mut client = Peer::new(Some(host), fixture(1), public(2), fixture(3), now)?;
+/// let mut server = Peer::new(None, fixture(2), public(1), fixture(4), now)?;
+///
+/// // Each callback below models a successful local send. The server
+/// // learns the return address from the authenticated initiation.
+/// let mut outbound = Vec::new();
+/// let mut inbound = Vec::new();
+/// client.connect(|bytes, dst| {
+///     assert_eq!(dst, host);
+///     outbound.extend_from_slice(bytes);
+///     Ok(true)
+/// })?;
+/// let message = server.receive(laptop, &outbound, |bytes, dst| {
+///     assert_eq!(dst, laptop);
+///     inbound.extend_from_slice(bytes);
+///     Ok(true)
+/// })?;
+/// assert!(message.is_none());
+/// assert_eq!((outbound.len(), inbound.len()), (148, 92));
+/// client.receive(host, &inbound, |_, _| Ok(true))?;
+/// client.tick(now, |_, _| Ok(true))?;
+///
+/// // A 20-byte ping becomes 60 bytes with the inner IPv6 header.
+/// // Padding takes it to 64. WireGuard adds 32 more bytes.
+/// outbound.clear();
+/// let id = [7; 16];
+/// let sent = client.transmit(&Msg::Ping(id), None, |bytes, _| {
+///     outbound.extend_from_slice(bytes);
+///     Ok(true)
+/// })?;
+/// assert_eq!(outbound.len(), 96);
+/// let (binding, packet) = server.receive(laptop, &outbound, |_, _| Ok(true))?.unwrap();
+/// assert_eq!(sent, Delivery::Sent(binding));
+/// assert!(matches!(parse(&packet), Some(Msg::Ping(n)) if n == id));
+///
+/// // Constrain the return trip to the handshake that carried the ping.
+/// inbound.clear();
+/// let reply = server.transmit(&Msg::Pong(id), Some(binding), |bytes, _| {
+///     inbound.extend_from_slice(bytes);
+///     Ok(true)
+/// })?;
+/// assert_eq!(reply, sent);
+/// let (channel, packet) = client.receive(host, &inbound, |_, _| Ok(true))?.unwrap();
+/// assert_eq!(channel, binding);
+/// assert!(matches!(parse(&packet), Some(Msg::Pong(n)) if n == id));
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+///
+/// Both sides agree about the channel. Opening a shell also takes a
+/// [signed login](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#login).
 pub struct Peer {
     #[cfg(feature = "test-driver")]
     driver: Option<(Box<Filter>, TestAction)>,
@@ -123,14 +236,24 @@ impl Peer {
         now: Timestamp,
         protocol: HandshakeProtocol,
     ) -> Result<Self> {
-        // A different dependency can enable additional sanstun features.
+        // Cargo combines features across users of sanstun. A different
+        // dependency may enable a larger handshake without increasing
+        // this crate's buffer. Check both directions before creating state.
         ensure!(
             protocol.initiation_size() <= MAX_DATAGRAM && protocol.response_size() <= MAX_DATAGRAM,
             "handshake exceeds this build's datagram limit"
         );
+
+        // Keep the device identity and source rate limiter on the
+        // interface. A tunnel below can expire and be recreated while
+        // the interface keeps its handshake replay state.
         let mut interface = Interface::new(seed, now)
             .with_static_private(secret.into())
             .with_rate_limit_sources(64);
+
+        // Pin the one remote key and configured handshake mode. Supplying
+        // the initial address also chooses the client role, which stays
+        // fixed even after a listener learns its peer's return address.
         let peer = PublicKey::from(peer);
         ensure!(peer != interface.static_public(), "peer key is our own key");
         let config = TunnelConfig::default().with_handshake_protocol(protocol);
@@ -146,7 +269,9 @@ impl Peer {
         })
     }
 
-    /// Start a handshake on the client.
+    /// Start a handshake on the client. A listener waits to learn the
+    /// client's address. The transport may defer a repeated initiation.
+    /// Use [`Self::tick`] to drive handshake retries.
     pub fn connect(
         &mut self,
         mut emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
@@ -179,7 +304,9 @@ impl Peer {
         }
         matches!(action, Drop | DropAndRekey)
     }
-    /// Earliest transport timeout. Application deadlines are independent.
+
+    /// Earliest transport timeout. Wake the event loop by this instant,
+    /// or earlier if a login, pending input, or screen pull is due.
     pub fn deadline(&self) -> Option<Timestamp> {
         self.tunnel.poll_timeout()
     }
@@ -191,8 +318,11 @@ impl Peer {
         now: Timestamp,
         mut emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
     ) -> Result<()> {
+        // A clock correction cannot undo a timeout. First let the tunnel
+        // advance its internal state, then drain every event now ready.
         self.now = self.now.max(now);
         self.tunnel.handle_timeout(self.now);
+
         while let Some(event) = self.tunnel.poll_event() {
             match event {
                 Event::SendHandshakeInitiation(packet) | Event::SendKeepalive(packet) => {
@@ -230,8 +360,14 @@ impl Peer {
             .map(|batch| batch.handshake_hash())
     }
 
-    /// Send one application message. Pass the binding of the
-    /// authenticated request or attachment for every constrained send.
+    /// Encode and send one application message.
+    ///
+    /// Use `None` to originate an unconstrained exchange such as a ping.
+    /// For a reply pass the binding returned by [`Self::receive`]. For
+    /// ongoing traffic use the attachment's approved binding. On
+    /// [`Delivery::BindingChanged`], pause the operation and follow the
+    /// login or handover rules. Removing the constraint would allow a
+    /// different channel to receive this message.
     pub fn transmit(
         &mut self,
         message: &Msg<'_>,
@@ -252,6 +388,9 @@ impl Peer {
             (1..=MAX_PAYLOAD).contains(&bytes.len()),
             "invalid shell packet size"
         );
+
+        // A known return address and usable traffic keys are separate
+        // prerequisites. Starting a handshake cannot deliver this message.
         let Some(endpoint) = self.endpoint else {
             return Ok(Delivery::Retry);
         };
@@ -263,24 +402,32 @@ impl Peer {
             }
             Err(error) => return Err(error.into()),
         };
-        let hash = batch.handshake_hash();
+
         // A delayed datagram may still authenticate with the previous keys.
         // Compare the actual sending batch before reserving a counter or
         // encrypting. Checking a returned hash after send would be too late.
+        let hash = batch.handshake_hash();
         if expected.is_some_and(|binding| binding != hash) {
             return Ok(Delivery::BindingChanged);
         }
+
+        // The length in this header counts the encoded message only.
+        // sanstun adds transport padding outside that length. MAX_PAYLOAD
+        // keeps this length within the IPv6 16-bit field.
         let mut inner = Zeroizing::new([0u8; HEADER + MAX_PAYLOAD]);
         let ip = &mut inner[..HEADER + bytes.len()];
         ip[..HEADER].copy_from_slice(&header(self.client, bytes.len() as u16));
         ip[HEADER..].copy_from_slice(bytes);
 
+        // Reserve one counter for this one packet. Retrying the operation
+        // will encrypt the application bytes again with a fresh counter.
         let mut buf = [0; MAX_DATA];
         let packet = batch
             .finish(NonZeroUsize::MIN)?
             .encrypt([(&*ip, buf.as_mut_slice())])
             .next()
             .context("missing transport packet")??;
+
         #[cfg(feature = "test-driver")]
         if self.discard(true, hash, bytes) {
             return Ok(Delivery::Sent(hash));
@@ -294,6 +441,11 @@ impl Peer {
 
     /// Handle one complete UDP datagram and any immediate handshake reply.
     /// Return the binding of the actual receive batch with its plaintext.
+    ///
+    /// `Ok(None)` is normal for handshakes, keepalives, and rejected
+    /// datagrams. Process the next datagram even when no message emerged.
+    /// A packet can still need application-level parsing and authorization
+    /// after the transport accepts it.
     pub fn receive(
         &mut self,
         src: SocketAddr,
@@ -305,6 +457,9 @@ impl Peer {
         if src.port() == 0 || packet.len() > MAX_DATAGRAM {
             return Ok(None);
         }
+
+        // The interface handles the outer packet type and cookie exchange.
+        // A cookie reply can be sent before learning a paired endpoint.
         let incoming = match self.interface.receive(src, packet, self.now) {
             Ok(Received::SendCookieReply(reply)) => {
                 emit(&reply, src)?;
@@ -313,6 +468,7 @@ impl Peer {
             Ok(Received::Message(message)) => message,
             Err(_) => return Ok(None),
         };
+
         let reply = match incoming {
             ReceivedMessage::HandshakeInitiation(init) => {
                 self.tunnel.handle_handshake_initiation(init, self.now)
@@ -328,9 +484,17 @@ impl Peer {
                 if packet.len() > MAX_DATA {
                     return Ok(None);
                 }
+
+                // Select keys from the received packet. During a rekey
+                // they can belong to an earlier handshake than the one
+                // selected for the next outbound packet.
                 let Ok(batch) = self.tunnel.begin_decapsulate(data, self.now) else {
                     return Ok(None);
                 };
+
+                // Decryption checks the authentication tag. Commit also
+                // applies replay checks before the peer can learn a route
+                // or release plaintext. Keep the accepted batch's hash.
                 let mut plain = Zeroizing::new([0; MAX_DATA]);
                 let decrypted = batch.finish().decrypt([(packet, plain.as_mut_slice())]);
                 let Ok(mut accepted) = self.tunnel.commit_decapsulate(decrypted, self.now) else {
@@ -339,7 +503,9 @@ impl Peer {
                 let Some(hash) = accepted.handshake_hash() else {
                     return Ok(None);
                 };
-                // This one-message batch passed both AEAD and replay checks.
+
+                // Even a keepalive can establish the new return address.
+                // Only data with our exact inner header reaches the codec.
                 self.endpoint = Some(src);
                 if let Some(Ok(Committed::Data { buffer, len })) = accepted.next()
                     && let Some(payload) = unpack(!self.client, &buffer[..len])
@@ -353,6 +519,9 @@ impl Peer {
                 return Ok(None);
             }
         };
+
+        // A successful handshake can update the route without delivering
+        // an application message. Send its immediate response to the source.
         if let Ok(reply) = reply {
             self.endpoint = Some(src);
             emit(&reply, src)?;
@@ -361,7 +530,12 @@ impl Peer {
     }
 }
 
-/// Nonblocking UDP adapter for the same transport used by embedded callers.
+/// Drive a [`Peer`] from a nonblocking UDP socket on Unix.
+///
+/// Call [`tick`](Self::tick) on every pass through the event loop, then
+/// [`recv`](Self::recv). Keep servicing local I/O and timers even when no
+/// message is ready. For a reply, pass the returned binding to
+/// [`Msg::send_on`]. The client and server own their application retries.
 #[cfg(feature = "std")]
 pub struct Link {
     socket: UdpSocket,
@@ -411,6 +585,9 @@ impl Link {
     }
 
     #[cfg(feature = "test-driver")]
+    /// Install the loopback test hook. It observes the application envelope
+    /// and the actual transport binding. Actions that change the transport
+    /// take effect on the next [`Self::tick`].
     pub fn test_filter(
         &mut self,
         f: impl FnMut(bool, [u8; 32], &crate::Msg<'_>) -> TestAction + Send + 'static,
@@ -420,11 +597,14 @@ impl Link {
 
     /// Drive retries, key rotation, and keepalives even during terminal silence.
     pub fn tick(&mut self) -> Result<()> {
-        // Advance by elapsed monotonic time across backward clock corrections.
-        // Wall time also advances through suspend on systems where Instant stops.
+        // Advance by at least the elapsed monotonic time even when UTC
+        // jumps backward. On systems where Instant stops during sleep,
+        // UTC can be farther ahead. Taking the maximum accounts for that
+        // interval once. Adding the two advances would count awake time twice.
         let clock = Instant::now();
         self.peer.now = (self.peer.now + clock.duration_since(self.clock)).max(Timestamp::now());
         self.clock = clock;
+
         #[cfg(feature = "test-driver")]
         if let Some((_, pending)) = self.peer.driver.as_mut() {
             match std::mem::take(pending) {
@@ -439,8 +619,10 @@ impl Link {
         self.peer.tick(self.peer.now, udp(&self.socket))
     }
 
-    /// Return the binding only if the OS accepted the encrypted datagram.
-    /// The caller owns all retransmissions and must resubmit plaintext.
+    /// Send already encoded bytes on the current channel without a binding
+    /// constraint. Use [`Msg::send_on`] for replies and attachment traffic.
+    /// The returned binding describes local transmission. On `None`, the
+    /// caller retains the message and decides when to resubmit it.
     pub fn send(&mut self, bytes: &[u8]) -> Result<Option<[u8; 32]>> {
         Ok(match self.send_for(bytes, None)? {
             Delivery::Sent(hash) => Some(hash),
@@ -448,10 +630,14 @@ impl Link {
         })
     }
 
+    /// Check a deferred decision against the current channel before taking
+    /// action. Check the binding again at send time via [`Msg::send_on`].
     pub fn can_reply_on(&mut self, binding: [u8; 32]) -> bool {
         self.peer.can_reply_on(binding)
     }
 
+    /// Observe the current sending channel for the client's continuity
+    /// check. See [`Peer::sending_binding`] for the effect on send timers.
     pub fn sending_binding(&mut self) -> Option<[u8; 32]> {
         self.peer.sending_binding()
     }
@@ -468,7 +654,12 @@ impl Link {
         self.peer.send_for(bytes, expected, udp(&self.socket))
     }
 
-    /// Drop invalid packets silently and bound work before returning to the PTY.
+    /// Read at most eight datagrams and deliver at most one plaintext.
+    ///
+    /// `None` can mean an empty socket, handshake traffic, a transient
+    /// error, or eight datagrams without an application message. Return
+    /// to the PTY and timers before polling again so a busy socket cannot
+    /// monopolize a pass through the event loop.
     pub fn recv(&mut self) -> Result<Option<Message>> {
         self.recv_with(UdpSocket::recv_from)
     }
@@ -526,8 +717,10 @@ fn transient(error: &io::Error) -> bool {
     )
 }
 
-/// RFC 8200 section 3. This private link accepts one fixed header per direction
-/// with experimental Next Header 253 (RFC 4727 section 3.3). Nothing enters a TUN.
+/// Construct the fixed inner [IPv6 header](https://www.rfc-editor.org/rfc/rfc8200#section-3).
+/// The application is the only payload, with [experimental Next Header
+/// 253](https://www.rfc-editor.org/rfc/rfc4727#section-3.3). These private
+/// addresses stay inside the two processes. Nothing enters a TUN device.
 fn header(from_client: bool, len: u16) -> [u8; HEADER] {
     let client = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
     let server = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
@@ -536,6 +729,10 @@ fn header(from_client: bool, len: u16) -> [u8; HEADER] {
     } else {
         (server, client)
     };
+
+    // IPv6 uses the high nibble of byte zero for the version. Traffic
+    // class and flow label stay zero. A hop limit of one describes this
+    // single inner link regardless of the route taken by the UDP packet.
     let mut ip = [0; HEADER];
     ip[0] = 6 << 4;
     ip[4..6].copy_from_slice(&len.to_be_bytes());
@@ -547,13 +744,18 @@ fn header(from_client: bool, len: u16) -> [u8; HEADER] {
 }
 
 fn unpack(from_client: bool, ip: &[u8]) -> Option<&[u8]> {
+    // Recover the payload length first. With direction and length fixed,
+    // every header byte is known. Rebuilding the expected header checks
+    // both addresses, protocol number, and flags in one comparison.
     let (head, body) = ip.split_first_chunk::<HEADER>()?;
     let len = u16::from_be_bytes([head[4], head[5]]);
     if head != &header(from_client, len) || !(1..=MAX_PAYLOAD).contains(&usize::from(len)) {
         return None;
     }
-    // IPv6 excludes WireGuard padding from its payload length. Accept only
-    // the precise zero padding that our sender adds to reach a 16-byte boundary.
+
+    // IPv6 excludes padding from the length. There is exactly one p in
+    // 0..16 for which HEADER + len + p is divisible by 16. Checking the
+    // range and alignment together rules out an extra full block of zeros.
     let (payload, padding) = body.split_at_checked(usize::from(len))?;
     (ip.len().is_multiple_of(16) && padding.len() < 16 && padding.iter().all(|&b| b == 0))
         .then_some(payload)

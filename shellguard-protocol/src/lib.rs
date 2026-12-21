@@ -32,10 +32,14 @@ use nix::unistd::{Uid, User};
 #[cfg(feature = "std")]
 use std::{env, path::PathBuf};
 
-/// Default UDP port on the server's internal interface.
+/// Default UDP port on the destination host. The Unix daemon listens on
+/// loopback unless explicitly configured with a different address.
 pub const PORT: u16 = 51821;
 
-/// The effective local account supplies the default principal on each side.
+/// Resolve the effective Unix account through the local user database.
+/// The client uses it as the default when the host has no `user@` prefix.
+/// The ordinary listener serves its own account. The server still checks
+/// that the user certificate explicitly names the requested principal.
 #[cfg(feature = "std")]
 pub fn account() -> Result<String> {
     Ok(User::from_uid(Uid::effective())?
@@ -44,6 +48,10 @@ pub fn account() -> Result<String> {
 }
 
 /// Resolve the key directory only for commands that use persistent keys.
+///
+/// Pass the directory already chosen by the CLI or environment. `None`
+/// selects `$HOME/.config/shellguard`. Resolution alone checks neither
+/// ownership nor permissions. [`keys`] checks the files when opening them.
 #[cfg(feature = "std")]
 pub fn config_dir(dir: Option<PathBuf>) -> Result<PathBuf> {
     match dir {

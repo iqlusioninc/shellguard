@@ -1,6 +1,17 @@
 //! The SSH login worker is independent of the handover worker. Each has
 //! at most one verification in flight. Neither worker can change the
 //! binding, extend a deadline, or operate a PTY.
+//!
+//! After rekey, the new transport can carry a challenge. The client
+//! answers it using the handover key from its original Welcome. Three
+//! different checks precede a move.
+//!
+//! 1. [`Handover::receive`] passes the current attachment and the proposed
+//!    destination to the portable verifier. It checks the client's MAC.
+//! 2. [`Handover::poll`] checks whether we can still send on that destination.
+//! 3. [The listener](crate::server::Sessions::commit_handover) matches the
+//!    live predecessor again and advances the epoch. Only then may
+//!    [`Handover::confirm`] issue the acknowledgment.
 
 use crate::reply::{ReplyPath, ServerLink};
 use anyhow::Result;
@@ -12,6 +23,8 @@ use std::{
     time::Instant,
 };
 
+/// A short borrow of the current attachment. The listener retains
+/// ownership and can revoke it while verification is in progress.
 pub struct Active<'a> {
     pub id: Id,
     pub binding: ReplyPath,
@@ -22,6 +35,8 @@ pub struct Active<'a> {
 pub type Commit = handover::Commit<ReplyPath>;
 type Verified = handover::Verified<ReplyPath>;
 
+/// One pending verification and the protocol state for challenge and
+/// acknowledgment retries, all timed from a common monotonic origin.
 pub struct Handover {
     origin: Instant,
     moves: handover::Handover<ReplyPath>,
@@ -55,6 +70,10 @@ impl Handover {
             binding.send(link, reply)?;
             return Ok(());
         }
+
+        // A challenge can be answered only for an existing attachment.
+        // An exact retry after a lost ACK can recover the earlier reply
+        // without advancing the epoch a second time.
         let Some(active) = active else { return Ok(()) };
         let predecessor = handover::Active {
             id: active.id,
@@ -87,6 +106,8 @@ impl Handover {
         Ok(())
     }
 
+    /// Return a proposed move. The listener may still reject it if the
+    /// original attachment changed while verification was in flight.
     pub fn poll(&mut self, link: &mut ServerLink) -> Option<Commit> {
         self.moves.expire(self.origin.elapsed());
         if !self.verifying.as_ref().is_some_and(JoinHandle::is_finished) {
@@ -98,6 +119,7 @@ impl Handover {
             .filter(|mv| mv.to.is_current(link))
     }
 
+    /// Record an already committed move and send the ACK on its successor.
     pub fn confirm(&mut self, link: &mut ServerLink, commit: Commit) -> Result<()> {
         let binding = commit.to;
         if let Some(msg) = self.moves.confirm(self.origin.elapsed(), commit) {

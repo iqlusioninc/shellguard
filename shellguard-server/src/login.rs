@@ -1,6 +1,64 @@
-//! One login exchange per peer. Bind each attempt to the authenticated
-//! receive path `B`. The host supplies entropy, verifies credentials, and
-//! applies admission policy. Only an attachment holds a welcome key.
+//! Turn a request into one admission decision, even when the reply gets lost.
+//!
+//! The transport has identified a paired device. The listener still needs
+//! to establish which user is asking for which operation on this connection.
+//! Keep one [`Login`] per peer. Use a binding type `B` whose equality tracks
+//! the authenticated handshake that carried a packet. A UDP address can
+//! change during that handshake or stay the same through several handshakes.
+//!
+//! # Follow one request
+//!
+//! 1. Call [`Login::expire`] before [`Login::receive`]. For a new hello,
+//!    [`Action::Challenge`] asks you to generate a fresh random nonce, send
+//!    [`Offer::message`], and register that same nonce with [`Login::issued`].
+//! 2. Answer [`Action::Send`] on the receiving binding. The client may need
+//!    several datagrams to carry its certificate and signature. Only the
+//!    packet filling the last gap produces [`Action::Verify`].
+//! 3. Have a verifier check the [signed login][spec]. Call [`Login::finish`]
+//!    even on error. If a [`Decision`] survives, recheck the reply path,
+//!    certificate interval, and local policy before applying the operation.
+//!    A listing needs user authorization too.
+//! 4. Call [`Login::record`] with fresh clock readings **before** sending its
+//!    return value. [`Action::Retry`] uses that result without launching
+//!    another shell. Only the live attachment holds the welcome key.
+//!
+//! # A lost challenge
+//!
+//! Here the first send succeeds locally, but the client never sees it.
+//! Use fixed stand-ins for the authenticated binding, attempt, and nonce
+//! to make the retransmission visible.
+//!
+//! ```
+//! use core::time::Duration;
+//! use shellguard_server::{
+//!     login::{Action, Login, Time},
+//!     protocol::{MAX_PAYLOAD, Msg, SessionRequest, parse},
+//! };
+//!
+//! let mut login = Login::default();
+//! let binding = [1_u8; 32];
+//! let attempt = [2; 16];
+//! let nonce = [3; 32];
+//! let mut now = Time { elapsed: Duration::ZERO, unix: Some(100) };
+//! let mut buf = [0; MAX_PAYLOAD];
+//! let bytes = Msg::Hello(attempt, 0, 0, SessionRequest::List)
+//!     .encode(&mut buf).unwrap();
+//!
+//! login.expire(now, None);
+//! let action = login.receive(now, binding, (bytes, parse(bytes).unwrap()));
+//! let Some(Action::Challenge(offer)) = action else { panic!("expected offer") };
+//!
+//! // Simulate the host sending offer.message(nonce) on this binding.
+//! login.issued(offer, nonce, now.elapsed);
+//!
+//! now.elapsed = Duration::from_millis(180);
+//! login.expire(now, None);
+//! let retry = login.receive(now, binding, (bytes, parse(bytes).unwrap()));
+//! assert!(matches!(retry, Some(Action::Send(Msg::Challenge(id, n)))
+//!     if id == attempt && n == nonce));
+//! ```
+//!
+//! [spec]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#signed-message
 
 use crate::jobs::StatusReceipt;
 use alloc::vec::Vec;
@@ -68,11 +126,18 @@ struct Challenge<B> {
 /// Verify the proof against precisely this binding, nonce, and request
 /// for the local account.
 pub struct Proof<B> {
+    /// Correlates the decision with the requesting client.
     pub attempt: Id,
+    /// Authenticated receive path. Use its handshake hash in the signed message.
     pub binding: B,
+    /// Fresh challenge sent by the listener.
     pub nonce: Hash,
+    /// Columns and rows from the hello. Like the attempt ID, these belong
+    /// to the challenge state and are outside the signed message.
     pub size: (u16, u16),
+    /// Operation to encode canonically when checking the signature.
     pub request: SessionRequest,
+    /// Complete binary proof, including the certificate and SSHSIG.
     pub bytes: Vec<u8>,
 }
 
@@ -116,6 +181,9 @@ struct Completion<B> {
 
 impl<B> Completion<B> {
     fn live(&self, now: Time) -> bool {
+        // The retry window limits how long we remember the outcome. A
+        // certificate may expire sooner. Only a denial discloses nothing
+        // that requires a still-valid grant.
         now.elapsed.saturating_sub(self.at) < LOGIN
             && (self.reply == Admission::Reply(LoginReply::Denied)
                 || self
@@ -127,6 +195,10 @@ impl<B> Completion<B> {
 
 /// A bounded challenge, one verification, and three independent receipts.
 /// A denial or listing cannot evict an unconfirmed welcome.
+///
+/// The 15 seconds to **verify** start when the challenge is issued. The
+/// 15 seconds to **retry** start when the decision is recorded. A duplicate
+/// extends neither interval. Use elapsed time from the same origin for both.
 pub struct Login<B> {
     pending: Option<Challenge<B>>,
     verifying: Option<(Duration, Decision<B>)>,
@@ -153,6 +225,8 @@ impl<B> Default for Login<B> {
 impl<B: Copy + Eq> Login<B> {
     /// Retire state on timeout and after every change to the attachment,
     /// including confirmation or teardown earlier in the same packet batch.
+    /// Pass the current unconfirmed attachment ID, or `None` after its first
+    /// accepted session record, a handover, or retirement.
     pub fn expire(&mut self, now: Time, unconfirmed: Option<Id>) {
         if self
             .pending
@@ -183,6 +257,10 @@ impl<B: Copy + Eq> Login<B> {
 
     /// Pass the exact bounded application datagram alongside its parsed
     /// message. Call [Self::expire] first with the current attachment.
+    /// Parse the same bytes with [`crate::protocol::parse`] or, on an
+    /// experimental jobs listener, [`crate::protocol::parse_jobs`]. Re-encoding a
+    /// decoded message can lose the exact byte representation used for retry.
+    /// A return value of `None` requires no response.
     pub fn receive(
         &mut self,
         now: Time,
@@ -197,6 +275,10 @@ impl<B: Copy + Eq> Login<B> {
             _ => return None,
         };
         let exchange = Exchange { attempt, binding };
+
+        // Look up completed exchanges before testing verifier availability.
+        // A retry can recover a lost decision while another proof is being
+        // checked. Reusing the attempt with different bytes gets no reply.
         if let Some(c) = self
             .welcome
             .iter()
@@ -212,6 +294,8 @@ impl<B: Copy + Eq> Login<B> {
         }
 
         if let Msg::Hello(_, cols, rows, request) = msg {
+            // Only attaching a viewer needs a terminal size here. A jobs
+            // shell submission carries dimensions inside its signed plan.
             let size = (cols, rows);
             let valid = match request {
                 SessionRequest::New(_)
@@ -227,6 +311,7 @@ impl<B: Copy + Eq> Login<B> {
                 size,
                 request,
             };
+
             // A retransmission preserves the nonce, selection, proof, and
             // original deadline. A different binding needs a fresh attempt.
             if let Some(c) = &self.pending
@@ -248,6 +333,11 @@ impl<B: Copy + Eq> Login<B> {
             Progress::Ack(mask) => return Some(Action::Send(Msg::ProofAck(attempt, mask))),
             Progress::Complete(bytes) => bytes.to_vec(),
         };
+
+        // With reordering, part zero could have arrived last. Keep just
+        // this completing datagram as the retry key and hand the whole
+        // proof to the verifier. Wait at least 100 ms before admitting
+        // a fresh challenge, even if a worker rejects a proof immediately.
         let c = self.pending.take()?;
         self.next_check = now.elapsed.saturating_add(VERIFY_INTERVAL);
         self.verifying = Some((
@@ -273,6 +363,8 @@ impl<B: Copy + Eq> Login<B> {
 
     /// Release the verifier slot. Recheck the sending binding and certificate
     /// before acting on a result. Drop the decision on a dispatch failure.
+    /// A returned decision says the deadline held. The caller still needs
+    /// the verifier's independent verdict. Discard late results.
     pub fn finish(&mut self, now: Duration) -> Option<Decision<B>> {
         let (issued, decision) = self.verifying.take()?;
         (now.saturating_sub(issued) < LOGIN).then_some(decision)
@@ -280,6 +372,11 @@ impl<B: Copy + Eq> Login<B> {
 
     /// Cache before sending. If launch crossed a certificate boundary, the
     /// job may exist, but the welcome must never be sent or recovered.
+    ///
+    /// Send the **returned** admission, which can differ from `reply`.
+    /// Supply the verified certificate's half-open Unix interval in seconds.
+    /// Resolve [`Admission::Welcome`] against the original live attachment and
+    /// [`Admission::Status`] with [`crate::jobs::Window::resolve_status`].
     pub fn record(
         &mut self,
         now: Time,
@@ -297,6 +394,7 @@ impl<B: Copy + Eq> Login<B> {
             | (_, Admission::Reply(LoginReply::Jobs(Reply::Summary(..)))) => denied,
             _ => reply,
         };
+
         let receipt = Completion {
             decision,
             reply,
@@ -310,6 +408,9 @@ impl<B: Copy + Eq> Login<B> {
                 Admission::Reply(LoginReply::Unavailable)
             };
         }
+
+        // One slot per kind keeps a reader query independent of the
+        // owner's decision, and a listing independent of a lost welcome.
         if receipt.decision.status.is_some() {
             self.status = Some(receipt);
         } else if matches!(reply, Admission::Welcome(..)) {

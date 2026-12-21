@@ -1,9 +1,52 @@
-//! Replicate the current terminal image, independent of the PTY byte stream.
+//! Catch up with a running terminal after missing many repaints.
 //!
-//! As in Winstein and Balakrishnan, Mosh (USENIX ATC 2012, section 2.3), the
-//! sender can skip every intermediate image. A pull names an acknowledged
-//! image and optionally a transfer in progress. Only these two images survive.
-//! A fresh pull after a stall samples the PTY again, discarding obsolete work.
+//! Suppose your laptop sleeps while a build prints a million lines.
+//! The server has fed those bytes into a terminal emulator. When you
+//! return, one image can show the final prompt. Replaying the intervening
+//! lines would delay that prompt. If every line matters, capture the
+//! output with a [pipe](crate::pipe).
+//!
+//! This distinction comes from Winstein and Balakrishnan's
+//! [Mosh paper, section 2](https://mosh.org/mosh-paper.pdf#page=2).
+//! ShellGuard implements its own pull protocol. [`Viewer`] tells [`Screens`]
+//! which complete image it has. The server can then send just the changed
+//! middle of a new image, or the entire image if it lacks a matching base.
+//!
+//! # Watch one digit change
+//!
+//! These short byte strings stand in for complete encoded repaints. Here
+//! we pass chunks directly between endpoints. Over the network, carry
+//! the request in [`Msg::Pull`](crate::Msg::Pull) and each chunk in
+//! [`Msg::Frame`](crate::Msg::Frame) on the authorized attachment.
+//!
+//! ```
+//! use core::time::Duration;
+//! use shellguard_protocol::display::{Screens, Viewer};
+//!
+//! let mut server = Screens::default();
+//! let mut viewer = Viewer::default();
+//! let now = Duration::ZERO;
+//!
+//! // The first pull supplies a base image for the next update.
+//! server.reply(viewer.request_at(now), || Ok(b"build 8/9".to_vec()), |part| {
+//!     assert_eq!(part.base, 0);
+//!     assert_eq!(viewer.accept_at(part, now), Some(&b"build 8/9"[..]));
+//!     Ok(())
+//! })?;
+//!
+//! // Keep "build " and "/9". Only the digit between them travels.
+//! server.reply(viewer.request_at(now), || Ok(b"build 9/9".to_vec()), |part| {
+//!     assert_eq!((part.prefix, part.suffix), (6, 2));
+//!     assert_eq!(part.bytes, b"9");
+//!     assert_eq!(viewer.accept_at(part, now), Some(&b"build 9/9"[..]));
+//!     Ok(())
+//! })?;
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+//!
+//! Real chunks can end halfway through a UTF-8 character or terminal
+//! control. Validate the [repaint format](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#repaint-format)
+//! on the **whole** assembled image before writing any bytes to the terminal.
 
 use crate::protocol::{Chunk, Request};
 use alloc::vec::Vec;
@@ -24,6 +67,9 @@ struct Image {
     bytes: Vec<u8>,
 }
 
+/// Server-side image history for one viewer. Keep the last acknowledged
+/// base and one candidate update. Reset both ends after handover so the
+/// first pull on the new binding requests a full image.
 #[derive(Default)]
 pub struct Screens {
     base: Image,
@@ -32,7 +78,17 @@ pub struct Screens {
 }
 
 impl Screens {
-    /// Returns true once the receiver already has the current screen.
+    /// Answer one pull. `capture` samples the current encoded repaint when
+    /// needed. `emit` receives up to eight chunks of at most 960 bytes each.
+    ///
+    /// `Ok(true)` means the viewer already has the current image. Send
+    /// [`Msg::Current`](crate::Msg::Current) for a running shell. `Ok(false)`
+    /// covers both a chunk transfer and an ignored stale or invalid pull.
+    ///
+    /// # Errors
+    ///
+    /// Propagates either callback's error and rejects captured images
+    /// larger than 2 MiB.
     pub fn reply(
         &mut self,
         req: Request,
@@ -43,6 +99,9 @@ impl Screens {
         if req.seen < self.base.id || req.seen > self.serial {
             return Ok(false);
         }
+
+        // Receiving a pull that names the last transfer as complete is
+        // its acknowledgment. Only now can we reuse its unchanged bytes.
         if req.seen != 0 && req.seen == self.latest.id {
             self.base = core::mem::take(&mut self.latest);
         }
@@ -55,10 +114,14 @@ impl Screens {
         if req.partial == 0 || self.latest.id == 0 {
             let bytes = capture()?;
             ensure!(bytes.len() <= MAX_SCREEN, "screen too large");
+
+            // Equality helps only if both ends have this base. A viewer
+            // with a different image still needs the bytes.
             if self.base.id != 0 && req.seen == self.base.id && self.base.bytes == bytes {
                 self.latest = Image::default();
                 return Ok(true);
             }
+
             self.serial += 1;
             self.latest = Image {
                 id: self.serial,
@@ -76,6 +139,10 @@ impl Screens {
         } else {
             (0, 0)
         };
+
+        // For a new image of N bytes, transmit N - prefix - suffix bytes.
+        // The wire offset counts from the beginning of that middle, so
+        // a replacement transfer must always restart at zero.
         let base = if prefix + suffix == 0 {
             0
         } else {
@@ -86,6 +153,9 @@ impl Screens {
         if offset > delta.len() {
             return Ok(false);
         }
+
+        // A pure deletion has an empty middle. Emit one chunk even then
+        // so the viewer learns which ends to keep and the new image ID.
         for _ in 0..BURST {
             let end = (offset + PIECE).min(delta.len());
             emit(Chunk {
@@ -108,6 +178,7 @@ impl Screens {
 
 fn common_ends(old: &[u8], new: &[u8]) -> (usize, usize) {
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+
     // Exclude the prefix first. Otherwise repeated characters could cause
     // the prefix and suffix to overlap after an insertion or deletion.
     let suffix = old[prefix..]
@@ -128,6 +199,9 @@ struct Partial {
     progress: Duration,
 }
 
+/// Client-side reconstruction for one attachment. Keep the displayed
+/// bytes intact while the next image is incomplete. Call [`Self::request_at`]
+/// to report progress even when a frame goes missing.
 #[derive(Default)]
 pub struct Viewer {
     #[cfg(feature = "std")]
@@ -138,13 +212,15 @@ pub struct Viewer {
 }
 
 impl Viewer {
-    /// Use the same clock interface for the lifetime of the viewer.
+    /// Apply [`Self::request_at`] with the host clock. Use the same clock
+    /// interface for the lifetime of the viewer.
     #[cfg(feature = "std")]
     pub fn request(&mut self, now: Instant) -> Request {
         let elapsed = now.saturating_duration_since(*self.origin.get_or_insert(now));
         self.request_at(elapsed)
     }
 
+    /// Apply [`Self::accept_at`] using the same `Instant` clock as [`Self::request`].
     #[cfg(feature = "std")]
     pub fn accept(&mut self, part: Chunk<'_>, now: Instant) -> Option<&[u8]> {
         let elapsed = now.saturating_duration_since(*self.origin.get_or_insert(now));
@@ -152,17 +228,24 @@ impl Viewer {
     }
 
     /// Request the next image or fragment using a monotonic time since a
-    /// common origin shared with `accept_at`.
+    /// common origin shared with [`Self::accept_at`]. After more than
+    /// 800 ms without progress, keep the complete base and ask for a new
+    /// snapshot so a stalled transfer cannot hold up later updates.
     pub fn request_at(&mut self, now: Duration) -> Request {
         let mut req = Request {
             seen: self.shown.id,
             ..Request::default()
         };
+
         if let Some(p) = &self.partial {
             if now.saturating_sub(p.progress) > Duration::from_millis(800) {
+                // Remember the discarded ID so even a late first chunk
+                // cannot restart an image we deliberately abandoned.
                 self.abandoned = p.image.id;
                 self.partial = None;
             } else {
+                // The local bytes include a copied prefix. The sender
+                // needs just the number of middle bytes already received.
                 req.partial = p.image.id;
                 req.offset = p.image.bytes.len() as u32 - p.prefix;
             }
@@ -172,7 +255,12 @@ impl Viewer {
 
     /// Return only a completely assembled image. Reordered chunks can be
     /// recovered by pulling from the first missing byte on the next turn.
+    /// `None` also covers a rejected chunk. The caller still has to check
+    /// that the complete image uses only allowed terminal controls.
     pub fn accept_at(&mut self, part: Chunk<'_>, now: Duration) -> Option<&[u8]> {
+        // Check both the source and destination sizes before slicing.
+        // The copied ends must fit the old image without overlap. Adding
+        // the new middle must fit the screen budget without wrapping.
         if part.id <= self.shown.id.max(self.abandoned)
             || (part.base != 0 && part.base != self.shown.id)
             || (part.base == 0 && (part.prefix != 0 || part.suffix != 0))
@@ -187,6 +275,9 @@ impl Viewer {
         {
             return None;
         }
+
+        // Only an initial chunk can replace the partial transfer. Seed
+        // its buffer with the old prefix and freeze the splice parameters.
         if part.offset == 0 && self.partial.as_ref().is_none_or(|p| p.image.id < part.id) {
             self.partial = Some(Partial {
                 image: Image {
@@ -200,6 +291,9 @@ impl Viewer {
                 progress: now,
             });
         }
+
+        // All parts must describe that same splice. Contiguity means the
+        // next wire offset plus the copied prefix equals the buffer length.
         let p = self.partial.as_mut()?;
         if p.image.id != part.id
             || p.length != part.length
@@ -210,11 +304,15 @@ impl Viewer {
         {
             return None;
         }
+
         p.image.bytes.extend_from_slice(part.bytes);
         p.progress = now;
         if p.image.bytes.len() != (p.prefix + p.length) as usize {
             return None;
         }
+
+        // All middle bytes have arrived. Copy the remaining suffix before
+        // replacing the base, which the next pull will acknowledge.
         let mut ready = self.partial.take()?.image;
         let start = self.shown.bytes.len() - part.suffix as usize;
         ready.bytes.extend_from_slice(&self.shown.bytes[start..]);

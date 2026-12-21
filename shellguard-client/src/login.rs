@@ -1,5 +1,23 @@
-//! One request, from the first hello through proof delivery and admission.
-//! Drop the attempt and signer on admission or error.
+//! Ask the server for one operation on a paired device channel.
+//!
+//! A WireGuard handshake identifies a peer device. The server still needs
+//! to know which user is asking for which operation. Even a listing of
+//! detached shells goes through this exchange.
+//!
+//! 1. [Send a hello](Login::transmit) with a fresh attempt ID, request,
+//!    and dimensions. The transport may still be establishing a channel.
+//! 2. [Accept the challenge](Login::accept). Have the user's signer bind
+//!    the request and certificate to the server's nonce and the handshake
+//!    that delivered it. See [the signed fields](crate::protocol::proof::message).
+//! 3. Keep calling `transmit`. It reuses the signature and sends any
+//!    missing pieces until `accept` returns an [admission](Admission) or
+//!    the exchange fails. Drop the attempt and release the signer.
+//!
+//! A timeout means the client lacks a decision. A server that started a
+//! shell could have lost the reply. Check with a fresh signed listing
+//! before deciding whether to resume. For a command, distinguish a lost
+//! reservation reply from a lost acknowledgment after sending arguments.
+//! See [lost login replies](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#lost-login-replies).
 
 use crate::RETRY;
 use alloc::vec::Vec;
@@ -13,21 +31,39 @@ use shellguard_protocol::{
 };
 use zeroize::Zeroizing;
 
+/// Total time allowed for the exchange, including retries. The experimental
+/// job uploader measures a separate interval of this length after staging.
 pub const LOGIN_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Only an attachment receives a key for later handovers.
+/// The server's decision for this login. Inspect the variant before acting.
+///
+/// Only an attachment receives a key for later [handover](crate::continuity).
+/// Keep it in memory for this attachment's lifetime. A subsequent resume
+/// of the same shell gets its own ID and key.
 pub enum Admission {
+    /// A shell viewer or a command stream. For `Exec`, the server has
+    /// reserved the job. Send the argument prefix with [`crate::pipe::Streams`]
+    /// before expecting the program to run.
     Attached {
+        /// Authorized WireGuard handshake at epoch zero.
         binding: Hash,
+        /// Fresh attachment ID for [`Scope`](crate::protocol::Scope).
         session: Id,
+        /// Shell slot, or zero for a command.
         number: u8,
+        /// Authenticates moves of this attachment to subsequent handshakes.
         key: HandoverKey,
     },
-    /// A staging upload can only continue on this verified login binding.
+    /// Experimental job decision. Check the reply against the requested
+    /// operation before using its fields.
     Jobs {
+        /// A [staging upload](crate::jobs::Upload) must stay on this binding.
         binding: Hash,
+        /// Job result, including a possible refusal or uncertain outcome.
         reply: Reply,
     },
+    /// A shell listing, ambiguous resume, denial, or other decision
+    /// that leaves this client without an attachment.
     Reply(LoginReply),
 }
 
@@ -57,7 +93,10 @@ pub struct Login {
 }
 
 impl Login {
-    /// Use fresh random bytes for each attempt. Only shells have a terminal size.
+    /// Use a fresh random attempt ID and a monotonic clock reading.
+    ///
+    /// Pass `(columns, rows)` for a new shell, resume, or job attachment.
+    /// All other requests require `(0, 0)`. An invalid size fails locally.
     pub fn new(
         attempt: Id,
         size: (u16, u16),
@@ -88,8 +127,9 @@ impl Login {
     }
 
     /// After polling the transport and before accepting a packet, abandon
-    /// a read-only exchange that crossed a rekey. Keep the original deadline
-    /// and selector. Discard the old proof and require a fresh challenge.
+    /// a read-only job query that crossed a rekey. Only `Lookup`, `Inspect`,
+    /// and `Status` may restart once. Keep the original deadline and selector.
+    /// Discard the old proof and require a fresh challenge.
     pub fn refresh_query(
         &mut self,
         current: impl FnOnce() -> Option<Hash>,
@@ -100,6 +140,9 @@ impl Login {
         {
             let attempt = fresh()?;
             ensure!(attempt != self.attempt, "repeated login attempt ID");
+
+            // The original start time is already in the past. Scheduling
+            // the hello there makes it due now without resetting the budget.
             self.attempt = attempt;
             self.proof = None;
             self.next = self.start;
@@ -148,6 +191,10 @@ impl Login {
     /// current sending binding again before accepting a welcome. The signer
     /// returns the complete binary certificate and SSHSIG proof for this
     /// binding, nonce, and request, using the locally selected account.
+    ///
+    /// `Ok(None)` means keep driving the exchange. An acknowledgment of
+    /// proof fragments says only which bytes arrived. Wait for `Ok(Some(_))`
+    /// and check the [decision](Admission) before starting application I/O.
     pub fn accept(
         &mut self,
         now: Duration,
@@ -157,6 +204,10 @@ impl Login {
         sign: impl FnOnce(&Hash, &Hash, SessionRequest) -> Result<Vec<u8>>,
     ) -> Result<Option<Admission>> {
         self.check_time(now)?;
+
+        // Freeze the first matching challenge and its exact proof. Even
+        // for the same message, a randomized signer could otherwise give
+        // different bytes for two fragments of the same assembly.
         let Some(proof) = &mut self.proof else {
             if let Msg::Challenge(id, nonce) = message
                 && id == self.attempt
@@ -175,12 +226,18 @@ impl Login {
             }
             return Ok(None);
         };
+
+        // Replies on another handshake cannot advance this proof, even
+        // when both handshakes are for the same paired device.
         if proof.binding != received {
             return Ok(None);
         }
+
         match message {
             Msg::ProofAck(id, mask) if id == self.attempt => {
-                // ACKs may arrive in any order. Never forget a received piece.
+                // Bit i acknowledges the 1 KiB piece starting at 1024*i.
+                // Masks 0b100 and 0b001 combine to 0b101 in either order,
+                // so only piece 1 of a three-piece proof needs another send.
                 proof.acked |= mask;
             }
             Msg::Welcome(id, session, number, secret)
@@ -194,11 +251,15 @@ impl Login {
                             | SessionRequest::Jobs(Request::Attach(_) | Request::Recover(..))
                     ) =>
             {
+                // A receive can itself change the sending handshake.
+                // Confirm that the new attachment can still use this
+                // channel and that its slot matches the requested I/O.
                 ensure!(current() == Some(received), self.changed());
                 ensure!(
                     self.command() == (number == 0),
                     "unexpected attachment type"
                 );
+
                 let key = HandoverKey::from_welcome(secret)?;
                 return Ok(Some(Admission::Attached {
                     binding: received,
@@ -210,6 +271,10 @@ impl Login {
             Msg::Login(id, reply) if id == self.attempt => {
                 if matches!(self.request, SessionRequest::Jobs(_)) {
                     ensure!(current() == Some(received), self.changed());
+
+                    // A restricted reader gets just its selected job's
+                    // summary or a denial. Keep that response distinct
+                    // from the owner's more detailed inspection results.
                     if let SessionRequest::Jobs(Request::Status(job)) = self.request {
                         match reply {
                             LoginReply::Denied => (),
@@ -219,6 +284,7 @@ impl Login {
                     } else if matches!(reply, LoginReply::Jobs(Reply::Summary(..))) {
                         return Ok(None);
                     }
+
                     if let LoginReply::Jobs(reply) = reply {
                         return Ok(Some(Admission::Jobs {
                             binding: received,
@@ -247,15 +313,20 @@ impl Login {
         if now < self.next {
             return Ok(());
         }
+
+        // The server sends the decision in place of a final bitmap.
+        // If that reply went missing, repeating the part that closed the
+        // last gap can recover the cached decision on this handshake.
         if let Some(proof) = &self.proof {
             for part in proof::missing(self.attempt, &proof.bytes, proof.acked) {
-                // A lost welcome may already have created a shell.
                 ensure!(
                     send(Some(proof.binding), part)? != Delivery::BindingChanged,
                     self.changed()
                 );
             }
         } else {
+            // No proof yet. Remember the actual first send for queries
+            // eligible to restart if another handshake supersedes it.
             let hello = Msg::Hello(self.attempt, self.size.0, self.size.1, self.request);
             let Delivery::Sent(binding) = send(None, hello)? else {
                 return Ok(());
@@ -264,6 +335,7 @@ impl Login {
                 self.query_retry = QueryRetry::Sent(binding);
             }
         }
+
         self.next = now.saturating_add(RETRY);
         Ok(())
     }

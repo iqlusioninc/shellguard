@@ -1,5 +1,22 @@
-//! One bounded, pipelined upload of a staged command. Only a separate
-//! signed start can launch the job. No EOF, stdin or attachment state here.
+//! Stage the arguments of an experimental job before authorizing execution.
+//!
+//! With [`Exec`](crate::protocol::SessionRequest::Exec), sending the last
+//! argument can start the command. Choose staging when the caller needs
+//! a separate decision about when to run it. See [job operations](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#experimental-job-operations).
+//!
+//! 1. Reserve a job and inspect its generation. Sign a `Stage` request
+//!    for that job, generation, argument length, and digest through
+//!    [`Login`](crate::login::Login).
+//! 2. Check the [upload reply](crate::protocol::jobs::Reply::Upload)
+//!    and create an [`Upload`] with the exact argument bytes. Keep the
+//!    original login binding and upload ID for this whole transfer.
+//! 3. Call [`Upload::transmit`] each turn and [`Upload::accept`] for
+//!    arrivals. A final acknowledgment means the arguments are staged.
+//!    Inspect the ready value and sign a separate `Start` to dispatch.
+//!
+//! A timeout or rekey can hide the final acknowledgment. Inspect the
+//! same job with a new login to find out whether the server has the
+//! complete plan or which generation to use for another upload.
 
 use crate::login::LOGIN_TIMEOUT;
 use alloc::vec::Vec;
@@ -13,7 +30,7 @@ use zeroize::Zeroizing;
 const FLIGHT: usize = 4 * MAX_INPUT;
 const RETRY: Duration = Duration::from_millis(750);
 
-/// Keep the login binding, server-issued upload ID and exact bytes through
+/// Keep the login binding, server-issued upload ID, and exact bytes through
 /// retransmission. A fresh upload must use a new authenticated exchange.
 pub struct Upload {
     job: JobRef,
@@ -27,8 +44,10 @@ pub struct Upload {
 }
 
 impl Upload {
-    /// Pass a checked Stage login result and elapsed time since that result
-    /// to the upload driver. A binding change ends the upload.
+    /// Check that the stage reply names the reserved job and advances its
+    /// generation by exactly one before passing the returned upload ID here.
+    /// The constructor checks the byte length. The server checks the signed
+    /// digest against the assembled bytes.
     pub fn new(job: JobRef, id: Id, binding: Hash, argv: Zeroizing<Vec<u8>>) -> Result<Self> {
         ensure!(
             (2..=MAX_ARGS).contains(&argv.len()),
@@ -48,6 +67,8 @@ impl Upload {
 
     /// Offer at most one part per turn and four outstanding parts.
     /// The caller must check the supplied binding at encryption.
+    /// Pass elapsed time since the stage reply to both transmit and accept.
+    /// Retries share the original 15-second upload budget.
     pub fn transmit(
         &mut self,
         elapsed: Duration,
@@ -57,10 +78,18 @@ impl Upload {
             elapsed < LOGIN_TIMEOUT,
             "staging timed out, inspect the reservation"
         );
+
+        // The receiver appends contiguous bytes only. After a stall,
+        // repeat from the first gap. Preserve the highest offset sent
+        // so that a late ACK can still acknowledge the original flight.
         if self.retry.is_some_and(|when| elapsed >= when) {
             self.next = self.acked;
             self.retry = None;
         }
+
+        // next - acked counts outstanding bytes in this pass. Full
+        // 960-byte parts make four slots span 3840 bytes. Only the
+        // final part can be shorter.
         if self.next == self.argv.len() || self.next - self.acked >= FLIGHT {
             return Ok(());
         }
@@ -71,8 +100,11 @@ impl Upload {
             self.next as u32,
             &self.argv[self.next..end],
         );
+
         match send(self.binding, part)? {
             Delivery::Sent(binding) if binding == self.binding => {
+                // Start timing the oldest unacknowledged part. Sending
+                // later parts cannot postpone repair of the first gap.
                 self.next = end;
                 self.sent = self.sent.max(end);
                 self.retry.get_or_insert(elapsed + RETRY);
@@ -83,9 +115,10 @@ impl Upload {
         Ok(())
     }
 
-    /// Acknowledgements are cumulative because the receiver accepts only
+    /// Acknowledgments are cumulative because the receiver accepts only
     /// a contiguous prefix. A late ACK may cover a retransmission in progress,
     /// but can never extend beyond a part actually sent on this binding.
+    /// Returns true once the server acknowledges the complete argument vector.
     pub fn accept(
         &mut self,
         elapsed: Duration,
@@ -101,21 +134,30 @@ impl Upload {
             current == Some(self.binding),
             "staging binding changed, inspect the reservation"
         );
+
+        // Another Stage can replace a partial upload for the same job.
+        // Require both IDs and the handshake of this particular upload.
         if received == self.binding
             && let Msg::JobAck(job, id, offset) = msg
             && job == self.job
             && id == self.id
         {
+            // An ACK of 1920 releases the first two full parts. An ACK
+            // of 1900 is only possible if that was the final length.
             let end = offset as usize;
             if end > self.acked
                 && end <= self.sent
                 && (end == self.argv.len() || end.is_multiple_of(MAX_INPUT))
             {
+                // After a timeout, a delayed ACK can pass the new send
+                // cursor. Skip bytes it just confirmed and keep a timer
+                // only if earlier sends still await confirmation.
                 self.acked = end;
                 self.next = self.next.max(end);
                 self.retry = (end < self.sent).then_some(elapsed + RETRY);
             }
         }
+
         Ok(self.acked == self.argv.len())
     }
 }
