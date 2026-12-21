@@ -17,26 +17,36 @@ documentation at the repository root:
   delegation/sandbox specifications for generalizing ShellGuard beyond
   single-user PTYs and pipes.
 
-## Overview: Goals and Strategy
+## The Core Problem and Strategy
 
-**Goals**
-- Evolve ShellGuard from a single-user roaming shell and command prototype into
-  a verifiable remote execution and presentation substrate serving both
-  GPU-accelerated human surfaces and autonomous distributed agent fleets.
-- Preserve V0.1's core guarantees across that expansion: per-batch channel
-  binding, explicit non-ambient authorization, independent job and attachment
-  lifetimes, and strict distrust of remote output.
+**The Core Problem**
 
-**Strategy**
-- Keep shipped V0.1 (`0x05`) untouched with zero negotiation or silent
-  downgrade, separating V0.2 (`0x06`) cleanly across three decoupled pillars:
-  architecture (RFC 0001), wire kernel (RFC 0002), and delegation/isolation
-  (RFC 0003).
-- Reuse proven building blocks (`iq-sanstun` WireGuard, the seven allowed
-  classical and post-quantum SSH algorithms, and `sgd privsep` with its
-  out-of-tree `Slot Monitor`) rather than inventing parallel stacks.
-- Model-check state transitions in the executable authorization model before
-  writing V0.2 wire code.
+Remote computing currently forces an artificial split between two workflows:
+
+1. **Human remote UI** is trapped between 1970s character streams (PTYs) and
+   pixel/GPU forwarders (VNC, RDP, Waypipe) that abandon roaming, per-batch
+   channel binding, and strict distrust of remote output.
+2. **Autonomous distributed compute** is bolted onto static SSH keys, agent
+   forwarding, and bearer-token RPCs — brittle across disconnects, dangerous
+   under prompt injection, and opaque to human oversight.
+
+Both fail for the same reason: **there is no zero-trust, roaming, lease-bound
+session substrate that separates *transport*, *authorization*, *isolated
+compute*, and *client presentation*.**
+
+**How These Three RFCs Flow From That Problem**
+
+Rather than patching V0.1 (`0x05`) piecemeal or building parallel stacks, V0.2
+(`0x06`) reuses ShellGuard's proven core (`iq-sanstun` WireGuard, per-batch
+Noise binding, the seven allowed classical/post-quantum SSH algorithms, and
+`sgd privsep`) and resolves the three distinct problems that appear once you
+generalize past single-user PTYs:
+
+| Problem Layer | RFC | Why It Must Be Solved Here |
+| --- | --- | --- |
+| **Architecture & trust boundaries** | [RFC 0001](0001-session-kernel-architecture.md) | Decouples `Job`, `Attachment`, `AppKind`, and client/server privilege separation so rich GPU surfaces and agent fleets share one kernel without exposing client keys or server hosts. |
+| **Wire framing & transport physics** | [RFC 0002](0002-protocol-v02-core.md) | Replaces V0.1's hardcoded PTY framing, mutable selectors, stop-and-wait input, and 7.6 KB/RTT burst cap with immutable `JobRef`, multi-attachment `Scope`, four multiplexed lane classes, and binding-checked batching. |
+| **Untrusted callers & governance** | [RFC 0003](0003-delegation-and-sandboxes.md) | Inverts V0.1's "trusted human cert" assumption for prompt-injectable agents via monotonic `DelegationChain`s, three-tier sandbox isolation, digest-pinned peer transfers, human `ApproveJob` gates, and fleet-wide revocation. |
 
 ## Reading Order
 

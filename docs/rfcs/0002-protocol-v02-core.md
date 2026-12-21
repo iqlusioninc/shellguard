@@ -14,39 +14,58 @@
 
 ---
 
-## Overview: Goals and Strategy
+## 1. The Core Problem
 
-**Goals**
-- Decouple the core session control plane from terminal geometry and PTY
-  messages so new application profiles never require top-level protocol churn.
-- Support concurrent multi-attachment jobs (`Driver`, `Observer`, `Controller`)
-  with independent per-attachment handover and explicit `Takeover` semantics.
-- Sustain 60–120 fps remote surfaces and bulk artifact transfers without
-  starving control, interactive input, or handover packets.
-- Close V0.1's slot-reuse selector ambiguity and handle stateful GUI input
-  (held modifiers, buttons, and drags) safely across disconnects.
+Shipped ShellGuard V0.1 (`53 47 05`,
+[shellguard-protocol/src/protocol.rs](../../shellguard-protocol/src/protocol.rs))
+was engineered for a single user viewing one `200×80` text shell or one piped
+command. Four concrete wire-level bottlenecks prevent it from carrying
+GPU-accelerated surfaces or multi-attachment agent fleets:
 
-**Strategy**
-- Introduce a clean, non-negotiated V0.2 marker (`53 47 06`, `BE32(6)`) with
-  immutable `JobRef { id, gen }` selectors and one `Msg::Lane(Scope,
-  LaneFrame)` data plane.
-- Compose every `AppKind` from four reusable lane classes (`ReliableOrdered`,
-  `StateSync`, `RealtimeFrame`, and `ByteStream`).
-- Add strict priority scheduling, delay/loss congestion control, safe DPLPMTUD,
-  and multi-packet `sanstun` batching while keeping outbound Noise binding
-  verification mandatory before every encrypted batch.
-- Model-check multi-attachment isolation, batched-send suppression, and
-  handover invariants before implementing wire code.
+1. **Hardcoded terminal framing & mutable selectors.** `Msg::Hello` carries
+   `cols, rows`, PTY operations (`Input`, `Resize`, `Pull`, `Frame`, `Current`)
+   occupy top-level `Msg`, and `Resume`/`Recover` select by name or slot number
+   — which can silently alias a replacement job if a slot is reused between
+   `List` and the next login.
+2. **Single-attachment confinement.** A job admits only one live `Scope` at a
+   time. A human cannot attach read-only (`-x`) to observe an agent's running
+   job, nor take over interactively without tearing down sibling viewers.
+3. **Throughput ceiling & single-class delivery.**
+   [transport.rs](../../shellguard-protocol/src/transport.rs) encrypts one
+   datagram per `sanstun` batch (`NonZeroUsize::MIN`) at a fixed
+   `MAX_PAYLOAD = 1100` with no pacing;
+   [display.rs](../../shellguard-protocol/src/display.rs) caps each pull at
+   `8 × 960 B` (~7.6 KB/RTT, roughly 1.5 Mbps at 40 ms RTT); and PTY input is
+   stop-and-wait (one record in flight). Simply lifting those caps without
+   priority scheduling or binding checks would starve control/handover packets
+   or risk encrypting queued bursts under a stale Noise handshake during rekey.
+4. **Stateless input assumption.** PTY byte streams carry no persistent held
+   state. Dropping Wi-Fi mid-chord on a GUI surface leaves modifiers, mouse
+   buttons, or drags stuck down indefinitely.
 
-## 1. Status, Versioning & Wire Framing
+---
 
-ShellGuard V0.1 ([shellguard-protocol/src/protocol.rs](../../shellguard-protocol/src/protocol.rs))
-puts terminal dimensions (`cols, rows`) directly on `Msg::Hello` and places
-PTY messages (`Input`, `Resize`, `Pull`, `Frame`, `Current`) at the top level
-of `Msg`. Pipe traffic is nested separately inside `Msg::Pipe(Scope, ...)`.
+## 2. Strategy: How V0.2 Flows From the Wire Constraints
 
-Proposed V0.2 separates the **app-agnostic session control plane** from all
-application traffic:
+Because V0.1 has no negotiation or fallback, V0.2 uses a disjoint header
+(`53 47 06`) and transcript marker (`BE32(6)`). Every wire primitive below
+flows directly from one of the four bottlenecks in Section 1:
+
+| Wire Bottleneck | Design Decision | Resulting Protocol Mechanism |
+| --- | --- | --- |
+| **Hardcoded PTY framing & slot-reuse aliasing** | Separate control plane from app payloads and make job identity immutable | App-agnostic `Msg` with `Msg::Lane(Scope, LaneFrame)`, `OpenSpec`/`AppParams`, and `JobRef { id, gen }` ([Sections 3–4](#3-wire-framing-and-core-message-set)) |
+| **Single-attachment confinement** | Freeze job limits at creation; isolate every viewer's `Scope` and `HandoverKey` | `JobCeiling` intersection, `Role` (`Driver`, `Observer`, `Controller`), atomic `Takeover`, and independent per-attachment handover ([Section 5](#5-multi-attachment-scope-roles-and-handover)) |
+| **One-class stop-and-wait & 7.6 KB/RTT cap** | Multiplex four delivery semantics over one pacing, batched transport | `ReliableOrdered`, `StateSync`, `RealtimeFrame`, and `ByteStream` lanes ([Section 6](#6-multiplexed-delivery-lanes-inside-a-scope)); strict P0–P4 scheduler, congestion control, binding-checked `sanstun` batching, and DPLPMTUD ([Section 7](#7-transport-scheduler-congestion-control-batching-and-mtu)) |
+| **Stuck GUI modifiers & drags on disconnect** | Track held input state explicitly and bound silence | `input_epoch`, held-state bitmap on handover, server-side deadman release, and client uncapturable escape chord ([Section 8](#8-profile-instantiations-and-stateful-input-safety)) |
+| **New concurrency & batching failure modes** | Prove invariants before writing production wire code | Executable `model.rs` extensions and targeted regression matrix ([Section 9](#9-model-checking-and-verification-plan)) |
+
+---
+
+## 3. Wire Framing and Core Message Set
+
+To eliminate V0.1's hardcoded PTY fields and prevent silent downgrade, V0.2
+fixes a disjoint magic prefix and funnels every application payload through
+`Msg::Lane(Scope, LaneFrame)`:
 
 - **Application datagram magic:** `53 47 06` (ASCII `SG` followed by marker
   byte `0x06`).
@@ -56,7 +75,7 @@ application traffic:
   Hop Limit `1`, fixed addresses `fd00::1` (client) and `fd00::2` (server),
   zero-padded to a 16-byte WireGuard boundary.
 - **Baseline payload limit:** `1,100` bytes (fits the 1,280-byte IPv6 minimum
-  MTU), with optional probed growth via DPLPMTUD (Section 6).
+  MTU), with optional probed growth via DPLPMTUD (Section 7).
 - **Serialization:** Exactly one postcard message follows the 3-byte magic.
   Senders MUST use shortest varint encodings; decoders MUST reject trailing
   bytes, invalid markers, and non-canonical lengths.
@@ -64,15 +83,7 @@ application traffic:
 Any endpoint receiving `53 47 05` on a V0.2 listener (or `53 47 06` on a V0.1
 listener) MUST silently discard the packet.
 
----
-
-## 2. Core Message Set & Data Types
-
-All application data flows through a single top-level variant,
-`Msg::Lane(Scope, LaneFrame)`. Terminal geometry and app-specific parameters
-move into the signed `OpenSpec` / `AttachSpec`.
-
-### 2.1 Top-Level `Msg` Table
+### 3.1 Top-Level `Msg` Table
 
 In the table below, `C` denotes client, `S` denotes server, and `Id` is
 `[u8; 16]`, `Hash` is `[u8; 32]`.
@@ -103,11 +114,11 @@ In the table below, `C` denotes client, `S` denotes server, and `Id` is
 > [!NOTE]
 > `Welcome.key` MUST be exactly 32 bytes (with its postcard length prefix) when
 > using default HMAC-BLAKE2s handover. When using an optional delegated handover
-> public key pinned during login (Section 3.3), `Welcome.key` is zero bytes.
+> public key pinned during login (Section 4.3), `Welcome.key` is zero bytes.
 > The login mode determines the required length; decoders MUST reject any
 > mismatch.
 
-### 2.2 Core Types (Rust Sketch)
+### 3.2 Core Types (Rust Sketch)
 
 ```rust
 pub type Id = [u8; 16];
@@ -159,7 +170,7 @@ pub enum AppKind {
 }
 ```
 
-### 2.3 `RouteHint` Rules for Shared Endpoints
+### 3.3 `RouteHint` Rules for Shared Endpoints
 
 Addressing [PRIVSEP.md — Routing a handover](../../PRIVSEP.md#routing-a-handover):
 when a single UDP port fronts multiple accounts under one device key, a fresh
@@ -173,7 +184,7 @@ handshake has no established route on `Hello` or `MoveHello`.
 - Unknown and disallowed hints MUST produce indistinguishable responses and
   work limits. `MoveChallenge` MUST NOT reveal whether any matching job exists.
 
-### 2.4 `SessionRequest` and `LoginReply`
+### 3.4 `SessionRequest` and `LoginReply`
 
 | Tag | `SessionRequest` | Meaning |
 | ---: | --- | --- |
@@ -211,9 +222,13 @@ handshake has no established route on `Hello` or `MoveHello`.
 
 ---
 
-## 3. Login Transcript, Proofs & Receipts
+## 4. Login Transcript, Proofs, and Handover Keys
 
-### 3.1 Signed Message Encoding
+Because V0.2 adds `DelegationChain`s, immutable `JobRef`s, and multi-account
+`service_id` routing, the login transcript commits to every one of those fields
+up front so no intermediary can swap a credential, profile, or target account.
+
+### 4.1 Signed Message Encoding
 
 Let `BE32` / `BE64` be big-endian integers and `string(x)` be RFC 4251
 `BE32(len(x)) || x`. Using shortest-varint postcard encoding for `request`:
@@ -234,7 +249,7 @@ Sign `M` with SSHSIG version 1, namespace **`shellguard-auth-v02@iqlusion.io`**,
 and hash algorithm **`sha512`**. The proof is
 `u8(credential_kind) || string(credential_bytes) || SSHSIG(M)`.
 
-### 3.2 Proof Delivery & Lost-Reply Receipts
+### 4.2 Proof Delivery & Lost-Reply Receipts
 
 Proof delivery preserves V0.1's exact design (`Proof` up to 1,050 bytes;
 `ProofPart` / `ProofAck` with 1,024-byte fragments and a 32-bit ACK mask up to
@@ -250,7 +265,7 @@ Proof delivery preserves V0.1's exact design (`Proof` up to 1,050 bytes;
 - The first valid scoped `LaneFrame` or committed handover confirms the
   attachment and retires the welcome receipt.
 
-### 3.3 Handover Authenticators: HMAC-BLAKE2s vs. Delegated Keys
+### 4.3 Handover Authenticators: HMAC-BLAKE2s vs. Delegated Keys
 
 V0.2 defaults to **per-attachment HMAC-BLAKE2s** for handover (single datagram,
 89 or 121 bytes, zero fragmentation even for ML-DSA logins):
@@ -270,9 +285,13 @@ server's enrollment rule fixes which mode is accepted.
 
 ---
 
-## 4. Multi-Attachment `Scope`, Roles & Handover
+## 5. Multi-Attachment `Scope`, Roles, and Handover
 
-### 4.1 `JobCeiling` and Effective Permissions
+Solving V0.1's single-viewer confinement requires separating a job's permanent
+permission ceiling from each viewer's transient `Attachment`, so adding,
+rekeying, or revoking an `Observer` cannot disturb the `Driver` or widen access.
+
+### 5.1 `JobCeiling` and Effective Permissions
 
 When a `Job` is created, the guard freezes an immutable `JobCeiling` derived
 from the creator's grant and host policy. Every subsequent attachment computes:
@@ -291,10 +310,10 @@ effective_permissions = attachment_grant ∩ job_ceiling ∩ current_policy
   requires explicit takeover permission in the caller's grant (e.g., a human
   stepping into an agent's job). The guard atomically retires (or demotes to
   `Observer`, if requested and allowed) the previous `Driver`, discards its
-  unwritten input, reconciles held input state (Section 7), and issues a fresh
+  unwritten input, reconciles held input state (Section 8), and issues a fresh
   `Scope` to the new `Driver`. Sibling `Observer`s continue uninterrupted.
 
-### 4.2 Independent Handover Per Attachment
+### 5.2 Independent Handover Per Attachment
 
 Handover preserves V0.1's exact 1-or-2 predecessor rule (`A` at `e`, plus
 optional locally-authorized alternate `B` at `e + 1` when an earlier move's ACK
@@ -307,10 +326,11 @@ was lost), scoped strictly to one `AttachmentId`:
 
 ---
 
-## 5. Multiplexed Delivery Lanes Inside a `Scope`
+## 6. Multiplexed Delivery Lanes Inside a `Scope`
 
-Every `Msg::Lane(Scope, LaneFrame)` addresses one lane inside the enclosing
-authenticated `Scope`:
+No single delivery guarantee fits both 120 Hz video and exact `stdin` byte
+streams. Every `Msg::Lane(Scope, LaneFrame)` therefore selects one of four
+purpose-built lane classes inside the enclosing authenticated `Scope`:
 
 ```rust
 pub struct LaneFrame<'a> {
@@ -327,7 +347,7 @@ pub enum LaneClass {
 }
 ```
 
-### 5.1 Class 0 — `ReliableOrdered` (Discrete Events & Control)
+### 6.1 Class 0 — `ReliableOrdered` (Discrete Events & Control)
 
 Replaces V0.1's stop-and-wait input with a sliding window so 120 Hz discrete
 GUI events (key down/up, clicks, focus, resize, RPC requests) never stall on a
@@ -340,7 +360,7 @@ single RTT.
   outstanding records; zero head-of-line blocking against other lanes;
   handover preserves `seq` and resends unacknowledged records unchanged.
 
-### 5.2 Class 1 — `StateSync` (Coalesced Latest-State)
+### 6.2 Class 1 — `StateSync` (Coalesced Latest-State)
 
 Generalizes [display.rs](../../shellguard-protocol/src/display.rs) from ANSI
 screen bytes to any bounded, versioned state snapshot (typed terminal grids,
@@ -358,7 +378,7 @@ retained scene trees, cursor sprites, pointer coordinates, accessibility trees).
   publishing to the renderer; stalls beyond 800 ms abandon the partial ID and
   pull fresh with `seen_id` intact.
 
-### 5.3 Class 2 — `RealtimeFrame` (Deadline-Stamped Push Media)
+### 6.3 Class 2 — `RealtimeFrame` (Deadline-Stamped Push Media)
 
 Used for hardware-encoded video slices (`surface.v1` human lens) and optional
 audio. **Never retransmits expired frames.**
@@ -372,7 +392,7 @@ audio. **Never retransmits expired frames.**
   within one frame budget; irrecoverable loss triggers `pli_request` for a new
   keyframe or intra-refresh wave rather than freezing on ARQ.
 
-### 5.4 Class 3 — `ByteStream` (Reliable Backpressured Bulk)
+### 6.4 Class 3 — `ByteStream` (Reliable Backpressured Bulk)
 
 Generalizes [pipe.rs](../../shellguard-protocol/src/pipe.rs) for command I/O,
 content-addressed asset fetches (`cas.v1`), clipboard blobs, and large
@@ -388,9 +408,13 @@ streaming `actor.v1` payloads.
 
 ---
 
-## 6. Transport Scheduler, Congestion Control, Batching & MTU
+## 7. Transport Scheduler, Congestion Control, Batching, and MTU
 
-### 6.1 Concrete V0.1 Bottlenecks
+The four lane classes in Section 6 only work under load if the sender paces
+bursts, prioritizes control/input ahead of bulk bytes, and keeps V0.1's
+mandatory Noise binding check intact when encrypting multi-packet batches.
+
+### 7.1 Concrete V0.1 Bottlenecks
 
 In shipped V0.1:
 
@@ -403,7 +427,7 @@ In shipped V0.1:
 That works well for text shells, but cannot sustain 60–120 fps remote desktop
 video or bulk `cas.v1` artifact transfers.
 
-### 6.2 Strict Priority Scheduler & Congestion Control
+### 7.2 Strict Priority Scheduler & Congestion Control
 
 Each attachment runs one sender-side delay/loss congestion controller
 (GCC/BBR-style congestion window + token-bucket pacer) feeding a strict
@@ -419,7 +443,7 @@ priority queue:
 5. **P4 — Bulk Streams:** `ByteStream` (`pipe.v1`, `cas.v1`, clipboard, file
    transfer).
 
-### 6.3 Multi-Packet Batching Without Weakening Binding Checks
+### 7.3 Multi-Packet Batching Without Weakening Binding Checks
 
 The sender may encrypt multiple queued datagrams in a single `sanstun` batch
 and emit them with `sendmmsg` (receiving with `recvmmsg`).
@@ -432,7 +456,7 @@ and emit them with `sendmmsg` (receiving with `recvmmsg`).
 > packet in it**. Never mix packets for two attachments with different approved
 > bindings inside one unverified batch.
 
-### 6.4 Safe DPLPMTUD
+### 7.4 Safe DPLPMTUD
 
 - **Baseline:** Always start at `MAX_PAYLOAD = 1,100` bytes (safe for 1,280-byte
   IPv6 minimum MTU including WireGuard headers and padding).
@@ -444,9 +468,13 @@ and emit them with `sendmmsg` (receiving with `recvmmsg`).
 
 ---
 
-## 7. Profile Instantiations & Stateful Input Safety
+## 8. Profile Instantiations and Stateful Input Safety
 
-### 7.1 Standard Lane Assignments
+Each `AppKind` instantiates only the lane classes its workload requires — and
+GUI profiles add explicit held-input reconciliation so a lost link cannot leave
+modifiers or drags stuck on the remote seat.
+
+### 8.1 Standard Lane Assignments
 
 | `AppKind` | Lane 0 | Lane 1 | Lane 2 | Lane 3 | Lane 4+ |
 | --- | --- | --- | --- | --- | --- |
@@ -459,7 +487,7 @@ and emit them with `sendmmsg` (receiving with `recvmmsg`).
 | **`actor.v1`** | `ReliableOrdered` (RPC req/resp) | `ByteStream` (input stream) | `ByteStream` (output stream) | `ReliableOrdered` (events/health) | — |
 | **`cas.v1`** | `ReliableOrdered` (manifest/want/have) | `ByteStream` (chunk transfer) | — | — | — |
 
-### 7.2 Stateful Input Safety Across Disconnects, Handover & Takeover
+### 8.2 Stateful Input Safety Across Disconnects, Handover & Takeover
 
 Unlike a PTY byte stream, GUI applications hold **persistent input state**
 (modifier keys, mouse buttons, drags, pointer locks). If a laptop suspends
@@ -480,9 +508,11 @@ mid-`Ctrl+Click`, a naive remote seat leaves `Ctrl` and button 1 stuck down.
 
 ---
 
-## 8. Model-Checking & Verification Plan
+## 9. Model-Checking and Verification Plan
 
-Before implementing V0.2 wire code, extend the executable state machine in
+Each new concurrency and batching mechanism introduces failure modes that cannot
+be tested reliably by hand. Before implementing V0.2 wire code, extend the
+executable state machine in
 [sgd/examples/authorization/model.rs](../../sgd/examples/authorization/model.rs)
 and add targeted wire tests covering:
 

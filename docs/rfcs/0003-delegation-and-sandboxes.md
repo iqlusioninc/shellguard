@@ -14,54 +14,35 @@
 
 ---
 
-## Overview: Goals and Strategy
+## 1. The Core Problem
 
-**Goals**
-- Contain prompt-injected agents and untrusted remote workloads to minimal
-  blast radius across hosts, binaries, networks, and compute resources.
-- Eliminate ambient human credentials from automated agent fleets while keeping
-  post-quantum and classical algorithm support consistent with V0.1.
-- Allow direct host-to-host artifact transfers without granting cross-host
-  execution authority.
-- Put cryptographic human oversight and fleet-wide kill-switches directly in
-  the execution path.
+ShellGuard V0.1 assumes that a valid user certificate carrying `permit-pty`
+belongs to a **trusted human operating their own Unix account**
+([DESIGN.md](../../DESIGN.md#prototype-trust-model)). Autonomous agent fleets
+**invert that trust model**: a prompt-injected agent holding live credentials
+must be treated as potentially adversarial.
 
-**Strategy**
-- Build strictly monotonic, depth-bounded `DelegationChain`s over ShellGuard's
-  existing seven SSH algorithms, fitting inside the 32 KiB proof limit.
-- Extend `PRIVSEP.md`'s out-of-tree `Slot Monitor` across three isolation tiers
-  (Fixed-UID -> Ephemeral UID + namespaces -> MicroVM) with mandatory
-  manager-verified cleanup and quarantine on uncertainty.
-- Gate sensitive actions with digest-pinned `PeerTransfer` grants and
-  trusted-chrome human `ApproveJob` signatures bound to exact parameters and
-  `policy_generation`.
-- Default autonomous agent tiers to short offline leases, fail-closed stale
-  revocation feeds, and `KillOnRevoke` teardown.
+Four concrete security failures follow directly from that inversion:
 
-## 1. Status & Threat Model
+1. **Ambient authority & unconstrained delegation.** Handing a human cert to an
+   orchestrator or sub-agent lets a single prompt injection pivot across hosts,
+   execute arbitrary binaries, widen egress, or outlive its intended task.
+2. **Same-UID interference & untrusted worker claims.** As
+   [PRIVSEP.md](../../PRIVSEP.md#security-boundary) notes, two jobs sharing a
+   Unix UID can inspect or signal each other. Under adversarial code, a
+   compromised job can also forge exit or cleanup reports to trigger premature
+   slot reuse.
+3. **Data-movement vs. privilege coupling.** Moving large build artifacts or
+   checkpoints between hosts forces a bad choice: either hair-pin gigabytes
+   through the orchestrator or grant Host A execution authority on Host B.
+4. **Silent irreversible actions & slow revocation.** Autonomous agents act
+   faster than humans can notice, and 24-hour certificates keep working across a
+   fleet long after compromise is detected.
 
-In V0.1, any valid user certificate containing `permit-pty` grants the full
-privileges of the target Unix account ([DESIGN.md](../../DESIGN.md#prototype-trust-model)).
-That model is unsuitable for autonomous agent fleets, where a **prompt-injected
-agent** may attempt to pivot across hosts, execute unexpected binaries, open
-unbounded egress connections, or retry destructive commands.
+### 1.1 The Four Review Questions for Delegated Compute
 
-### 1.1 Threats Addressed
-
-- **Prompt-injected sub-agent:** Holds a valid delegated leaf key; tries to
-  widen its capabilities, reach unauthorized hosts, escape its workspace, or
-  loop indefinitely.
-- **Compromised worker / sandbox:** Arbitrary code execution inside a job;
-  tries to access sibling jobs, host keys, service sockets, or forge exit
-  success to trigger premature slot reuse.
-- **Compromised orchestrator:** Holds an intermediate delegation key; must not
-  exceed its own grant or bypass human step-up approvals.
-- **Duplicate / racing retries:** Network drops cause an orchestrator to retry
-  non-idempotent launches concurrently.
-- **Stale revocation / restart rollback:** A revoked delegation key attempts to
-  open a new job after a daemon restart or network partition.
-
-### 1.2 The Four Review Questions for Delegated Compute
+Every mechanism in this RFC must answer the four ShellGuard review questions
+from [AGENTS.md](../../AGENTS.md#review-rules-learned-from-the-spike):
 
 | Question | Answer in This RFC |
 | --- | --- |
@@ -72,13 +53,31 @@ unbounded egress connections, or retry destructive commands.
 
 ---
 
-## 2. Attenuated Delegation Credentials (`Human -> Orchestrator -> Sub-Agent`)
+## 2. Strategy: How Delegation, Isolation, and Governance Flow From the Problem
 
-V0.2 introduces a two-layer credential reusing ShellGuard's exact seven allowed
-SSH algorithms (`ssh-ed25519`, `ecdsa-sha2-nistp384`, `ssh-mldsa-44`,
-`ssh-mldsa-65`, `ssh-mldsa-87`, `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`).
-There is **no** algorithm fallback and **no** retry of a composite signature as
-one of its components.
+Every cryptographic format, sandbox tier, and operational rule below is a
+direct response to one of the four trust inversions in Section 1:
+
+| Security Failure | Design Decision | Resulting Implementation Detail |
+| --- | --- | --- |
+| **Ambient authority & 32 KiB verifier DoS bound** | Delegate strictly downward inside existing SSH crypto and proof limits | Monotonic `DelegationChain` (`max_depth = 4`) over the seven allowed SSH algorithms, checked against a concrete 32 KiB proof-size budget ([Section 3](#3-attenuated-delegation-credentials-human-to-orchestrator-to-sub-agent)) |
+| **Same-UID interference & forged worker claims** | Match isolation boundary to workload risk and verify cleanup out-of-tree | Three worker tiers (Fixed-UID, Ephemeral UID + namespaces, MicroVM) supervised by one `Slot Monitor`, irreversible dispatch, and slot quarantine on uncertainty ([Section 4](#4-ephemeral-sandbox-slots-and-three-tier-isolation)) |
+| **Data-movement vs. cross-host exec coupling** | Decouple byte transfer from job-creation privilege | Single-use, `BLAKE2s`-pinned `PeerTransfer` grants giving Host A zero `Open`/`Exec` authority on Host B ([Section 5](#5-authorized-host-to-host-peer-transfer-casv1)) |
+| **Silent irreversible actions & UI spoofing** | Pause sensitive launches before arming a slot; render prompts outside agent pixels | Unarmed `PendingApproval` reservations + human `ApproveJob` signed in `Trusted Local Chrome` bound to `approval_digest` and `policy_generation` ([Section 6](#6-human-in-the-loop-step-up-approval-gates)) |
+| **Fleet compromise & lack of provenance** | Assume compromise happens; shorten blast radius and record evidence without secrets | Fleet-wide 4-step revocation barrier, short offline leases, fail-closed stale feeds, `KillOnRevoke`, and secret-free provenance audit records ([Section 7](#7-fleet-wide-revocation-kill-switch-and-provenance-audit)) |
+| **Silent boundary regressions** | Turn every threat assumption into a failing test case | Adversarial acceptance test matrix ([Section 8](#8-adversarial-acceptance-test-matrix)) |
+
+---
+
+## 3. Attenuated Delegation Credentials (Human to Orchestrator to Sub-Agent)
+
+To eliminate ambient human credentials without introducing a new PKI or
+blowing past V0.1's 32 KiB proof cap, V0.2 layers strictly monotonic
+attenuation blocks onto ShellGuard's exact seven allowed SSH algorithms
+(`ssh-ed25519`, `ecdsa-sha2-nistp384`, `ssh-mldsa-44`, `ssh-mldsa-65`,
+`ssh-mldsa-87`, `ssh-mldsa44-ed25519`, `ssh-mldsa87-p384`). There is **no**
+algorithm fallback and **no** retry of a composite signature as one of its
+components.
 
 1. **Root Grant:** An OpenSSH user certificate signed by a pinned CA with a
    ShellGuard-specific audience/enrollment binding.
@@ -86,7 +85,7 @@ one of its components.
    `AttenuationBlock`s chained from the root certificate's subject key to the
    leaf agent's key (`max_depth = 4`, bounded by the 32 KiB proof limit).
 
-### 2.1 `AttenuationBlock` and `CapabilityMask` (Rust Sketch)
+### 3.1 `AttenuationBlock` and `CapabilityMask` (Rust Sketch)
 
 ```rust
 pub const MAX_DELEGATION_DEPTH: usize = 4;
@@ -119,7 +118,7 @@ pub struct CapabilityMask {
 }
 ```
 
-### 2.2 Signature Domain & Strict Monotonicity Rules
+### 3.2 Signature Domain & Strict Monotonicity Rules
 
 Each `AttenuationBlock` is signed using SSHSIG version 1, namespace
 **`shellguard-delegate-v02@iqlusion.io`**, hash algorithm **`sha512`**, over
@@ -146,7 +145,7 @@ The `Authorizer` MUST enforce all of the following before issuing a decision:
    subject, **every** intermediate delegate key, the leaf key, and **every**
    `delegation_id` in the chain.
 
-### 2.3 Proof-Size Budget (32 KiB Limit)
+### 3.3 Proof-Size Budget (32 KiB Limit)
 
 Because V0.2 retains the 32 KiB fragmented proof limit (`ProofPart` / `ProofAck`
 with a 32-bit mask), deep post-quantum delegation chains hit the proof budget
@@ -168,13 +167,14 @@ silently or drop intermediate links.
 
 ---
 
-## 3. Ephemeral Sandbox Slots and Three-Tier Isolation
+## 4. Ephemeral Sandbox Slots and Three-Tier Isolation
 
-As noted in [PRIVSEP.md](../../PRIVSEP.md#security-boundary), two jobs sharing
-a Unix UID can signal or inspect each other. For untrusted agent workloads,
-ShellGuard generalizes the single-use worker slot in `PRIVSEP.md` into three
-isolation tiers — all supervised by the **same** out-of-tree `Slot Monitor` and
-host service manager.
+Credential attenuation cannot stop a compromised process from attacking sibling
+jobs sharing its UID or forging its own cleanup report. ShellGuard therefore
+generalizes the single-use worker slot in
+[PRIVSEP.md](../../PRIVSEP.md#security-boundary) into three isolation tiers —
+all supervised by the **same** out-of-tree `Slot Monitor` and host service
+manager:
 
 | Property | Tier 1: Fixed-UID Persistent Account | Tier 2: Ephemeral UID + Namespaces | Tier 3: MicroVM Slot |
 | --- | --- | --- | --- |
@@ -186,7 +186,7 @@ host service manager.
 | **IPC to `Job Guard`** | Inherited `SOCK_SEQPACKET` + PTY/pipe FDs | Inherited `SOCK_SEQPACKET` + `SHELLGUARD_APP_FD` / pipe FDs | Host-side vsock / virtio-serial bridged into `Job Guard` |
 | **Independent Kill Proof** | `cgroup.kill` + `cgroup.events` `populated 0` | `cgroup.kill` + `populated 0` + ephemeral UID/IPC/overlay sweep | Host kills VMM cgroup + `populated 0` + disk/vsock teardown |
 
-### 3.1 Slot State Machine & Quarantine Rules
+### 4.1 Slot State Machine & Quarantine Rules
 
 ```text
 Idle ──► Reserved ──► Armed ──► Dispatched ──► Running ──► Draining ──► Reconciling ──► Clean (new slot_gen)
@@ -212,10 +212,11 @@ Idle ──► Reserved ──► Armed ──► Dispatched ──► Running �
 
 ---
 
-## 4. Authorized Host-to-Host Peer Transfer (`cas.v1`)
+## 5. Authorized Host-to-Host Peer Transfer (`cas.v1`)
 
-To move large artifacts, build caches, or model checkpoints between Host A and
-Host B without routing bytes through the orchestrator:
+To move large artifacts between hosts without hair-pinning bytes through the
+orchestrator or granting Host A execution rights on Host B, transfers use
+single-use, digest-pinned grants verified before exposure:
 
 1. **Mint grant:** The orchestrator signs a single-use `TransferGrant` under
    domain **`shellguard-transfer-v02@iqlusion.io`**:
@@ -237,7 +238,11 @@ oversized stream is discarded and never becomes visible to the target job.
 
 ---
 
-## 5. Human-in-the-Loop Step-Up Approval Gates
+## 6. Human-in-the-Loop Step-Up Approval Gates
+
+Because autonomous agents can trigger irreversible actions faster than humans
+can react, sensitive operations pause *before* any worker slot is armed and
+require a cryptographic human signature rendered strictly outside agent pixels.
 
 Host policy classifies sensitive operations into three outcomes:
 
@@ -291,9 +296,13 @@ sequenceDiagram
 
 ---
 
-## 6. Fleet-Wide Revocation, Kill-Switch & Provenance Audit
+## 7. Fleet-Wide Revocation, Kill-Switch, and Provenance Audit
 
-### 6.1 Extending the 4-Step Revocation Barrier Across N Hosts
+Assuming a delegated key will eventually be compromised forces short offline
+leases, fail-closed revocation feeds, and secret-free provenance linking every
+execution back to its human root and `Slot Monitor` teardown evidence.
+
+### 7.1 Extending the 4-Step Revocation Barrier Across N Hosts
 
 Extending [PRIVSEP.md — Expiry, revocation, and teardown](../../PRIVSEP.md#expiry-revocation-and-teardown):
 
@@ -312,7 +321,7 @@ Extending [PRIVSEP.md — Expiry, revocation, and teardown](../../PRIVSEP.md#exp
    all autonomous Tier 2 and Tier 3 agent jobs), immediately signal the
    `Slot Monitor` to tear down the cgroup / microVM and reconcile the slot.
 
-### 6.2 Short Leases & Fail-Closed Stale Feeds
+### 7.2 Short Leases & Fail-Closed Stale Feeds
 
 - Autonomous agent delegation chains SHOULD use short offline leases (minutes,
   never 24 hours).
@@ -320,7 +329,7 @@ Extending [PRIVSEP.md — Expiry, revocation, and teardown](../../PRIVSEP.md#exp
   deadline, the `Authorizer` MUST fail closed: stop admitting new agent
   logins and retire active `KillOnRevoke` attachments at lease expiry.
 
-### 6.3 Secret-Free Provenance Audit Record
+### 7.3 Secret-Free Provenance Audit Record
 
 Every significant lifecycle transition emits a structured, access-controlled
 audit record. Audit logs MUST **never** contain private keys, proofs, handover
@@ -341,10 +350,10 @@ terminal/surface contents.
 
 ---
 
-## 7. Adversarial Acceptance Test Matrix
+## 8. Adversarial Acceptance Test Matrix
 
 Mirroring [PRIVSEP.md — Acceptance tests](../../PRIVSEP.md#acceptance-tests),
-the following deterministic and VM tests gate deployment of these proposals:
+each test below exercises one exact failure mode from Section 1:
 
 | Test Scenario | Required Observation |
 | --- | --- |

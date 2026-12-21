@@ -14,93 +14,64 @@
 
 ---
 
-## Overview: Goals and Strategy
+## 1. The Core Problem
 
-**Goals**
-- Demote PTY from a hardcoded wire assumption to one versioned `AppKind`
-  profile alongside other remote workloads.
-- Unlock native, GPU-accelerated human surfaces (`terminal.v2`, `scene.v1`,
-  `surface.v1`) with local responsiveness and zero trust in server output.
-- Enable N:M distributed agent fleets (`pipe.v1`, `actor.v1`, `cas.v1`) with
-  real-time human observation, step-up approval, and interactive takeover.
-
-**Strategy**
-- Unify human surfaces and autonomous agent compute on one `Job` +
-  multi-`Attachment` Session Kernel instead of maintaining separate remote
-  desktop and RPC protocols.
-- Mirror `sgd privsep` on the client (`Client Session Broker`, `Trusted Local
-  Chrome`, and sandboxed per-attachment renderers) so video decoders and
-  external local apps never touch keys or sibling attachments.
-- Favor bounded declarative and media rendering over unsandboxed raw GPU API
-  forwarding, and enforce honest failure reporting via a guard-owned Job
-  Journal kept strictly separate from worker exit reports.
-
-## 1. Status & Scope
-
-ShellGuard V0.1 already contains two distinct application models riding on the
-same roaming, channel-bound WireGuard substrate:
+ShellGuard V0.1 already contains two distinct workloads riding on the same
+roaming, channel-bound WireGuard substrate:
 
 1. **Interactive shells (`pty`)** — ordered input records paired with
    state-synchronized terminal screen snapshots (`display.rs`).
 2. **Piped commands (`pipe`)** — signed `BLAKE2s(argv)` execution paired with
    three reliable, backpressured byte streams (`pipe.rs`).
 
-Yet V0.1 still hardcodes `cols, rows` on `Msg::Hello`, mixes PTY messages into
-top-level `Msg`, binds one paired device to one active attachment, and treats
-`permit-pty` as the universal login grant.
+Yet V0.1's PTY abstraction **conflates execution, authorization, and
+presentation into a single-viewer stream**: `cols, rows` are hardcoded on
+`Msg::Hello`, PTY messages occupy top-level `Msg`, one paired device gets one
+active attachment, and `permit-pty` acts as the universal login grant.
 
-This RFC generalizes V0.1's implicit split into an explicit **Session Kernel**
-supporting versioned **application profiles (`AppKind`)**. It addresses two
-seemingly separate ambitions simultaneously:
+That conflation breaks down in both directions we need next:
 
-1. **GPU-accelerated client surfaces** — typed terminals, retained 2D/vector
-   scenes, and remote desktop / headless Wayland surfaces rendered natively on
-   the client GPU.
-2. **Agent-driven distributed compute** — fleets of supervised, attenuated,
-   recoverable remote jobs orchestrated by autonomous agents with cryptographic
-   human-in-the-loop oversight.
+- **Rich human surfaces break inside a PTY.** GPU-accelerated terminals,
+  retained vector UIs, and remote desktops cannot live inside an ANSI byte
+  stream without losing responsiveness or re-introducing terminal/parser
+  attacks. Bolting on VNC, RDP, or raw Waypipe discards ShellGuard's roaming,
+  channel binding, and untrusted-output discipline.
+- **Autonomous multi-host agent compute breaks inside a 1:1 shell.** Agents
+  cannot share a single-attachment shell model without inheriting ambient
+  account authority, running invisibly with no live human observation or
+  takeover, and triggering blind retry hazards whenever a packet drops.
 
----
+The core thesis of this RFC is that those are not two different systems — they
+are **two halves of one Session Kernel**:
 
-## 2. Unifying Thesis: One Session Kernel, Two Workloads
-
-Human-operated GPU surfaces and autonomous distributed agent compute are not
-competing directions. They are **two halves of the same session kernel**:
-
-> **ShellGuard separates *transport*, *authorization and delegation*,
-> *supervised isolated compute*, and *client-side presentation* — so PTYs,
-> GPU-accelerated remote desktops and canvases, and autonomous distributed
-> agent workloads are all typed `AppKind` profiles over one verifiable session
-> kernel.**
-
-Once every remote workload is a supervised **`Job`** of a typed **`AppKind`**,
-and every human or agent accesses it through a capability-scoped
-**`Attachment`** with its own `Scope { attachment, epoch }` and `HandoverKey`,
-the two workloads reinforce each other naturally:
-
-- **Agents drive distributed compute** across many hosts using programmatic
-  profiles (`pipe.v1`, `actor.v1`, `cas.v1`) and headless GUI automation
-  (`surface.v1` agent lens).
-- **Humans operate a GPU-accelerated mission control** using visual profiles
-  (`terminal.v2`, `scene.v1`, `surface.v1` human lens).
-- **Multi-attachment jobs unify both in real time:**
-  - A human opens a live, GPU-accelerated **`Observer`** (`-x`) attachment to an
-    agent's running build, debugger terminal, or headless browser surface — then
-    performs an explicit **step-up takeover** to `Driver` with their own human
-    credential when intervention is needed, and detaches back to the agent.
-  - An agent opens an **`Observer`** attachment to a human's job (logs, terminal
-    state, or scene tree) to diagnose failures without gaining input authority.
-  - Agents emit **retained GPU scenes (`scene.v1`)** — execution DAGs, flame
-    graphs, structured diffs, and visual context — rendered natively at 120 Hz
-    on the human's GPU instead of streaming walls of text into a PTY.
+> **Separate *transport*, *authorization and delegation*, *supervised isolated
+> compute*, and *client-side presentation* — so PTYs, GPU-accelerated remote
+> desktops and canvases, and autonomous distributed agent workloads are all
+> typed `AppKind` profiles over one verifiable session kernel.**
 
 ---
 
-## 3. Domain Model & Object Lifetimes
+## 2. Strategy: How the Architecture Flows From the Problem
 
-Every object below has a distinct identity, authority boundary, and termination
-rule. Conflating any two objects reproduces the failure modes documented in
-[AGENTS.md](../../AGENTS.md#review-rules-learned-from-the-spike).
+Every architectural component in this document exists to break one specific
+coupling identified in Section 1:
+
+| Problem Constraint | Design Decision | Resulting Implementation Detail |
+| --- | --- | --- |
+| **Conflated identity & lifecycle** (reused slots, tied viewer/job lifetimes) | Give transport, identity, job, attachment, and stream independent lifecycles | Six distinct domain objects with explicit owners, proofs, and termination rules ([Section 3](#3-domain-model-and-object-lifetimes)) |
+| **Untrusted remote output vs. complex GPU drivers** | Treat every server frame as untrusted data; keep shaders and OS drivers under client control | Versioned `AppKind` profiles favoring typed grids, declarative scenes, and isolated video decode over raw Vulkan/GL forwarding ([Section 4](#4-application-profile-taxonomy-appkind)) |
+| **Expanded client attack surface** (decoders, rasterizers, third-party apps) | Mirror `sgd privsep` on the client so parsers never touch credentials or outer UI | Three-process client split: `Client Session Broker`, `Trusted Local Chrome`, and per-attachment sandboxed renderers ([Section 5](#5-client-side-privilege-separation-mirroring-sgd-privsep)) |
+| **Heterogeneous workloads without X11 or server GPUs** | Generalize `Job Guard` beyond PTY masters and 3-pipe commands | Native `SHELLGUARD_APP_FD` socketpair, per-job isolated parser/encoder helpers, and multi-attachment dispatch ([Section 6](#6-server-side-architecture-extending-sgd-privsep)) |
+| **Multi-host fan-out, data hair-pinning & ambiguous retries** | Address jobs immutably, push bytes peer-to-peer, and journal state separately from worker claims | N:M fleet topology, digest-pinned `cas.v1` peer transfers, and a guard-owned Job Journal distinguishing pre-exec failure from post-enqueue uncertainty ([Section 7](#7-distributed-agent-fleet-topology-and-honest-failure-semantics)) |
+
+---
+
+## 3. Domain Model and Object Lifetimes
+
+Because V0.1's failure modes in
+[AGENTS.md](../../AGENTS.md#review-rules-learned-from-the-spike) came from
+conflating routes, handshakes, IDs, and jobs, every object below has a distinct
+identity, authority boundary, and termination rule.
 
 | Object | Identity | Created by | Authorized by | Channel / Binding Rule | What Proves Success | Ends / Invalidated by | Recovery |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -115,9 +86,10 @@ rule. Conflating any two objects reproduces the failure modes documented in
 
 ## 4. Application Profile Taxonomy (`AppKind`)
 
-Rather than encoding terminal semantics in the core protocol, ShellGuard V0.2
-defines versioned, non-negotiable `AppKind` profiles. Endpoints agree on exact
-profile strings (e.g. `scene.v1`) or fail closed with `UnsupportedApp`.
+To keep terminal semantics out of the core protocol while constraining how
+untrusted server data reaches the client GPU, each workload is a versioned,
+non-negotiable `AppKind` profile. Endpoints agree on exact profile strings
+(e.g. `scene.v1`) or fail closed with `UnsupportedApp`.
 
 | `AppKind` | Primary Audience | Server-Side Backend | Wire Profile Summary | Server GPU Needed? |
 | --- | --- | --- | --- | --- |
@@ -150,13 +122,11 @@ attachments.
 
 ## 5. Client-Side Privilege Separation (Mirroring `sgd privsep`)
 
-ShellGuard treats output from even an authenticated, pinned server as untrusted
-([PROTOCOL.md](../../PROTOCOL.md#security-considerations)). Adding hardware
-video decoders, vector rasterizers, and external local apps dramatically
-expands the client attack surface.
-
-The proposed client architecture mirrors `sgd privsep` by splitting authority
-into three distinct components:
+Because ShellGuard treats output from even an authenticated, pinned server as
+untrusted ([PROTOCOL.md](../../PROTOCOL.md#security-considerations)), hardware
+video decoders, vector rasterizers, and external local apps cannot share a
+process with keys or outer window chrome. The client mirrors `sgd privsep` by
+splitting authority into three components:
 
 ```mermaid
 flowchart TD
@@ -211,9 +181,9 @@ flowchart TD
 
 ## 6. Server-Side Architecture (Extending `sgd privsep`)
 
-The server extends the fixed-UID topology in
-[PRIVSEP.md](../../PRIVSEP.md#processes-and-authority) to support multiple
-`AppKind` backends and multiple concurrent attachments per job.
+To host heterogeneous `AppKind` backends and multiple concurrent viewers on one
+job without pushing untrusted parsing into the control plane, the server
+extends [PRIVSEP.md](../../PRIVSEP.md#processes-and-authority) as follows:
 
 ```mermaid
 flowchart TD
@@ -250,14 +220,15 @@ flowchart TD
 - **Three worker isolation tiers:** The same `Slot Monitor` supervises Tier 1
   (Fixed-UID Persistent Account), Tier 2 (Ephemeral UID + Linux Namespaces), and
   Tier 3 (MicroVM) slots. Details are specified in
-  [RFC 0003](0003-delegation-and-sandboxes.md#3-ephemeral-sandbox-slots-and-three-tier-isolation).
+  [RFC 0003](0003-delegation-and-sandboxes.md#4-ephemeral-sandbox-slots-and-three-tier-isolation).
 
 ---
 
-## 7. Distributed Agent Fleet Topology & Honest Failure Semantics
+## 7. Distributed Agent Fleet Topology and Honest Failure Semantics
 
-Moving from V0.1's 1:1 pairing to an agent-driven distributed computing fabric
-introduces N:M fan-out and direct host-to-host data transfer:
+Moving from a 1:1 pairing to an agent-driven fleet creates two concrete
+problems — hair-pinning bulk data through an orchestrator and ambiguous retry
+semantics after crashes — which drive the topology and Job Journal below:
 
 ```mermaid
 flowchart LR
@@ -312,7 +283,10 @@ Reserved ──► PendingApproval ──► Launching ──► Running ──�
 
 ---
 
-## 8. Threat Matrix & Explicit Non-Goals
+## 8. Threat Matrix and Explicit Non-Goals
+
+Every mitigation below traces directly to the trust boundaries and failure
+modes established in Sections 1–7:
 
 | Threat / Actor | Capability | Architectural Mitigation |
 | --- | --- | --- |
