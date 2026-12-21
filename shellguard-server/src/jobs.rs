@@ -603,6 +603,9 @@ impl<B> Guard<'_, B> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

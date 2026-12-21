@@ -19,6 +19,11 @@
 //! turns. Waiting synchronously in every destructor could stall unrelated
 //! shells. Reaping the worker alone says nothing about its descendants.
 
+#[cfg(target_os = "linux")]
+mod launch;
+#[cfg(target_os = "linux")]
+use launch::Launch;
+
 use std::{
     cell::RefCell,
     io::{self, Read},
@@ -69,18 +74,7 @@ pub struct Reaper(Rc<RefCell<Retired>>);
 struct Retired {
     children: Vec<(Child, Instant)>,
     #[cfg(target_os = "linux")]
-    launch: Launch,
-}
-
-// Every clone (including a command reservation) shares the same slot.
-// Spending it is irreversible, even on a send error or lost startup ACK.
-#[cfg(target_os = "linux")]
-#[derive(Default)]
-enum Launch {
-    #[default]
-    Local,
-    Ready(crate::slot::Slot),
-    Spent,
+    launch: Launch<crate::slot::Slot>,
 }
 
 impl Retired {
@@ -123,32 +117,28 @@ impl Reaper {
     }
 
     pub fn split(&self) -> bool {
-        !matches!(self.0.borrow().launch, Launch::Local)
+        self.0.borrow().launch.split()
     }
 
     pub fn spent(&self) -> bool {
-        matches!(self.0.borrow().launch, Launch::Spent)
+        self.0.borrow().launch.spent()
     }
 
     pub fn allows_deadline(&self, end: Duration) -> bool {
-        match &self.0.borrow().launch {
-            Launch::Local => true,
-            Launch::Ready(slot) => slot.covers(end),
-            Launch::Spent => false,
-        }
+        self.0
+            .borrow()
+            .launch
+            .allows_deadline(|slot| slot.covers(end))
     }
 
     /// Move the preassigned worker to its only caller. Every later check
     /// sees a spent slot even if no success record ever comes back.
     pub fn take_slot(&self) -> Result<crate::slot::Slot> {
-        let mut state = self.0.borrow_mut();
-        match std::mem::replace(&mut state.launch, Launch::Spent) {
-            Launch::Ready(slot) => Ok(slot),
-            other => {
-                state.launch = other;
-                anyhow::bail!("no worker slot")
-            }
-        }
+        self.0
+            .borrow_mut()
+            .launch
+            .take_slot()
+            .context("no worker slot")
     }
 }
 

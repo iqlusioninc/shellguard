@@ -347,6 +347,9 @@ pub fn accept(total: u16, index: u8, bytes: &[u8]) -> Option<&[u8]> {
         .then_some(bytes)
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;
