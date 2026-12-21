@@ -3,7 +3,7 @@
 
 use crate::{
     handshake::{
-        Admission, LoginDelivery, OwnerGrant, OwnerRequest, StatusAnswer, StatusQuery, Validity,
+        Admission, LoginDelivery, ObserverGrant, ObserverRequest, OwnerGrant, OwnerRequest, StatusAnswer, StatusQuery, Validity,
     },
     reply::{ReplyPath, ServerLink},
     server::Sessions,
@@ -87,4 +87,31 @@ fn reuse_reader(s: &Sessions, first: StatusQuery, second: StatusQuery) {
     let reader = s.status_reader().unwrap();
     let _ = reader.query(first);
     let _ = reader.query(second); //~ E0382
+}
+
+#[rustfmt::skip]
+fn forge_observer(subject: Owner, job: JobRef, validity: Validity, binding: ReplyPath, request: ObserverRequest) {
+    let _ = ObserverRequest { subject, job, offsets: [None; 2], validity, binding }; //~ E0451
+    let _ = ObserverGrant(request); //~ E0423
+    let _ = ObserverGrant::fixture(subject, job, binding); //~ E0599
+}
+
+fn observe(s: &mut Sessions, grant: ObserverGrant, query: StatusQuery) {
+    let _ = grant.clone(); //~ E0599
+    let _ = &grant.0; //~ E0616
+    let _ = s.login(grant); //~ E0308
+    let _ = s.status_reader().unwrap().query(grant); //~ E0308
+    let slot = s.observer_slot().unwrap();
+    let _ = &slot.command; //~ E0616
+    let _ = &slot.window; //~ E0616
+    let _ = slot.admit(query); //~ E0308
+    let answer = grant.join(slot).unwrap();
+    let _ = answer.0; //~ E0616
+    let _ = grant.join(s.observer_slot().unwrap()); //~ E0382
+}
+
+fn reuse_slot(s: &mut Sessions, first: ObserverGrant, second: ObserverGrant) {
+    let slot = s.observer_slot().unwrap();
+    let _ = first.join(slot);
+    let _ = second.join(slot); //~ E0382
 }

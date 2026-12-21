@@ -255,8 +255,11 @@ impl Authority {
         request: SessionRequest,
     ) -> Result<(Owner, Range<u64>)> {
         ensure!(
-            !matches!(request, SessionRequest::Jobs(Request::Status(_))),
-            "status requires a separate reader grant"
+            !matches!(
+                request,
+                SessionRequest::Jobs(Request::Status(_) | Request::Observe(..))
+            ),
+            "reader operation requires a separate grant"
         );
         self.verify_proof(binding, challenge, user, proof, request)
     }
@@ -281,6 +284,27 @@ impl Authority {
             user,
             proof,
             SessionRequest::Jobs(Request::Status(job)),
+        )
+    }
+
+    /// Verify only a signed Observe request. The returned subject still needs
+    /// an independent, live observer grant on this exact job. Never admit it
+    /// as an account login, status reader, or owner selector.
+    pub fn verify_observe(
+        &self,
+        binding: &[u8; 32],
+        challenge: &[u8; 32],
+        user: &str,
+        proof: &[u8],
+        job: JobRef,
+        offsets: [Option<u64>; 2],
+    ) -> Result<(Fingerprint, Range<u64>)> {
+        self.verify_proof(
+            binding,
+            challenge,
+            user,
+            proof,
+            SessionRequest::Jobs(Request::Observe(job, offsets)),
         )
     }
 
@@ -327,6 +351,12 @@ impl Authority {
                 cert.valid_principals() == [format!("shellguard-status:{user}")]
                     && cert.extensions().is_empty(),
                 "expected a dedicated status certificate"
+            );
+        } else if matches!(request, SessionRequest::Jobs(Request::Observe(..))) {
+            ensure!(
+                cert.valid_principals() == [format!("shellguard-observe:{user}")]
+                    && cert.extensions().is_empty(),
+                "expected a dedicated observe certificate"
             );
         } else {
             ensure!(
@@ -659,6 +689,85 @@ mod tests {
         for cert in [normal, mixed, other, extra, forced, expired] {
             let bytes = identity(cert)?.sign(&[4; 32], &[5; 32], "alice", status)?;
             assert!(verify(&bytes, job).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn observe_requires_a_distinct_certificate_and_exact_selection() -> Result<()> {
+        let ca = authority(3);
+        let job = JobRef([9; 16]);
+        let offsets = [Some(50), None];
+        let observe = SessionRequest::Jobs(Request::Observe(job, offsets));
+        let mut cert = builder()?;
+        cert.valid_principal("shellguard-observe:alice")?;
+        let observer = identity(cert)?;
+        let sign = |request| observer.sign(&[4; 32], &[5; 32], "alice", request);
+        let proof = sign(observe)?;
+        let verify = |bytes: &[u8], job, offsets| {
+            ca.verify_observe(&[4; 32], &[5; 32], "alice", bytes, job, offsets)
+        };
+        let (subject, validity) = verify(&proof, job, offsets)?;
+        assert_eq!(subject, key(2).public_key().fingerprint(HashAlg::Sha256));
+        assert_eq!(validity, 0..u64::MAX);
+        assert!(verify(&proof, JobRef([8; 16]), offsets).is_err());
+        assert!(verify(&proof, job, [Some(51), None]).is_err());
+        assert!(verify(&proof, job, [None, None]).is_err());
+        assert!(
+            ca.verify_observe(&[7; 32], &[5; 32], "alice", &proof, job, offsets)
+                .is_err()
+        );
+        assert!(
+            ca.verify_observe(&[4; 32], &[6; 32], "alice", &proof, job, offsets)
+                .is_err()
+        );
+        assert!(
+            authority(8)
+                .verify_observe(&[4; 32], &[5; 32], "alice", &proof, job, offsets)
+                .is_err()
+        );
+        for request in [
+            observe,
+            SessionRequest::Jobs(Request::Status(job)),
+            SessionRequest::Jobs(Request::Inspect(job)),
+            SessionRequest::Jobs(Request::Recover(job, offsets)),
+            SessionRequest::New(None),
+        ] {
+            let bytes = sign(request)?;
+            assert!(
+                ca.verify(&[4; 32], &[5; 32], "alice", &bytes, request)
+                    .is_err()
+            );
+            if request != observe {
+                assert!(verify(&bytes, job, offsets).is_err());
+            }
+        }
+
+        let mut normal = builder()?;
+        normal
+            .valid_principal("alice")?
+            .extension("permit-pty", "")?;
+        let mut status_cert = builder()?;
+        status_cert.valid_principal("shellguard-status:alice")?;
+        let mut mixed = builder()?;
+        mixed
+            .valid_principal("shellguard-observe:alice")?
+            .valid_principal("alice")?;
+        let mut other = builder()?;
+        other.valid_principal("shellguard-observe:bob")?;
+        let mut extra = builder()?;
+        extra
+            .valid_principal("shellguard-observe:alice")?
+            .extension("permit-pty", "")?;
+        let mut forced = builder()?;
+        forced
+            .valid_principal("shellguard-observe:alice")?
+            .critical_option("force-command", "true")?;
+        let mut expired = Builder::new([1; 16], key(2).public_key(), 0, 1)?;
+        expired.valid_principal("shellguard-observe:alice")?;
+        for cert in [normal, status_cert, mixed, other, extra, forced, expired] {
+            let bytes = identity(cert)?.sign(&[4; 32], &[5; 32], "alice", observe)?;
+            assert!(verify(&bytes, job, offsets).is_err());
         }
         Ok(())
     }

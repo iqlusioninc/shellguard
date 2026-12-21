@@ -110,6 +110,17 @@ enum Action {
         #[arg(long, value_name = "FILE")]
         log_file: Option<PathBuf>,
     },
+    /// Stream command output read-only with a dedicated observer certificate.
+    Observe {
+        job: JobRef,
+        #[arg(long)]
+        stdout_offset: Option<u64>,
+        #[arg(long)]
+        stderr_offset: Option<u64>,
+        /// Append client diagnostics to FILE, leaving stderr for remote bytes.
+        #[arg(long, value_name = "FILE")]
+        log_file: Option<PathBuf>,
+    },
     /// Prevent dispatch or request termination. Retain command output.
     Stop { job: JobRef },
     /// Release an inactive command's retained result without collecting it.
@@ -161,6 +172,19 @@ impl Jobs {
                     Vec::new(),
                     log_file,
                     "recovery failed",
+                );
+            }
+            Action::Observe {
+                job,
+                stdout_offset,
+                stderr_offset,
+                log_file,
+            } => {
+                return self.destination.run_observe(
+                    dir,
+                    job,
+                    [stdout_offset, stderr_offset],
+                    log_file,
                 );
             }
             action => action,
@@ -223,7 +247,9 @@ impl Jobs {
             }
             Action::Stop { job } => Request::Stop(job),
             Action::Discard { job } => Request::Discard(job),
-            Action::Attach { .. } | Action::Recover { .. } => unreachable!(),
+            Action::Attach { .. } | Action::Recover { .. } | Action::Observe { .. } => {
+                unreachable!()
+            }
         };
 
         let (_, reply) = control.request(request)?;

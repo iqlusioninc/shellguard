@@ -9,8 +9,10 @@ negotiation or fallback.
 The [one-operation spike](../README.md#recover-one-operation) exercises
 shell and command recovery with real workers. Its [private encoding](PROTOCOL.md#experimental-job-operations)
 is opt-in. A second certified key can [query lifecycle status](../README.md#grant-status-access)
-under a separate local grant. Concurrent attachments, output observers,
-general action grants and the isolated build remain proposals.
+or [observe output read-only](../README.md#grant-output-observation) with an
+independent cursor, optional live-only floor, and bounded retention under
+separate local grants. Interactive `sg -x`, driver takeover, general
+action grants and the isolated build remain proposals.
 
 ## The build that lost its reply
 

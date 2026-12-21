@@ -13,7 +13,7 @@
 //!   bytes of the input stream encode the argument vector. [`Job::poll`]
 //!   can launch once that prefix matches the signed length and digest.
 //!   The following bytes feed the child's stdin.
-//! * In jobs mode [`Job::staged`] reserves the same budget. A separate
+//! * In jobs mode [`Job::staged_with_observer_log`] reserves the same budget. A separate
 //!   upload supplies argv. Only [`Job::start_staged`] can consume it,
 //!   and the new process sees stdin close.
 //!
@@ -30,10 +30,12 @@ use anyhow::{Context, Result};
 use shellguard_protocol::{
     SessionName,
     auth::Owner,
-    jobs::State,
+    jobs::{ObserveMessage, State},
     pipe::{self, Exit, Message, Output},
 };
-use shellguard_server::pipe::{Job as CommandJob, Process, Receipt, Transfer};
+use shellguard_server::pipe::{
+    Job as CommandJob, ObserveOpen, ObserveReceipt, Observer, Process, Receipt, Transfer,
+};
 use std::{
     io::{ErrorKind, Read, Write},
     time::{Duration, Instant},
@@ -70,8 +72,13 @@ impl Job {
         ))
     }
 
-    pub fn staged(owner: Owner, spec: pipe::Command, reaper: Reaper) -> Result<Self> {
-        let state = CommandJob::staged(spec, pipe_worker::now()?)?;
+    pub fn staged_with_observer_log(
+        owner: Owner,
+        spec: pipe::Command,
+        reaper: Reaper,
+        observe_bytes: usize,
+    ) -> Result<Self> {
+        let state = CommandJob::staged_with_observer_log(spec, pipe_worker::now()?, observe_bytes)?;
         let mut job = Self::reserved(owner, state, reaper);
         job.retention = Retention::AwaitCompletion;
         Ok(job)
@@ -209,6 +216,31 @@ impl Job {
     pub fn send(&mut self, send: impl FnMut(Message<'_>) -> Result<bool>) -> Result<()> {
         self.state.send(self.origin.elapsed(), send)
     }
+
+    pub fn observe_ends(&self) -> [u64; 2] {
+        self.state.observe_ends()
+    }
+
+    pub fn observe_open(&self, floor: [u64; 2], offsets: [Option<u64>; 2]) -> ObserveOpen {
+        self.state.observe_open(floor, offsets)
+    }
+
+    pub fn observe_receive(
+        &self,
+        observer: &mut Observer,
+        msg: ObserveMessage<'_>,
+    ) -> ObserveReceipt {
+        self.state.observe_receive(observer, msg)
+    }
+
+    pub fn observe_send(
+        &self,
+        observer: &mut Observer,
+        send: impl FnMut(ObserveMessage<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        self.state
+            .observe_send(observer, self.origin.elapsed(), send)
+    }
 }
 
 /// Translate kernel progress into the portable stream model. A short
@@ -271,7 +303,8 @@ mod tests {
     #[test]
     fn inspecting_staged_output_neither_starts_nor_extends_retention() -> Result<()> {
         let (spec, argv) = pipe::Command::encode("result".parse().unwrap(), &["cat".into()], 600)?;
-        let mut job = Job::staged(Owner::Sha256([1; 32]), spec, Reaper::default())?;
+        let mut job =
+            Job::staged_with_observer_log(Owner::Sha256([1; 32]), spec, Reaper::default(), 0)?;
         let deadline = job.deadline();
         let quiet = Duration::from_secs(300);
         assert!(!job.abandoned_at(job.contact + quiet));

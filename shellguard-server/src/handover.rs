@@ -95,6 +95,11 @@ pub struct Proof<B>(Commit<B>);
 pub struct Verified<B>(Commit<B>);
 
 impl<B: Copy> Proof<B> {
+    /// Attachment ID named in the unverified claim header.
+    pub fn id(&self) -> Id {
+        self.0.id
+    }
+
     /// Map local paths to their authenticated handshake hashes.
     /// These are the bindings captured when the proof arrived. Looking up
     /// the latest handshake here could select a different transport.
@@ -127,12 +132,13 @@ pub enum Action<B> {
     Verify(Proof<B>),
 }
 
-/// One outstanding challenge, one in-flight proof, and the most recent
-/// committed move. A newer offer can arrive during verification.
+/// One outstanding challenge, one in-flight proof, and up to two recent
+/// committed moves (one per concurrent attachment). A newer offer can arrive
+/// during verification.
 pub struct Handover<B> {
     pending: Option<Offer<B>>,
     verifying: Option<Offer<B>>,
-    last: Option<(Duration, Commit<B>)>,
+    last: [Option<(Duration, Commit<B>)>; 2],
     next_check: Duration,
 }
 
@@ -141,7 +147,7 @@ impl<B> Default for Handover<B> {
         Self {
             pending: None,
             verifying: None,
-            last: None,
+            last: [None, None],
             next_check: Duration::ZERO,
         }
     }
@@ -157,12 +163,13 @@ impl<B: Copy + Eq> Handover<B> {
         {
             self.pending = None;
         }
-        if self
-            .last
-            .as_ref()
-            .is_some_and(|(at, _)| now.saturating_sub(*at) >= WINDOW)
-        {
-            self.last = None;
+        for slot in &mut self.last {
+            if slot
+                .as_ref()
+                .is_some_and(|(at, _)| now.saturating_sub(*at) >= WINDOW)
+            {
+                *slot = None;
+            }
         }
     }
 
@@ -207,18 +214,35 @@ impl<B: Copy + Eq> Handover<B> {
         msg: Msg<'_>,
         active: Active<B>,
     ) -> Option<Action<B>> {
+        self.proof_any(now, target, msg, &[active])
+    }
+
+    /// Process a MovePart against one or more live attachments (e.g. owner
+    /// and observer), matching by the claim's attachment ID. The caller still
+    /// verifies the MAC with that exact attachment's key before committing.
+    pub fn proof_any(
+        &mut self,
+        now: Duration,
+        target: B,
+        msg: Msg<'_>,
+        active: &[Active<B>],
+    ) -> Option<Action<B>> {
         self.expire(now);
         let Msg::MovePart(attempt, total, index, bytes) = msg else {
             return None;
         };
         let proof = accept(total, index, bytes)?;
-
+        let (id, _) = proof.split_first_chunk::<16>()?;
+        let active = active.iter().copied().find(|a| &a.id == id)?;
         if active.binding == target {
             // Only the exact proof on the still-live successor can recover
             // a lost ACK. Repeating the move would advance the epoch twice.
-            let (_, last) = self.last.as_ref()?;
-            if last.id == active.id
-                && last.to == target
+            let (_, last) = self
+                .last
+                .iter()
+                .flatten()
+                .find(|(_, c)| c.id == active.id)?;
+            if last.to == target
                 && last.epoch.checked_add(1) == Some(active.epoch)
                 && last.attempt == attempt
                 && last.proof == proof
@@ -271,7 +295,22 @@ impl<B: Copy + Eq> Handover<B> {
         if self.pending.as_ref().is_some_and(|p| p.matches(&commit)) {
             self.pending = None;
         }
-        let (_, receipt) = self.last.insert((now, commit));
+        let slot = if let Some(pos) = self
+            .last
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|(_, c)| c.id == commit.id))
+        {
+            pos
+        } else if let Some(pos) = self.last.iter().position(Option::is_none) {
+            pos
+        } else if self.last[0].as_ref().map(|(at, _)| *at)
+            <= self.last[1].as_ref().map(|(at, _)| *at)
+        {
+            0
+        } else {
+            1
+        };
+        let (_, receipt) = self.last[slot].insert((now, commit));
         receipt.acknowledgement()
     }
 }

@@ -36,18 +36,183 @@
 //!
 //! [streams]: https://github.com/iqlusioninc/shellguard/blob/main/shellguard-server/tests/streams.rs
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, collections::VecDeque, vec::Vec};
 use anyhow::{Context, Result, ensure};
 use core::time::Duration;
 use shellguard_protocol::{
     MAX_INPUT, SessionName,
-    jobs::Termination,
-    pipe::{Command, Exit, Message, OUTPUTS, Output, Receiver, Sender, Status},
+    jobs::{ObserveMessage, ObserveStatus, Termination},
+    pipe::{Command, Exit, Message, OUTPUTS, Output, Receiver, Sender, Status, WINDOW},
 };
 use zeroize::Zeroizing;
 
 const RETENTION: Duration = Duration::from_secs(300);
 const HEARTBEAT: Duration = Duration::from_millis(180);
+const OBSERVER_RETRY: Duration = Duration::from_millis(150);
+
+struct LogFrame {
+    offset: u64,
+    bytes: Zeroizing<Vec<u8>>,
+}
+
+/// Bounded FIFO output log retained exclusively for read-only observers.
+/// Eviction advances `base` without ever applying backpressure to the child.
+#[derive(Default)]
+struct Log {
+    limit: usize,
+    base: u64,
+    end: u64,
+    bytes: usize,
+    frames: VecDeque<LogFrame>,
+}
+
+impl Log {
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            limit,
+            ..Self::default()
+        }
+    }
+
+    fn base(&self) -> u64 {
+        self.base
+    }
+
+    fn end(&self) -> u64 {
+        self.end
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        let end = self.end.saturating_add(len as u64);
+        if self.limit == 0 || len > self.limit {
+            self.frames.clear();
+            self.bytes = 0;
+            self.end = end;
+            self.base = end;
+            return;
+        }
+        self.frames.push_back(LogFrame {
+            offset: self.end,
+            bytes: Zeroizing::new(bytes.to_vec()),
+        });
+        self.end = end;
+        self.bytes += len;
+        while self.bytes > self.limit {
+            let Some(old) = self.frames.pop_front() else {
+                break;
+            };
+            self.bytes -= old.bytes.len();
+            self.base = old.offset.saturating_add(old.bytes.len() as u64);
+        }
+    }
+
+    fn chunk_at(&self, offset: u64) -> Option<&[u8]> {
+        if offset < self.base || offset >= self.end {
+            return None;
+        }
+        let idx = self
+            .frames
+            .binary_search_by(|f| {
+                let end = f.offset + f.bytes.len() as u64;
+                if offset < f.offset {
+                    core::cmp::Ordering::Greater
+                } else if offset >= end {
+                    core::cmp::Ordering::Less
+                } else {
+                    core::cmp::Ordering::Equal
+                }
+            })
+            .ok()?;
+        let frame = &self.frames[idx];
+        let start = (offset - frame.offset) as usize;
+        Some(&frame.bytes[start..])
+    }
+}
+
+/// Effect of an authenticated observer message.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[must_use]
+pub enum ObserveReceipt {
+    Contact,
+    Ignored,
+    Leave,
+}
+
+/// Outcome of opening an observer attachment against a dispatched job.
+pub enum ObserveOpen {
+    Ready(Box<Observer>),
+    Forbidden,
+    Gap([u64; 2]),
+    Unavailable,
+}
+
+struct StreamCursor {
+    floor: u64,
+    cursor: u64,
+    sent: u64,
+    next: u64,
+    inflight: VecDeque<(u64, usize, Option<Duration>)>,
+    gap: Option<u64>,
+}
+
+impl StreamCursor {
+    fn starting_at(floor: u64, start: u64) -> Self {
+        Self {
+            floor,
+            cursor: start,
+            sent: start,
+            next: start,
+            inflight: VecDeque::new(),
+            gap: None,
+        }
+    }
+
+    fn acknowledge(&mut self, ack: u64) {
+        if self.gap.is_some() || ack < self.cursor || ack > self.sent {
+            return;
+        }
+        self.cursor = ack;
+        while let Some((offset, len, sent_at)) = self.inflight.front().copied() {
+            let end = offset + len as u64;
+            if ack >= end {
+                self.inflight.pop_front();
+            } else {
+                if ack > offset
+                    && let Some(front) = self.inflight.front_mut()
+                {
+                    *front = (ack, (end - ack) as usize, sent_at);
+                }
+                break;
+            }
+        }
+    }
+}
+
+/// Independent read-only cursor state for one observer attachment.
+/// Advances without modifying the primary consumer or job execution.
+pub struct Observer {
+    streams: [StreamCursor; 2],
+    last: Option<(ObserveStatus, Duration)>,
+}
+
+impl Observer {
+    /// True once either stream has hit a retention gap.
+    pub fn has_gap(&self) -> bool {
+        self.streams.iter().any(|s| s.gap.is_some())
+    }
+
+    /// Trigger immediate status and frame retransmission after a handover.
+    /// Never rewinds `cursor` or `floor`.
+    pub fn resend(&mut self) {
+        for stream in &mut self.streams {
+            for (_, _, sent_at) in &mut stream.inflight {
+                *sent_at = None;
+            }
+        }
+        self.last = None;
+    }
+}
 
 /// Result of a nonblocking read or write.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,6 +293,7 @@ pub struct Job<P> {
     child: Option<P>,
     deadline: Duration,
     output: [Sender; 2],
+    observer_log: [Log; 2],
     eof: [Option<u64>; 2],
     exit: Option<Exit>,
     stop_reason: Option<Failure>,
@@ -142,6 +308,16 @@ impl<P: Process> Job<P> {
     /// Rejects a malformed argument length, an invalid time budget, or a
     /// deadline that cannot be represented on the host's clock.
     pub fn new(spec: Command, now: Duration) -> Result<Self> {
+        Self::new_with_observer_log(spec, now, 0)
+    }
+
+    /// Reserve the command with a bounded FIFO log retained for read-only
+    /// observers. The log never applies backpressure to the child process.
+    pub fn new_with_observer_log(
+        spec: Command,
+        now: Duration,
+        observe_bytes: usize,
+    ) -> Result<Self> {
         ensure!(spec.valid(), "invalid command limits");
         let deadline = now
             .checked_add(Duration::from_secs(spec.seconds.into()))
@@ -156,6 +332,10 @@ impl<P: Process> Job<P> {
             child: None,
             deadline,
             output: Default::default(),
+            observer_log: [
+                Log::with_limit(observe_bytes),
+                Log::with_limit(observe_bytes),
+            ],
             eof: [None; 2],
             exit: None,
             stop_reason: None,
@@ -171,7 +351,16 @@ impl<P: Process> Job<P> {
     /// # Errors
     /// Applies the same limit and overflow checks as [`Self::new`].
     pub fn staged(spec: Command, now: Duration) -> Result<Self> {
-        let mut job = Self::new(spec, now)?;
+        Self::staged_with_observer_log(spec, now, 0)
+    }
+
+    /// Reserve a staged command with a bounded observer retention log.
+    pub fn staged_with_observer_log(
+        spec: Command,
+        now: Duration,
+        observe_bytes: usize,
+    ) -> Result<Self> {
+        let mut job = Self::new_with_observer_log(spec, now, observe_bytes)?;
         job.mode = Input::Staged;
         Ok(job)
     }
@@ -538,7 +727,12 @@ impl<P: Process> Job<P> {
         };
         // The process and its two writers have independent lifetimes. Even
         // after wait reports exit there may be data in either pipe.
-        for ((queue, eof), stream) in self.output.iter_mut().zip(&mut self.eof).zip(OUTPUTS) {
+        for ((queue, log), (eof, stream)) in self
+            .output
+            .iter_mut()
+            .zip(&mut self.observer_log)
+            .zip(self.eof.iter_mut().zip(OUTPUTS))
+        {
             let mut buf = Zeroizing::new([0; MAX_INPUT]);
             while eof.is_none() && !queue.full() {
                 match child.read(stream, &mut buf[..])? {
@@ -547,6 +741,7 @@ impl<P: Process> Job<P> {
                     Transfer::Progress(n) => {
                         ensure!((1..=buf.len()).contains(&n), "invalid pipe read");
                         queue.push(&buf[..n]);
+                        log.push(&buf[..n]);
                     }
                 }
             }
@@ -584,6 +779,161 @@ impl<P: Process> Job<P> {
             stream.pump_at(now, |offset, bytes| {
                 send(Message::Output(name, offset, bytes))
             })?;
+        }
+        Ok(())
+    }
+
+    /// Current exclusive end offsets of both output streams.
+    pub fn observe_ends(&self) -> [u64; 2] {
+        [self.observer_log[0].end(), self.observer_log[1].end()]
+    }
+
+    /// Open a read-only observer cursor against a dispatched command.
+    /// Validates both requested offsets and any live-only floor before returning.
+    pub fn observe_open(&self, floor: [u64; 2], offsets: [Option<u64>; 2]) -> ObserveOpen {
+        if self.input.offset() < u64::from(self.spec.length)
+            || (self.child.is_none() && self.status().exit.is_none())
+        {
+            return ObserveOpen::Unavailable;
+        }
+        let avail = [
+            self.observer_log[0].base().max(floor[0]),
+            self.observer_log[1].base().max(floor[1]),
+        ];
+        for i in 0..2 {
+            if let Some(n) = offsets[i] {
+                if n < floor[i] {
+                    return ObserveOpen::Forbidden;
+                }
+                if n > self.observer_log[i].end() {
+                    return ObserveOpen::Unavailable;
+                }
+            }
+        }
+        for i in 0..2 {
+            if offsets[i].is_some_and(|n| n < self.observer_log[i].base()) {
+                return ObserveOpen::Gap(avail);
+            }
+        }
+        let start = [
+            offsets[0].unwrap_or(avail[0]),
+            offsets[1].unwrap_or(avail[1]),
+        ];
+        ObserveOpen::Ready(Box::new(Observer {
+            streams: [
+                StreamCursor::starting_at(floor[0], start[0]),
+                StreamCursor::starting_at(floor[1], start[1]),
+            ],
+            last: None,
+        }))
+    }
+
+    /// Handle an observer message. Takes `&self` so an observer can never
+    /// mutate primary consumer acknowledgments, stdin, child, or exit state.
+    pub fn observe_receive(
+        &self,
+        observer: &mut Observer,
+        msg: ObserveMessage<'_>,
+    ) -> ObserveReceipt {
+        match msg {
+            ObserveMessage::Poll(acks) => {
+                for (stream, ack) in observer.streams.iter_mut().zip(acks) {
+                    stream.acknowledge(ack);
+                }
+                ObserveReceipt::Contact
+            }
+            ObserveMessage::Leave => ObserveReceipt::Leave,
+            ObserveMessage::Output(..) | ObserveMessage::Status(_) => ObserveReceipt::Ignored,
+        }
+    }
+
+    /// Emit status and eligible frames from the bounded observer log.
+    /// Takes `&self` so observer backpressure or eviction never affects the job.
+    pub fn observe_send(
+        &self,
+        observer: &mut Observer,
+        now: Duration,
+        mut send: impl FnMut(ObserveMessage<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        let truncated = self.stop_reason.is_some();
+        let eof = if truncated {
+            self.output.each_ref().map(|s| Some(s.end()))
+        } else {
+            self.eof
+        };
+        let mut base = [0u64; 2];
+        let mut gap = [None; 2];
+        for i in 0..2 {
+            let log = &self.observer_log[i];
+            let stream = &mut observer.streams[i];
+            let avail = log.base().max(stream.floor);
+            if log.base() > stream.cursor || stream.gap.is_some() {
+                stream.gap = Some(avail);
+                stream.inflight.clear();
+            }
+            base[i] = stream.cursor;
+            gap[i] = stream.gap;
+        }
+        let status = ObserveStatus {
+            base,
+            eof,
+            gap,
+            truncated,
+        };
+        if observer
+            .last
+            .is_none_or(|(prev, at)| status != prev || now.saturating_sub(at) >= HEARTBEAT)
+            && send(ObserveMessage::Status(status))?
+        {
+            observer.last = Some((status, now));
+        }
+        for i in 0..2 {
+            let log = &self.observer_log[i];
+            let stream = &mut observer.streams[i];
+            if stream.gap.is_some() {
+                continue;
+            }
+            while stream.inflight.len() < WINDOW && stream.next < log.end() {
+                let Some(chunk) = log.chunk_at(stream.next) else {
+                    stream.gap = Some(log.base().max(stream.floor));
+                    stream.inflight.clear();
+                    break;
+                };
+                let len = chunk.len().min(MAX_INPUT);
+                stream.inflight.push_back((stream.next, len, None));
+                stream.next += len as u64;
+            }
+            if stream.gap.is_some() {
+                continue;
+            }
+            let name = OUTPUTS[i];
+            let mut hit_gap = false;
+            for frame in stream
+                .inflight
+                .iter_mut()
+                .filter(|(_, _, at)| {
+                    at.is_none_or(|sent| now.saturating_sub(sent) >= OBSERVER_RETRY)
+                })
+                .take(12)
+            {
+                let Some(chunk) = log.chunk_at(frame.0) else {
+                    hit_gap = true;
+                    break;
+                };
+                if chunk.len() < frame.1 {
+                    hit_gap = true;
+                    break;
+                }
+                if !send(ObserveMessage::Output(name, frame.0, &chunk[..frame.1]))? {
+                    break;
+                }
+                frame.2 = Some(now);
+                stream.sent = stream.sent.max(frame.0 + frame.1 as u64);
+            }
+            if hit_gap {
+                stream.gap = Some(log.base().max(stream.floor));
+                stream.inflight.clear();
+            }
         }
         Ok(())
     }

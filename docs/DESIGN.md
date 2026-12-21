@@ -353,15 +353,32 @@ a reply already released. Neither expiry nor revocation alters the owner,
 job, worker deadline or retained output. Restart loses the record and
 reloads administrator policy.
 
-This tests two signing identities in sequence on one trusted paired
-device. The device can disrupt service, including by displacing the
+A jobs listener can also [enroll an output observer](../README.md#grant-output-observation)
+with a distinct `shellguard-observe:<account>` certificate carrying no
+extensions. The observer receives its own independent attachment scope
+(slot `255`), handover key, receipt slots, and per-stream cursor over a
+bounded FIFO retention buffer. The server's observer receive and send
+methods take an immutable reference to the command state, so an observer
+cannot modify stdin, child state, exit reporting, or the primary
+consumer's acknowledgments. When `--observe-live` is set, the first
+authorized join latches a byte floor that forbids earlier offsets even
+after rekey. A slow observer overtaken by retention receives an explicit
+gap report with the first available offsets; cached `ObserveGap`
+replies are rechecked against the live grant and `SIGUSR1` on retry.
+Owner and observer handovers share the verifier slot while keeping
+independent move-ACK receipts so both survive a lost confirmation on
+the same handshake.
+
+The owner, optional status reader and optional output observer share one
+trusted paired device. One observer can follow a command while the owner
+collects output. A second client can disrupt service by displacing the
 transport path. There is no isolation from a client that can use the
 owner's key or read the owner's process. Supporting separate devices or
-concurrent viewers requires independent peer and attachment routing.
+additional observers requires independent peer and attachment routing.
 
-Inspection neither attaches nor refreshes the job. Only attach and recover
-issue fresh attachment secrets. Rekey moves an existing attachment as in
-V0.1. If an attachment ends after writing part of a record to the PTY,
+Inspection neither attaches nor refreshes the job. Attach, Recover and
+Observe issue fresh attachment secrets. Rekey moves an existing attachment
+as in V0.1. If an attachment ends after writing part of a record to the PTY,
 the guard refuses another driver for that job. The owner can inspect and
 stop it. This conservative rule avoids appending new input to an unknown
 prefix.

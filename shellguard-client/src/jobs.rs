@@ -18,12 +18,215 @@
 //! same job with a new login to find out whether the server has the
 //! complete plan or which generation to use for another upload.
 
-use crate::login::LOGIN_TIMEOUT;
+use crate::{RETRY as POLL_RETRY, login::LOGIN_TIMEOUT};
 use alloc::vec::Vec;
 use anyhow::{Result, bail, ensure};
 use core::time::Duration;
-use shellguard_protocol::{Delivery, Hash, Id, MAX_INPUT, Msg, jobs::JobRef, pipe::MAX_ARGS};
+use shellguard_protocol::{
+    Delivery, Hash, Id, MAX_INPUT, Msg,
+    jobs::{JobRef, ObserveMessage, ObserveStatus},
+    pipe::{MAX_ARGS, Output, Receiver},
+};
 use zeroize::Zeroizing;
+
+struct Destination {
+    pending: Receiver,
+    committed: u64,
+    eof: Option<u64>,
+    gap: Option<u64>,
+}
+
+impl Destination {
+    fn starting_at(base: u64) -> Self {
+        Self {
+            pending: Receiver::starting_at(base),
+            committed: base,
+            eof: None,
+            gap: None,
+        }
+    }
+
+    fn flushed(&self) -> bool {
+        self.pending.front().is_none() && self.committed == self.pending.offset()
+    }
+}
+
+fn stream_index(stream: Output) -> usize {
+    match stream {
+        Output::Stdout => 0,
+        Output::Stderr => 1,
+    }
+}
+
+/// Read-only client cursor for an independent output observer attachment.
+/// Contains no stdin sender, exit code, or owner completion authority.
+pub struct Observer {
+    requested: [Option<u64>; 2],
+    outputs: Option<[Destination; 2]>,
+    truncated: bool,
+    sent: Option<[u64; 2]>,
+    next: Duration,
+}
+
+impl Observer {
+    /// Construct an observer expecting `offsets` (or the server's first
+    /// available offsets when omitted).
+    pub fn new(offsets: [Option<u64>; 2]) -> Self {
+        Self {
+            requested: offsets,
+            outputs: None,
+            truncated: false,
+            sent: None,
+            next: Duration::ZERO,
+        }
+    }
+
+    /// Apply an authenticated observer message after checking scope and binding.
+    pub fn receive(&mut self, msg: ObserveMessage<'_>) -> Result<()> {
+        match msg {
+            ObserveMessage::Status(ObserveStatus {
+                base,
+                eof,
+                gap,
+                truncated,
+            }) => {
+                if self.outputs.is_none() {
+                    ensure!(
+                        self.requested
+                            .iter()
+                            .zip(base)
+                            .zip(gap)
+                            .all(|((n, start), g)| g.is_some() || n.is_none_or(|n| n == start)),
+                        "server changed requested observer offset"
+                    );
+                }
+                let outputs = self
+                    .outputs
+                    .get_or_insert_with(|| base.map(Destination::starting_at));
+                for ((output, end), missing) in outputs.iter_mut().zip(eof).zip(gap) {
+                    output.eof = output.eof.or(end);
+                    if let Some(avail) = missing {
+                        output.gap = Some(avail);
+                    }
+                }
+                self.truncated |= truncated;
+            }
+            ObserveMessage::Output(stream, offset, bytes) => {
+                if let Some(outputs) = &mut self.outputs {
+                    let output = &mut outputs[stream_index(stream)];
+                    if output.gap.is_none() {
+                        output.pending.insert(offset, bytes);
+                    }
+                }
+            }
+            ObserveMessage::Poll(_) | ObserveMessage::Leave => {}
+        }
+        Ok(())
+    }
+
+    /// True once initial status established both starting offsets.
+    pub fn outputs_ready(&self) -> bool {
+        self.outputs.is_some()
+    }
+
+    /// Offer contiguous buffered bytes to a local writer without skipping.
+    pub fn queue_output(
+        &mut self,
+        stream: Output,
+        mut enqueue: impl FnMut(&[u8]) -> Result<bool>,
+    ) -> Result<()> {
+        if let Some(outputs) = &mut self.outputs {
+            let output = &mut outputs[stream_index(stream)];
+            while let Some(bytes) = output.pending.front() {
+                if !enqueue(bytes)? {
+                    break;
+                }
+                output.pending.advance();
+            }
+        }
+        Ok(())
+    }
+
+    /// Advance local committed offset after a completed write.
+    pub fn written(&mut self, stream: Output, count: usize) -> Result<()> {
+        let Some(outputs) = &mut self.outputs else {
+            bail!("observer output is not ready");
+        };
+        let output = &mut outputs[stream_index(stream)];
+        ensure!(
+            count as u64 <= output.pending.offset() - output.committed,
+            "write exceeds queued observer output"
+        );
+        output.committed += count as u64;
+        Ok(())
+    }
+
+    /// True once the stream reached EOF or flushed all contiguous pre-gap bytes.
+    pub fn output_closed(&self, stream: Output) -> bool {
+        self.outputs.as_ref().is_some_and(|outputs| {
+            let output = &outputs[stream_index(stream)];
+            output.eof == Some(output.committed) || (output.gap.is_some() && output.flushed())
+        })
+    }
+
+    /// Report any retention gap once contiguous pre-gap bytes are flushed.
+    pub fn gap(&self) -> Option<[Option<u64>; 2]> {
+        let outputs = self.outputs.as_ref()?;
+        if !outputs.iter().any(|o| o.gap.is_some()) {
+            return None;
+        }
+        let all_flushed = outputs.iter().all(|o| o.gap.is_none() || o.flushed());
+        all_flushed.then(|| outputs.each_ref().map(|o| o.gap))
+    }
+
+    /// True once both streams reached EOF without hitting a gap.
+    /// Returns `Some(truncated)` if the job ended early.
+    pub fn finished(&self) -> Option<bool> {
+        let outputs = self.outputs.as_ref()?;
+        if outputs.iter().any(|o| o.gap.is_some()) {
+            return None;
+        }
+        outputs
+            .iter()
+            .all(|o| o.eof == Some(o.committed))
+            .then_some(self.truncated)
+    }
+
+    fn acks(&self) -> [u64; 2] {
+        self.outputs
+            .as_ref()
+            .map_or([0; 2], |outputs| outputs.each_ref().map(|o| o.committed))
+    }
+
+    /// Poll immediately after a handover without rewinding local progress.
+    pub fn resend(&mut self) {
+        self.next = Duration::ZERO;
+    }
+
+    /// True when a keepalive ping is due while waiting for a sending binding.
+    pub fn ping_due(&mut self, now: Duration) -> bool {
+        if now < self.next {
+            return false;
+        }
+        self.next = now.saturating_add(POLL_RETRY);
+        true
+    }
+
+    /// Send cumulative observer acknowledgments on change and every `POLL_RETRY`.
+    pub fn pump(
+        &mut self,
+        now: Duration,
+        mut send: impl FnMut(ObserveMessage<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        let acks = self.acks();
+        if now >= self.next || self.sent != Some(acks) {
+            send(ObserveMessage::Poll(acks))?;
+            self.sent = Some(acks);
+            self.next = now.saturating_add(POLL_RETRY);
+        }
+        Ok(())
+    }
+}
 
 // Go back to the oldest missing part on a stall. Keep the receiver
 // contiguous, even on high-RTT paths. Never renew the upload lease.
@@ -236,6 +439,73 @@ mod tests {
                 .is_err()
         );
         assert_eq!(upload.acked, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn observer_validates_offsets_reports_gaps_after_flush_and_resends() -> Result<()> {
+        let mut obs = Observer::new([Some(50), None]);
+        // Output before initial status is ignored.
+        obs.receive(ObserveMessage::Output(Output::Stdout, 50, b"early"))?;
+        assert!(!obs.outputs_ready());
+        // Mismatched initial offset without a gap fails closed.
+        assert!(
+            obs.receive(ObserveMessage::Status(ObserveStatus {
+                base: [49, 0],
+                eof: [None; 2],
+                gap: [None; 2],
+                truncated: false,
+            }))
+            .is_err()
+        );
+        obs.receive(ObserveMessage::Status(ObserveStatus {
+            base: [50, 10],
+            eof: [None, Some(10)],
+            gap: [None; 2],
+            truncated: false,
+        }))?;
+        assert!(obs.outputs_ready());
+        assert!(obs.output_closed(Output::Stderr));
+        assert!(!obs.output_closed(Output::Stdout));
+
+        obs.receive(ObserveMessage::Output(Output::Stdout, 50, b"abc"))?;
+        obs.receive(ObserveMessage::Status(ObserveStatus {
+            base: [50, 10],
+            eof: [None, Some(10)],
+            gap: [Some(100), None],
+            truncated: false,
+        }))?;
+        // Output and a gap can arrive before the first writer poll.
+        assert!(!obs.output_closed(Output::Stdout));
+        assert!(obs.gap().is_none());
+        let mut out = Vec::new();
+        obs.queue_output(Output::Stdout, |b| {
+            out.extend_from_slice(b);
+            Ok(true)
+        })?;
+        assert_eq!(out, b"abc");
+        assert!(obs.gap().is_none());
+        assert!(!obs.output_closed(Output::Stdout));
+        obs.written(Output::Stdout, 3)?;
+        assert!(obs.output_closed(Output::Stdout));
+        assert_eq!(obs.gap(), Some([Some(100), None]));
+        assert!(obs.finished().is_none());
+
+        let mut polled = Vec::new();
+        obs.pump(Duration::ZERO, |m| {
+            if let ObserveMessage::Poll(acks) = m {
+                polled.push(acks);
+            }
+            Ok(true)
+        })?;
+        obs.resend();
+        obs.pump(Duration::ZERO, |m| {
+            if let ObserveMessage::Poll(acks) = m {
+                polled.push(acks);
+            }
+            Ok(true)
+        })?;
+        assert_eq!(polled, vec![[53, 10], [53, 10]]);
         Ok(())
     }
 }

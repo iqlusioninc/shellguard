@@ -165,6 +165,8 @@ pub enum Msg<'a> {
     JobPart(JobRef, Id, u32, &'a [u8]),
     /// Acknowledge the exclusive end of an accepted upload fragment.
     JobAck(JobRef, Id, u32),
+    /// Independent read-only output observer traffic for an enrolled grant.
+    Observe(Scope, #[serde(borrow)] crate::jobs::ObserveMessage<'a>),
 }
 
 /// A viewer's progress on a screen transfer. Start with [`Request::default`]
@@ -211,7 +213,8 @@ impl Msg<'_> {
             Self::Hello(_, _, _, SessionRequest::Jobs(_))
             | Self::Login(_, LoginReply::Jobs(_))
             | Self::JobPart(..)
-            | Self::JobAck(..) => JOBS_MAGIC,
+            | Self::JobAck(..)
+            | Self::Observe(..) => JOBS_MAGIC,
             _ => MAGIC,
         }
     }

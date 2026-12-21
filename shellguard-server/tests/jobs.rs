@@ -512,3 +512,314 @@ fn run_trace(spec: Command, steps: [Step; 5]) -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn output_observer_cursors_floor_gaps_and_revocation_are_independent() -> Result<()> {
+    use shellguard_protocol::jobs::{ObserveMessage, ObserveStatus};
+    use shellguard_server::{
+        jobs::ObserverPolicy,
+        pipe::{ObserveOpen, ObserveReceipt},
+    };
+
+    const OBSERVER: u8 = 9;
+    let ttl = Duration::from_secs(10);
+    let mut w = Window::<u8, Hash>::with_readers(
+        OWNER,
+        OP.window,
+        ZERO,
+        None,
+        Some(ObserverPolicy {
+            subject: OBSERVER,
+            lifetime: ttl,
+            live_only: true,
+        }),
+    )
+    .unwrap();
+    let (spec, argv) = Command::encode_bytes("obs".parse().unwrap(), &[b"echo"], 90)?;
+    assert!(matches!(
+        w.authorize(&OWNER)
+            .unwrap()
+            .claim(OP, JOB, Plan::Command(spec), ZERO, Some(DEADLINE)),
+        Decision::Proceed(())
+    ));
+    w.authorize(&OWNER)
+        .unwrap()
+        .stage(ZERO, stage(spec), UPLOAD, PATH, 0..100)
+        .unwrap();
+    assert_eq!(
+        w.part(
+            Time {
+                elapsed: ZERO,
+                unix: Some(1)
+            },
+            PATH,
+            JOB,
+            UPLOAD,
+            (0, &argv),
+            || Some(READY)
+        ),
+        Some(spec.length)
+    );
+    assert!(
+        w.authorize_observe(&OBSERVER, JOB, ZERO, || [0, 0])
+            .is_none()
+    );
+    assert!(matches!(
+        w.authorize(&OWNER).unwrap().start(ZERO, JOB, READY),
+        Decision::Proceed(_)
+    ));
+    // Owner and unauthorized keys cannot open observe.
+    assert!(w.authorize_observe(&OWNER, JOB, ZERO, || [0, 0]).is_none());
+    assert!(w.authorize_observe(&10, JOB, ZERO, || [0, 0]).is_none());
+
+    struct FixedChild {
+        chunks: VecDeque<Vec<u8>>,
+        eof: bool,
+    }
+    impl Process for FixedChild {
+        fn write(&mut self, _: &[u8]) -> Result<Transfer> {
+            Ok(Transfer::Closed)
+        }
+        fn close_input(&mut self) {}
+        fn read(&mut self, stream: Output, buf: &mut [u8]) -> Result<Transfer> {
+            if stream == Output::Stderr {
+                return Ok(if self.eof {
+                    Transfer::Closed
+                } else {
+                    Transfer::Pending
+                });
+            }
+            if let Some(chunk) = self.chunks.pop_front() {
+                buf[..chunk.len()].copy_from_slice(&chunk);
+                Ok(Transfer::Progress(chunk.len()))
+            } else if self.eof {
+                Ok(Transfer::Closed)
+            } else {
+                Ok(Transfer::Pending)
+            }
+        }
+        fn try_wait(&mut self) -> Result<Option<Exit>> {
+            Ok(self.eof.then_some(Exit::Code(0)))
+        }
+    }
+
+    // Retain only 10 bytes per stream for observers.
+    let mut job = Job::staged_with_observer_log(spec, ZERO, 10)?;
+    assert!(job.start_staged(
+        &argv,
+        || Ok(ZERO),
+        || true,
+        |_, _, _| Ok(Some(FixedChild {
+            chunks: VecDeque::from([b"01234".to_vec(), b"56789".to_vec()]),
+            eof: false,
+        })),
+    ));
+    job.poll(|| Ok(ZERO), || true, |_, _, _| unreachable!());
+    // Primary sends 10 bytes and acks only 6; observer joins live at byte 6.
+    let mut primary_out = Vec::new();
+    job.send(ZERO, |m| {
+        if let shellguard_protocol::pipe::Message::Output(Output::Stdout, _, b) = m {
+            primary_out.extend_from_slice(b);
+        }
+        Ok(true)
+    })?;
+    assert_eq!(primary_out, b"0123456789");
+    let _ = job.receive(shellguard_protocol::pipe::Message::Poll([6, 0], None));
+    assert_eq!(job.status().base, [6, 0]);
+
+    let floor = w
+        .authorize_observe(&OBSERVER, JOB, ZERO, || job.observe_ends())
+        .unwrap();
+    // Live-only latches [10, 0] on first join.
+    assert_eq!(floor, [10, 0]);
+    assert!(matches!(
+        job.observe_open(floor, [Some(0), None]),
+        ObserveOpen::Forbidden
+    ));
+    assert!(matches!(
+        job.observe_open(floor, [Some(9), None]),
+        ObserveOpen::Forbidden
+    ));
+    assert!(matches!(
+        job.observe_open(floor, [Some(11), None]),
+        ObserveOpen::Unavailable
+    ));
+    let ObserveOpen::Ready(mut obs) = job.observe_open(floor, [None, None]) else {
+        panic!("expected ready observer");
+    };
+    // Push 6 more bytes so retention evicts [0, 6) and advances base to 6.
+    job.process_mut()
+        .unwrap()
+        .chunks
+        .push_back(b"abcdef".to_vec());
+    job.poll(|| Ok(ZERO), || true, |_, _, _| unreachable!());
+    let mut seen = Vec::new();
+    let mut status = None;
+    job.observe_send(&mut obs, ZERO, |m| {
+        match m {
+            ObserveMessage::Output(Output::Stdout, off, b) => seen.push((off, b.to_vec())),
+            ObserveMessage::Status(s) => status = Some(s),
+            _ => {}
+        }
+        Ok(true)
+    })?;
+    assert_eq!(seen, vec![(10, b"abcdef".to_vec())]);
+    assert_eq!(
+        status,
+        Some(ObserveStatus {
+            base: [10, 0],
+            eof: [None, None],
+            gap: [None, None],
+            truncated: false,
+        })
+    );
+    // Out-of-range ACKs (below floor or above sent) are ignored.
+    assert_eq!(
+        job.observe_receive(&mut obs, ObserveMessage::Poll([0, 0])),
+        ObserveReceipt::Contact
+    );
+    assert_eq!(
+        job.observe_receive(&mut obs, ObserveMessage::Poll([99, 0])),
+        ObserveReceipt::Contact
+    );
+    obs.resend();
+    let mut resent = Vec::new();
+    job.observe_send(&mut obs, ZERO, |m| {
+        if let ObserveMessage::Output(Output::Stdout, off, _) = m {
+            resent.push(off);
+        }
+        Ok(true)
+    })?;
+    assert_eq!(resent, vec![10]);
+    // Ack all 16 bytes on observer -> primary still retains [6, 16).
+    assert_eq!(
+        job.observe_receive(&mut obs, ObserveMessage::Poll([16, 0])),
+        ObserveReceipt::Contact
+    );
+    assert_eq!(job.status().base, [6, 0]);
+
+    // Push 12 more bytes while observer sits still -> retention overtakes observer!
+    job.process_mut()
+        .unwrap()
+        .chunks
+        .push_back(b"GHIJKL".to_vec());
+    job.process_mut()
+        .unwrap()
+        .chunks
+        .push_back(b"MNOPQR".to_vec());
+    job.poll(|| Ok(ZERO), || true, |_, _, _| unreachable!());
+    let mut gap_status = None;
+    job.observe_send(&mut obs, ZERO, |m| {
+        if let ObserveMessage::Status(s) = m {
+            gap_status = Some(s);
+        }
+        Ok(true)
+    })?;
+    assert_eq!(gap_status.unwrap().gap, [Some(22), None]);
+    assert!(matches!(
+        job.observe_open([0, 0], [Some(16), None]),
+        ObserveOpen::Gap([22, 0])
+    ));
+    assert!(matches!(
+        job.observe_open(floor, [Some(22), None]),
+        ObserveOpen::Ready(_)
+    ));
+
+    // Expiry & revocation affect only the observer.
+    assert!(!w.observer_live(JOB, ttl));
+    w.revoke_observer();
+    assert!(
+        w.authorize_observe(&OBSERVER, JOB, ZERO, || [0, 0])
+            .is_none()
+    );
+    assert_eq!(
+        w.authorize(&OWNER).unwrap().dispatched(JOB),
+        Some(Plan::Command(spec))
+    );
+    Ok(())
+}
+
+#[test]
+fn dual_attachment_handover_recovers_both_lost_acks() -> Result<()> {
+    use shellguard_protocol::handover::{Claim, HandoverKey, Point};
+    use shellguard_server::handover::{Action, Active, Handover};
+
+    let mut moves = Handover::<u8>::default();
+    let k1 = HandoverKey::from_welcome(&[1; 32])?;
+    let k2 = HandoverKey::from_welcome(&[2; 32])?;
+    let a1 = Active {
+        id: [0x11; 16],
+        binding: 1,
+        epoch: 0,
+    };
+    let a2 = Active {
+        id: [0x22; 16],
+        binding: 1,
+        epoch: 0,
+    };
+    let mv = |moves: &mut Handover<u8>,
+              now: Duration,
+              key: &HandoverKey,
+              a: Active<u8>,
+              attempt: Id,
+              nonce: Hash|
+     -> Result<(Vec<u8>, Msg<'static>)> {
+        moves.challenge(now, attempt, 2, || Ok(nonce))?;
+        let bytes = Claim {
+            id: a.id,
+            from: Point {
+                binding: [1; 32],
+                epoch: a.epoch,
+            },
+            alternate: None,
+        }
+        .sign(key, attempt, nonce, [2; 32])?;
+        let part = Msg::MovePart(attempt, bytes.len() as u16, 0, &bytes);
+        let Some(Action::Verify(proof)) = moves.proof_any(now, 2, part, &[a1, a2]) else {
+            panic!("expected verify");
+        };
+        assert_eq!(proof.id(), a.id);
+        let verified = proof.verify(key, |b| [b; 32])?;
+        let commit = moves.finish(now, Some(verified)).unwrap();
+        let ack = moves.confirm(now, commit).unwrap();
+        Ok((bytes, ack))
+    };
+    let (p1, ack1) = mv(&mut moves, ZERO, &k1, a1, [0xa1; 16], [0xb1; 32])?;
+    let (p2, ack2) = mv(
+        &mut moves,
+        Duration::from_millis(100),
+        &k2,
+        a2,
+        [0xa2; 16],
+        [0xb2; 32],
+    )?;
+    let m1 = Active {
+        binding: 2,
+        epoch: 1,
+        ..a1
+    };
+    let m2 = Active {
+        binding: 2,
+        epoch: 1,
+        ..a2
+    };
+    let r1 = moves.proof_any(
+        ZERO,
+        2,
+        Msg::MovePart([0xa1; 16], p1.len() as u16, 0, &p1),
+        &[m1, m2],
+    );
+    let r2 = moves.proof_any(
+        ZERO,
+        2,
+        Msg::MovePart([0xa2; 16], p2.len() as u16, 0, &p2),
+        &[m1, m2],
+    );
+    assert!(
+        matches!((r1, ack1), (Some(Action::Retry(Msg::Moved(a, n, 1))), Msg::Moved(b, m, 1)) if (a, n) == (b, m))
+    );
+    assert!(
+        matches!((r2, ack2), (Some(Action::Retry(Msg::Moved(a, n, 1))), Msg::Moved(b, m, 1)) if (a, n) == (b, m))
+    );
+    Ok(())
+}

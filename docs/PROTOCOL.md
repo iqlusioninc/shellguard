@@ -1011,7 +1011,7 @@ login selections, including recovery by label. Neither end negotiates or
 retries in another mode.
 
 Use the [wire format](#wire-format) and 1,100-byte limit above. Exactly
-four message forms use the header `53 47 4b` (`SGK`). Reject the previous
+five message forms use the header `53 47 4b` (`SGK`). Reject the previous
 private marker `53 47 4a` (`SGJ`). That experiment discarded command
 results on Stop and reader Cancel. A mixed pair must fail before either
 side authorizes work.
@@ -1022,9 +1022,10 @@ side authorizes work.
 | 5 | S | `Login(attempt: Id, Jobs(reply))` |
 | 25 | C | `JobPart(job: JobRef, upload: Id, offset: u32, data: Bytes)` |
 | 26 | S | `JobAck(job: JobRef, upload: Id, end: u32)` |
+| 27 | Both | `Observe(scope: Scope, message: ObserveMessage)` |
 
 Reject a mismatched header and message. Challenge, proof delivery,
-ordinary login errors, Welcome, handover and attachment traffic retain
+ordinary login errors, Welcome, handover and owner attachment traffic retain
 their V0.1 encodings. Each action uses a [signed login](#signed-message)
 with `BE32(75)` replacing `BE32(5)` in the login message only. Sign the
 full canonical selection, including the outer `SessionRequest` tag 5.
@@ -1052,10 +1053,12 @@ byte in wire order. The `Command` fields below match [Exec](#login).
 | 9 | `Stop(job: JobRef)` |
 | 10 | `Discard(job: JobRef)` |
 | 11 | `Status(job: JobRef)` |
+| 12 | `Observe(job: JobRef, offsets: Pair<u64?>)` |
 
-The outer `LoginReply` tag for Jobs is 6. Successful Attach and Recover
-use Welcome. All other successful actions return a decision without an
-attachment or continuity key.
+The outer `LoginReply` tag for Jobs is 6. Successful Attach, Recover and
+Observe requests use Welcome. Observe reserves slot `255` for the
+[output observer](#output-observer-extension). All other successful
+actions return a decision without an attachment or continuity key.
 
 | Tag | Reply | Meaning |
 | ---: | --- | --- |
@@ -1068,6 +1071,7 @@ attachment or continuity key.
 | 6 | `Status(JobRef, State)` | Detailed owner snapshot for the exact job. |
 | 7 | `Summary(JobRef, Summary)` | Restricted reader snapshot for the exact job. |
 | 8 | `DeadlineRefused` | Reserve cannot fit the worker lifetime. No claim occurred. |
+| 9 | `ObserveGap(JobRef, Pair<u64>)` | An observer offset was evicted. The pair gives the first available stdout and stderr offsets, in that order. |
 
 For requests 0 through 10 the guard authenticates the owner before disclosing a match. An unused
 window lasts 60 seconds from issue. Asking again during that interval
@@ -1229,3 +1233,25 @@ include the SSH string length. The signed login begins with `00 00 00 4b`.
 | Stopped command with 5 and 6 unread bytes | `53 47 4b 05 A 06 06 J 04 04 01 00 00 00 00 00 00 00 05 06 01 02` |
 | JobPart at offset 960 | `53 47 4b 19 J U c0 07 02 61 00` |
 | JobAck through byte 961 | `53 47 4b 1a J U c2 07` |
+| Hello for Observe (`[Some(50), None]`) | `53 47 4b 02 A 00 00 05 0c J 01 32 00` |
+| Login with ObserveGap (`[64, 0]`) | `53 47 4b 05 A 06 09 J 40 00` |
+| Observe Leave (epoch 0) | `53 47 4b 1b J 00 03` |
+
+### Output observer extension
+
+The opt-in jobs envelope (`SGK`) also carries read-only output observer
+messages under `Request::Observe(JobRef, Pair<u64?>)` (tag `12`),
+`Reply::ObserveGap(JobRef, Pair<u64>)` (tag `9`), and
+`Msg::Observe(Scope, ObserveMessage)` (tag `27`). An observer certificate
+MUST carry exactly one principal, `shellguard-observe:<account>`, and no
+extensions or critical options. Its welcome uses reserved slot `255`
+(`OBSERVE_SLOT`), disjoint from command slot `0` and PTY slots `1..=4`.
+
+`ObserveMessage` tags are `0` `Poll(Pair<u64>)`, `1`
+`Output(Output, u64, Bytes)`, `2` `Status(ObserveStatus)`, and `3`
+`Leave`. `ObserveStatus` encodes `(base: Pair<u64>, eof: Pair<u64?>,
+gap: Pair<u64?>, truncated: bool)` and discloses no stdin offset, exit
+code, or owner recovery state. Observer acknowledgments advance only the
+observer's own cursor and never release the primary consumer's buffer or
+apply backpressure to the child process. Cached `ObserveGap` replies
+recheck the window, live grant, and revocation before sending or retry.

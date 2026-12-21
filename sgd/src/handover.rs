@@ -59,7 +59,7 @@ impl Handover {
         link: &mut ServerLink,
         binding: ReplyPath,
         msg: Msg<'_>,
-        active: Option<Active<'_>>,
+        active: &[Active<'_>],
     ) -> Result<()> {
         if !binding.is_current(link) {
             return Ok(());
@@ -74,20 +74,30 @@ impl Handover {
         // A challenge can be answered only for an existing attachment.
         // An exact retry after a lost ACK can recover the earlier reply
         // without advancing the epoch a second time.
-        let Some(active) = active else { return Ok(()) };
-        let predecessor = handover::Active {
-            id: active.id,
-            binding: active.binding,
-            epoch: active.epoch,
-        };
-        match self.moves.proof(now, binding, msg, predecessor) {
+        if active.is_empty() {
+            return Ok(());
+        }
+        let candidates: Vec<handover::Active<ReplyPath>> = active
+            .iter()
+            .map(|a| handover::Active {
+                id: a.id,
+                binding: a.binding,
+                epoch: a.epoch,
+            })
+            .collect();
+        match self.moves.proof_any(now, binding, msg, &candidates) {
             Some(Action::Retry(reply)) => {
                 binding.send(link, reply)?;
             }
             Some(Action::Verify(proof)) => {
+                // Match the exact attachment ID before borrowing its key.
                 // A queued worker cannot keep a retired key alive. Once
                 // running, its result still needs a live grant at commit.
-                let key = Arc::downgrade(active.key);
+                let Some(owner) = active.iter().find(|a| a.id == proof.id()) else {
+                    self.moves.finish(self.origin.elapsed(), None);
+                    return Ok(());
+                };
+                let key = Arc::downgrade(owner.key);
                 let task = thread::Builder::new()
                     .name("sgd-handover".into())
                     .spawn(move || {

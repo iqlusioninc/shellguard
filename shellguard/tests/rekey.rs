@@ -9,6 +9,7 @@
 #[allow(dead_code, unused_imports)]
 #[path = "../src/client.rs"]
 mod client;
+#[allow(dead_code)]
 #[path = "../src/exec.rs"]
 mod exec;
 #[allow(dead_code, unused_imports)]
