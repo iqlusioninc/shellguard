@@ -10,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use core::time::Duration;
 use shellguard_protocol::{
     MAX_INPUT, SessionName,
+    jobs::Termination,
     pipe::{Command, Exit, Message, OUTPUTS, Output, Receiver, Sender, Status},
 };
 use zeroize::Zeroizing;
@@ -52,8 +53,27 @@ pub enum Receipt {
     Contact,
     /// An invalid finish or a message for the other direction.
     Ignored,
-    /// A cancellation or complete receipt. Drop the job and acknowledge closure.
+    /// End the attachment. A jobs-mode Cancel releases only the reader.
+    /// V0.1 Cancel and a validated Finish also release the job.
     Close,
+}
+
+/// Only the V0.1 stream can consume argv and stdin through Pipe::Input.
+/// Staged commands have a separate, single-use start gate and no stdin.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Input {
+    Stream,
+    Staged,
+    Closed,
+}
+
+// A local decision can end collection independently of a worker report.
+#[derive(Clone, Copy)]
+enum Failure {
+    LaunchFailed,
+    TimedOut,
+    IoError,
+    Stopped,
 }
 
 /// Bounded stream windows and process state for one signed command.
@@ -63,12 +83,13 @@ pub struct Job<P> {
     input: Receiver,
     written: usize,
     fin: Option<u64>,
-    input_closed: bool,
+    mode: Input,
     child: Option<P>,
     deadline: Duration,
     output: [Sender; 2],
     eof: [Option<u64>; 2],
     exit: Option<Exit>,
+    stop_reason: Option<Failure>,
     last: Option<(Status, Duration)>,
 }
 
@@ -86,14 +107,61 @@ impl<P: Process> Job<P> {
             input: Receiver::default(),
             written: 0,
             fin: None,
-            input_closed: false,
+            mode: Input::Stream,
             child: None,
             deadline,
             output: Default::default(),
             eof: [None; 2],
             exit: None,
+            stop_reason: None,
             last: None,
         })
+    }
+
+    /// Reserve a command for a separately authorized start. The caller
+    /// stages the immutable argv outside this job. No pipe record can
+    /// launch it, change the staged argv, or supply input to the child.
+    pub fn staged(spec: Command, now: Duration) -> Result<Self> {
+        let mut job = Self::new(spec, now)?;
+        job.mode = Input::Staged;
+        Ok(job)
+    }
+
+    /// Spend one staged launch right before dispatch. Check the original
+    /// deadline and fresh start grant again in the host's launch callback.
+    /// Return true if this call consumed the right, even on an uncertain
+    /// outcome. Inspect the job for the result. A duplicate changes nothing.
+    pub fn start_staged(
+        &mut self,
+        argv: &[u8],
+        mut now: impl FnMut() -> Result<Duration>,
+        live: impl FnOnce() -> bool,
+        launch: impl FnOnce(Command, &[u8], Duration) -> Result<Option<P>>,
+    ) -> bool {
+        if self.mode != Input::Staged {
+            return false;
+        }
+        self.mode = Input::Closed;
+        if self.spec.decode_bytes(argv).is_err() {
+            self.fail(Failure::LaunchFailed);
+            return true;
+        }
+        self.input = Receiver::starting_at(self.spec.length.into());
+        if let Some(exit) = self.deadline_failure(now()) {
+            self.fail(exit);
+        } else if !live() {
+            self.fail(Failure::LaunchFailed);
+        } else {
+            match launch(self.spec, argv, self.deadline) {
+                Ok(Some(mut child)) => {
+                    child.close_input();
+                    self.child = Some(child);
+                }
+                Ok(None) => self.fail(Failure::LaunchFailed),
+                Err(_) => self.fail(self.deadline_failure(now()).unwrap_or(Failure::IoError)),
+            }
+        }
+        true
     }
 
     /// Absolute deadline for admission and dispatch, unchanged by recovery.
@@ -109,7 +177,9 @@ impl<P: Process> Job<P> {
     /// Should the caller discard this job after `quiet` without contact?
     /// A timeout before the full argv can never make a reservation recoverable.
     pub fn abandoned(&self, quiet: Duration) -> bool {
-        let limit = if self.input.offset() < u64::from(self.spec.length) {
+        let limit = if self.mode == Input::Staged {
+            return false;
+        } else if self.input.offset() < u64::from(self.spec.length) {
             Duration::from_secs(15)
         } else {
             RETENTION
@@ -122,7 +192,7 @@ impl<P: Process> Job<P> {
         if let Some(child) = &mut self.child {
             child.close_input();
         }
-        self.input_closed = true;
+        self.mode = Input::Closed;
         self.header = Zeroizing::default();
         self.input = Receiver::starting_at(self.input.offset());
         self.written = 0;
@@ -133,7 +203,7 @@ impl<P: Process> Job<P> {
     pub fn recover(&mut self, id: SessionName, offsets: [Option<u64>; 2]) -> bool {
         if self.spec.id != id
             || self.input.offset() < u64::from(self.spec.length)
-            || self.child.is_none() && self.exit.is_none()
+            || self.child.is_none() && self.status().exit.is_none()
             || self
                 .output
                 .iter()
@@ -153,14 +223,66 @@ impl<P: Process> Job<P> {
         true
     }
 
-    /// Publish the result only when both output lengths are known.
+    /// The pipe protocol publishes a terminal result with two final lengths.
+    /// On abort these lengths describe the retained prefix, even if the
+    /// worker already reported an exit and unread bytes were lost.
     pub fn status(&self) -> Status {
+        let mut status = self.observed();
+        if let Some(reason) = self.stop_reason {
+            status.exit = Some(match reason {
+                Failure::LaunchFailed => Exit::LaunchFailed,
+                Failure::TimedOut => Exit::TimedOut,
+                // The existing pipe protocol has no operator-stop result.
+                Failure::Stopped | Failure::IoError => Exit::IoError,
+            });
+            status.eof = self.output.each_ref().map(|s| Some(s.end()));
+        } else if self.eof.contains(&None) {
+            status.exit = None;
+        }
+        status
+    }
+
+    fn observed(&self) -> Status {
         Status {
             input: self.input.offset(),
-            input_closed: self.input_closed,
+            input_closed: self.mode != Input::Stream,
             base: self.output.each_ref().map(Sender::base),
             eof: self.eof,
-            exit: self.exit.filter(|_| self.eof.iter().all(Option::is_some)),
+            exit: self.exit.or_else(|| {
+                matches!(self.stop_reason, Some(Failure::LaunchFailed))
+                    .then_some(Exit::LaunchFailed)
+            }),
+        }
+    }
+
+    /// Keep the process result and observed EOFs independent of a local
+    /// abort. Only offsets from base through sent are eligible for recovery.
+    /// This snapshot cannot acknowledge bytes or authorize recovery.
+    pub fn inspection(&self) -> (Status, [u64; 2], [u64; 2], Option<Termination>) {
+        let streams = self.output.each_ref();
+        (
+            self.observed(),
+            streams.map(Sender::sent),
+            streams.map(Sender::end),
+            match self.stop_reason {
+                None | Some(Failure::LaunchFailed) => None,
+                Some(Failure::TimedOut) => Some(Termination::TimedOut),
+                Some(Failure::IoError) => Some(Termination::IoError),
+                Some(Failure::Stopped) => Some(Termination::Stopped),
+            },
+        )
+    }
+
+    /// Drop the process handle and freeze the retained prefixes. A prior
+    /// terminal result (including an abort) wins over a late or repeated stop.
+    /// This makes no claim that the process or its descendants have exited.
+    pub fn request_stop(&mut self) {
+        if self.status().exit.is_some() {
+            // Release any remaining supervision handle even when the
+            // worker already reported completion. Keep all observations.
+            self.child.take();
+        } else {
+            self.fail(Failure::Stopped);
         }
     }
 
@@ -168,7 +290,7 @@ impl<P: Process> Job<P> {
     pub fn receive(&mut self, msg: Message<'_>) -> Receipt {
         match msg {
             Message::Input(offset, bytes) => {
-                if !self.input_closed {
+                if self.mode == Input::Stream {
                     self.input.insert(offset, bytes);
                 }
             }
@@ -183,8 +305,9 @@ impl<P: Process> Job<P> {
                 }
             }
             Message::Finish(acks) => {
-                return if self.exit.is_some()
-                    && self.eof == acks.map(Some)
+                let status = self.status();
+                return if status.exit.is_some()
+                    && status.eof == acks.map(Some)
                     && self.output.iter().zip(acks).all(|(s, n)| s.can_resume(n))
                 {
                     Receipt::Close
@@ -215,25 +338,25 @@ impl<P: Process> Job<P> {
             return;
         }
         if let Some(exit) = self.deadline_failure(now()) {
-            self.stop(exit);
+            self.fail(exit);
             return;
         }
-        if !self.input_closed
+        if self.mode == Input::Stream
             && let Err(failure) = self.write(&mut now, &mut live, launch)
         {
-            self.stop(self.deadline_failure(now()).unwrap_or(failure));
+            self.fail(self.deadline_failure(now()).unwrap_or(failure));
             return;
         }
         if self.drain().is_err() {
-            self.stop(Exit::IoError);
+            self.fail(Failure::IoError);
         }
     }
 
-    fn deadline_failure(&self, now: Result<Duration>) -> Option<Exit> {
+    fn deadline_failure(&self, now: Result<Duration>) -> Option<Failure> {
         match now {
             Ok(now) if now < self.deadline => None,
-            Ok(_) => Some(Exit::TimedOut),
-            Err(_) => Some(Exit::IoError),
+            Ok(_) => Some(Failure::TimedOut),
+            Err(_) => Some(Failure::IoError),
         }
     }
 
@@ -242,7 +365,7 @@ impl<P: Process> Job<P> {
         now: &mut impl FnMut() -> Result<Duration>,
         live: &mut impl FnMut() -> bool,
         mut launch: impl FnMut(Command, &[u8], Duration) -> Result<Option<P>>,
-    ) -> Result<(), Exit> {
+    ) -> Result<(), Failure> {
         while let Some(bytes) = self.input.front() {
             if let Some(exit) = self.deadline_failure(now()) {
                 return Err(exit);
@@ -253,14 +376,14 @@ impl<P: Process> Job<P> {
             let end = self.input.offset() + bytes.len() as u64;
             if self.fin.is_some_and(|n| end > n) {
                 return Err(if self.child.is_some() {
-                    Exit::IoError
+                    Failure::IoError
                 } else {
-                    Exit::LaunchFailed
+                    Failure::LaunchFailed
                 });
             }
             let Some(child) = &mut self.child else {
                 if end > self.spec.length.into() {
-                    return Err(Exit::LaunchFailed);
+                    return Err(Failure::LaunchFailed);
                 }
                 self.header.extend_from_slice(bytes);
                 self.input.advance();
@@ -269,23 +392,23 @@ impl<P: Process> Job<P> {
                     let _ = self
                         .spec
                         .decode_bytes(&argv)
-                        .map_err(|_| Exit::LaunchFailed)?;
+                        .map_err(|_| Failure::LaunchFailed)?;
                     let child = launch(self.spec, &argv, self.deadline)
-                        .map_err(|_| Exit::IoError)?
-                        .ok_or(Exit::LaunchFailed)?;
+                        .map_err(|_| Failure::IoError)?
+                        .ok_or(Failure::LaunchFailed)?;
                     self.child = Some(child);
                 }
                 continue;
             };
             let pending = &bytes[self.written..];
-            match child.write(pending).map_err(|_| Exit::IoError)? {
+            match child.write(pending).map_err(|_| Failure::IoError)? {
                 Transfer::Pending => return Ok(()),
                 Transfer::Closed => {
                     self.close_input();
                     return Ok(());
                 }
                 Transfer::Progress(n) if n > 0 && n <= pending.len() => self.written += n,
-                Transfer::Progress(_) => return Err(Exit::IoError),
+                Transfer::Progress(_) => return Err(Failure::IoError),
             }
             if self.written < bytes.len() {
                 return Ok(());
@@ -350,11 +473,10 @@ impl<P: Process> Job<P> {
         Ok(())
     }
 
-    fn stop(&mut self, reason: Exit) {
+    fn fail(&mut self, reason: Failure) {
         self.child.take();
         self.close_input();
-        self.exit = Some(reason);
-        self.eof = self.output.each_ref().map(|s| Some(s.end()));
+        self.stop_reason = Some(reason);
     }
 }
 
@@ -405,6 +527,161 @@ mod tests {
 
     fn no_launch(_: Command, _: &[u8], _: Duration) -> Result<Option<Child>> {
         panic!("unexpected launch")
+    }
+
+    #[test]
+    fn staged_start_is_explicit_and_has_no_stdin() -> Result<()> {
+        let name = "staged".parse().unwrap();
+        let (spec, argv) = Command::encode_bytes(name, &[b"cat"], 10)?;
+        let mut job = Job::staged(spec, START)?;
+        // Neither the V0.1 input prefix nor any later input may launch
+        // or feed a job reserved for the separate Start operation.
+        for (at, bytes) in [(0, argv.as_slice()), (u64::from(spec.length), b"bad")] {
+            assert_eq!(job.receive(Message::Input(at, bytes)), Receipt::Contact);
+        }
+        job.poll(|| Ok(START), || true, no_launch);
+        assert_eq!(job.status().input, 0);
+        assert!(!job.recover(name, [None; 2]));
+        assert!(job.start_staged(
+            &argv,
+            || Ok(START + Duration::from_secs(8)),
+            || true,
+            |command, bytes, deadline| {
+                assert_eq!((command, bytes), (spec, argv.as_slice()));
+                assert_eq!(deadline, START + Duration::from_secs(10));
+                Ok(Some(Child {
+                    frames: [1; 2],
+                    eof: [false, true],
+                    exit: Some(Exit::Code(7)),
+                    ..Child::default()
+                }))
+            },
+        ));
+        assert!(!job.start_staged(&argv, || Ok(START), || true, no_launch));
+        assert!(job.process_mut().unwrap().closed);
+        assert!(job.process_mut().unwrap().stdin.is_empty());
+        job.poll(|| Ok(START + Duration::from_secs(9)), || false, no_launch);
+        let before = job.status();
+        assert_eq!(before.exit, None);
+        assert_eq!(before.input, spec.length.into());
+        assert!(before.input_closed);
+        let (snapshot, sent, ends, termination) = job.inspection();
+        assert_eq!(termination, None);
+        assert_eq!(sent, [0; 2]);
+        assert_eq!(snapshot.exit, Some(Exit::Code(7)));
+        assert_eq!(snapshot.eof, [None, Some(4)]);
+        assert_eq!(ends, [4; 2]);
+        assert_eq!(before, job.status());
+        // Inspection did not send these bytes. Recovery cannot release
+        // even a single byte of unsent output on either stream.
+        assert!(!job.recover(name, [Some(1), None]));
+        assert!(job.recover(name, [None; 2]));
+        assert_eq!(job.inspection(), (snapshot, sent, ends, None));
+        job.send(START, |_| Ok(true))?;
+        assert_eq!(job.inspection(), (snapshot, [4; 2], ends, None));
+        // Exit arrived before stdout EOF. Preserve both facts even as
+        // collection ends and the reader gets the buffered suffix.
+        for _ in 0..2 {
+            job.request_stop();
+            assert!(job.process_mut().is_none());
+            assert_eq!(
+                job.inspection(),
+                (snapshot, [4; 2], ends, Some(Termination::Stopped))
+            );
+            assert_eq!(job.status().exit, Some(Exit::IoError));
+            assert_eq!(job.status().eof, ends.map(Some));
+        }
+        assert!(!job.recover(name, [Some(4), Some(5)]));
+        assert_eq!(job.status().base, [0; 2]);
+        assert!(job.recover(name, [Some(4), None]));
+        assert_eq!(job.status().base, [4, 0]);
+        Ok(())
+    }
+
+    #[test]
+    fn stalled_unattached_output_still_expires_at_the_reserved_deadline() -> Result<()> {
+        let (spec, argv) = Command::encode_bytes("build".parse().unwrap(), &[b"build"], 60)?;
+        for report in [None, Some(Exit::Code(0))] {
+            let mut job = Job::staged(spec, START)?;
+            assert!(job.start_staged(
+                &argv,
+                || Ok(START),
+                || true,
+                |_, _, _| Ok(Some(Child {
+                    frames: [WINDOW + 1, 1],
+                    eof: [true; 2],
+                    exit: report,
+                    ..Child::default()
+                }))
+            ));
+            job.poll(|| Ok(START), || false, no_launch);
+            let (status, sent, ends, termination) = job.inspection();
+            assert_eq!(status.exit, report);
+            assert_eq!(status.eof, [None, Some(4)]);
+            assert_eq!(termination, None);
+            assert_eq!(sent, [0; 2]);
+            assert_eq!(ends, [(WINDOW * 4) as u64, 4]);
+            let end = job.deadline();
+            job.poll(|| Ok(end), || false, no_launch);
+            assert_eq!(
+                job.inspection(),
+                (status, sent, ends, Some(Termination::TimedOut))
+            );
+            assert_eq!(job.status().exit, Some(Exit::TimedOut));
+            assert_eq!(job.status().eof, ends.map(Some));
+            assert!(job.recover(spec.id, [None; 2]));
+            assert_eq!(
+                job.inspection(),
+                (status, sent, ends, Some(Termination::TimedOut))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn staged_failure_and_uncertain_dispatch_never_reopen_start() -> Result<()> {
+        let name = "staged".parse().unwrap();
+        let (spec, argv) = Command::encode_bytes(name, &[b"cat"], 10)?;
+        let end = START + Duration::from_secs(10);
+        for (bytes, time, live, expected) in [
+            (b"bad\0".as_slice(), START, true, Exit::LaunchFailed),
+            (&argv, START, false, Exit::LaunchFailed),
+            (&argv, end, true, Exit::TimedOut),
+        ] {
+            let mut job = Job::staged(spec, START)?;
+            assert!(job.start_staged(bytes, || Ok(time), || live, no_launch));
+            assert_eq!(job.status().exit, Some(expected));
+            assert!(!job.start_staged(&argv, || Ok(START), || true, no_launch));
+        }
+        for expected in [Exit::IoError, Exit::LaunchFailed] {
+            let mut job = Job::staged(spec, START)?;
+            assert!(job.start_staged(
+                &argv,
+                || Ok(START),
+                || true,
+                |_, _, _| {
+                    if expected == Exit::IoError {
+                        anyhow::bail!("lost worker reply");
+                    }
+                    Ok(None)
+                }
+            ));
+            assert!(!job.start_staged(&argv, || Ok(START), || true, no_launch));
+            assert_eq!(job.status().exit, Some(expected));
+            let (status, _, _, termination) = job.inspection();
+            assert_eq!(
+                status.exit,
+                (expected == Exit::LaunchFailed).then_some(expected)
+            );
+            assert_eq!(status.eof, [None; 2]);
+            assert_eq!(
+                termination,
+                (expected == Exit::IoError).then_some(Termination::IoError)
+            );
+            assert!(job.recover(name, [None; 2]));
+            assert_eq!(job.receive(Message::Finish([0; 2])), Receipt::Close);
+        }
+        Ok(())
     }
 
     #[test]

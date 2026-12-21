@@ -4,6 +4,9 @@ use super::*;
 use std::io::{BufRead, BufReader};
 use std::process::Output;
 
+#[path = "jobs.rs"]
+mod jobs;
+
 struct Pair {
     _root: tempfile::TempDir,
     key: &'static str,
@@ -45,6 +48,7 @@ impl Pair {
             .env_clear()
             .env("HOME", &self.server)
             .env("PRIVATE", "hidden")
+            .env("SHELL", "/bin/sh")
             .current_dir(&self.server)
             .stderr(Stdio::piped())
             .spawn()?;

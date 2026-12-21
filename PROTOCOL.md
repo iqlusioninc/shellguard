@@ -931,3 +931,188 @@ V0.1 defines no post-quantum transport or negotiation.
   use a fresh signed [login](#login) on `B`. A successful `Resume` or
   `Recover` issues a new attachment ID and key. A transport rekey alone
   grants no access to the job.
+
+## Experimental job operations
+
+This appendix specifies a private experiment for [one operation](JOBS.md).
+Use `sg jobs` with `sgd --jobs` on a dedicated listener. Ordinary V0.1
+endpoints ignore experimental packets. The jobs listener rejects ordinary
+login selections, including recovery by label. Neither end negotiates or
+retries in another mode.
+
+Use the [wire format](#wire-format) and 1,100-byte limit above. Exactly
+four message forms use the header `53 47 4b` (`SGK`). Reject the previous
+private marker `53 47 4a` (`SGJ`). That experiment discarded command
+results on Stop and reader Cancel. A mixed pair must fail before either
+side authorizes work.
+
+| Tag | Sender | Fields in wire order |
+| ---: | :---: | --- |
+| 2 | C | `Hello(attempt: Id, cols: u16, rows: u16, Jobs(request))` |
+| 5 | S | `Login(attempt: Id, Jobs(reply))` |
+| 25 | C | `JobPart(job: JobRef, upload: Id, offset: u32, data: Bytes)` |
+| 26 | S | `JobAck(job: JobRef, upload: Id, end: u32)` |
+
+Reject a mismatched header and message. Challenge, proof delivery,
+ordinary login errors, Welcome, handover and attachment traffic retain
+their V0.1 encodings. Each action uses a [signed login](#signed-message)
+with `BE32(75)` replacing `BE32(5)` in the login message only. Sign the
+full canonical selection, including the outer `SessionRequest` tag 5.
+Only Attach carries nonzero geometry in Hello. Shell creation signs its
+initial dimensions inside the selection.
+
+### Job requests and decisions
+
+An `OperationId` is two consecutive `Id` values, a server window and a
+fresh client nonce. A `JobRef` is a server-generated `Id`. Generate all
+IDs independently at random. The CLI uses lowercase hex, two digits per
+byte in wire order. The `Command` fields below match [Exec](#login).
+
+| Tag | Request |
+| ---: | --- |
+| 0 | `Window` |
+| 1 | `Shell(op: OperationId, name: Name?, cols: u16, rows: u16)` |
+| 2 | `Reserve(op: OperationId, command: Command)` |
+| 3 | `Lookup(op: OperationId)` |
+| 4 | `Inspect(job: JobRef)` |
+| 5 | `Stage(job: JobRef, generation: u32, length: u32, digest: Hash)` |
+| 6 | `Start(job: JobRef, ready: Id)` |
+| 7 | `Attach(job: JobRef)` |
+| 8 | `Recover(job: JobRef, offsets: Pair<u64?>)` |
+| 9 | `Stop(job: JobRef)` |
+| 10 | `Discard(job: JobRef)` |
+
+The outer `LoginReply` tag for Jobs is 6. Successful Attach and Recover
+use Welcome. All other successful actions return a decision without an
+attachment or continuity key.
+
+| Tag | Reply | Meaning |
+| ---: | --- | --- |
+| 0 | `Window(Id)` | The current owner may submit while the window is open. |
+| 1 | `Known(JobRef)` | The operation has a record. A start reply acknowledges the dispatch decision only. |
+| 2 | `Unseen` | No match in an open window. A delayed request could still arrive. |
+| 3 | `Unknown` | Insufficient evidence. Execution cannot be ruled out. |
+| 4 | `Conflict` | Same operation ID, different signed intent. |
+| 5 | `Upload(JobRef, Id, u32)` | Job, upload ID and new generation. |
+| 6 | `Status(JobRef, State)` | Snapshot for the exact job. |
+
+The guard authenticates the owner before disclosing a match. An unused
+window lasts 60 seconds from issue. Asking again during that interval
+returns the same window without extending it. Only one submission can
+claim it. Compare the complete typed Shell or Reserve fields on retry.
+Keep the decision through result retention, including after the window
+closes. A duplicate returns the original reference. A restart discards
+the record and rejects all submissions for previous windows.
+
+### Staging and dispatch
+
+Reserve starts the original command budget. Generation starts at zero.
+Stage checks the signed [argument length and digest](#starting-a-command)
+against the reservation, compares the current generation and increments
+it without wrapping. Replace any partial upload and bind its successor
+to this login's handshake, certificate interval and fresh upload ID.
+
+Send fragments of 1 to 960 bytes starting at offset zero. The receiver
+accepts only a contiguous append or identical bytes already held. Check
+the exact job, upload, current binding, certificate bounds, 15-second
+upload lifetime and command deadline on every fragment. Acknowledge the
+exclusive end of the accepted fragment. Since no gaps are buffered, this
+also acknowledges all previous bytes. Before the final ACK, verify the
+complete argument vector and generate the ready value once. A duplicate
+cannot change it. A new Stage cannot replace a ready plan.
+
+The client sends full 960-byte fragments except for the last, keeping up
+to four outstanding. Accept an advancing ACK only on the original, still
+current binding for the exact job and upload. Its end must be a fragment
+boundary already sent or the sent final length. After 750 ms without
+progress retransmit from the first missing byte. Retries never extend
+the lease. On timeout or a binding change, inspect on a fresh login to
+learn the current generation or ready value. Upload cannot dispatch.
+
+Start requires a new login signed over that reference and ready value.
+Consume the right to dispatch before calling the host, including for an
+immediate Shell submission. Recheck authority and applicable deadlines
+at dispatch. A duplicate Start for the same spent decision returns Known
+while that decision is live. Never send work again on missing evidence.
+Commands launch with closed stdin. The input offset counts the staged
+argument bytes. Attach and Recover require the exact live reference and
+follow the existing [shell](#interactive-shells) and [pipe recovery](#recovering-a-command)
+rules, with the following changes for jobs.
+
+### Stop and result retention
+
+* Before command dispatch, Stop cancels staging and prevents Start.
+  Stopping a shell retires it. Neither case creates a command result.
+* For a dispatched command, Stop requests cancellation and returns the
+  command snapshot. Preserve the start decision, observed worker status
+  and all unacknowledged buffered bytes. If collection is still in progress,
+  close the worker handle, freeze both buffered ends and set the local
+  termination to Stopped. A late or repeated Stop cannot change an existing
+  result. Neither outcome proves the execution group is empty.
+* On a jobs recovery attachment, pipe Cancel acknowledges closure of the
+  reader only. Keep the job and any unacknowledged bytes. A valid Finish
+  still releases the result after receipt of both streams. Ordinary V0.1
+  Cancel retains its original behavior.
+* Discard requires a separate signed login. Release only the exact
+  command with final buffered lengths and no live reader. Use the same
+  15-second quiet rule as recovery. Return Retired on success and on a
+  fresh retry while the retired command record survives. Refuse all
+  other cases. An already cached reply remains scoped to its exchange.
+* Expire retained output after 300 seconds from the later of completion
+  and last reader contact. Stop retries, Lookup and Inspect never advance
+  that clock. Keep the spent decision through retirement as described
+  in [the listener design](DESIGN.md#one-operation-per-listener).
+
+### Inspection
+
+Lookup and Inspect do not launch work, issue a key, change stream
+positions or extend retention. A repeated login receipt can carry an
+older snapshot. Use a fresh attempt for a new observation. When a rekey
+crosses Lookup or Inspect, the CLI can discard that attempt and sign the
+same query once on the new binding. This requires a new attempt ID,
+challenge and proof within the original login deadline. No other action
+gets this retry.
+
+| Tag | State | Meaning |
+| ---: | --- | --- |
+| 0 | `Shell(u8, bool)` | Slot and attached flag. |
+| 1 | `Reserved(u32, u64)` | Current upload generation and remaining milliseconds. |
+| 2 | `Ready(Id, u64)` | Frozen plan's fresh start challenge and remaining milliseconds. |
+| 3 | `DispatchPossible` | Dispatch was consumed. The outcome is uncertain. |
+| 4 | `Command(Status, Pair<u64>, Pair<u64>, Termination?)` | Observations, highest sent offsets, buffered ends and any local termination. |
+| 5 | `Cancelled` | Dispatch permanently prevented. |
+| 6 | `Retired` | Work and results unavailable. Prior execution and cleanup may be uncertain. |
+| 7 | `InputBlocked` | The previous writer left an incomplete PTY record. Refuse another attachment. |
+
+Encode the fields of [pipe Status](#commands-and-pipes) without a message
+tag. Report the worker exit or confirmed launch failure independently
+of observed EOFs. Collection can end early even after a successful
+worker exit. The optional local Termination uses tags 0 for TimedOut,
+1 for IoError and 2 for Stopped. Only positions from base through
+highest sent are eligible for recovery.
+
+For pipe delivery after local termination, report both frozen ends as
+the final lengths. Use TimedOut for a timeout and IoError for an I/O
+failure or explicit stop. This preserves the V0.1 pipe vocabulary. A
+reader can collect retained bytes without mistaking a truncated result
+for a successful exit. Inspect distinguishes all three causes and reports
+only actual EOF observations.
+
+### Jobs test vectors
+
+In these [executable vectors](shellguard-protocol/src/jobs.rs), `A`, `J`,
+`R` and `U` denote 16 copies of byte `11`, `22`, `33` and `44`, respectively.
+`D` is 32 copies of `55` for a synthetic digest. The signed selections below
+include the SSH string length. The signed login begins with `00 00 00 4b`.
+
+| Value | Hex bytes |
+| --- | --- |
+| Hello for Window | `53 47 4b 02 A 00 00 05 00` |
+| Login with Known | `53 47 4b 05 A 06 01 J` |
+| Signed Stage selection | `00 00 00 34 05 05 J 01 04 D` |
+| Signed Start selection | `00 00 00 22 05 06 J R` |
+| Signed Stop selection | `00 00 00 12 05 09 J` |
+| Signed Discard selection | `00 00 00 12 05 0a J` |
+| Stopped command with 5 and 6 unread bytes | `53 47 4b 05 A 06 06 J 04 04 01 00 00 00 00 00 00 00 05 06 01 02` |
+| JobPart at offset 960 | `53 47 4b 19 J U c0 07 02 61 00` |
+| JobAck through byte 961 | `53 47 4b 1a J U c2 07` |

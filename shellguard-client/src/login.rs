@@ -1,4 +1,4 @@
-//! One login attempt, from the first hello through proof delivery and admission.
+//! One request, from the first hello through proof delivery and admission.
 //! Drop the attempt and signer on admission or error.
 
 use crate::RETRY;
@@ -6,7 +6,10 @@ use alloc::vec::Vec;
 use anyhow::{Result, ensure};
 use core::time::Duration;
 use shellguard_protocol::{
-    Delivery, Hash, Id, LoginReply, Msg, SessionRequest, handover::HandoverKey, proof, valid_size,
+    Delivery, Hash, Id, LoginReply, Msg, SessionRequest,
+    handover::HandoverKey,
+    jobs::{Reply, Request},
+    proof, valid_size,
 };
 use zeroize::Zeroizing;
 
@@ -20,6 +23,11 @@ pub enum Admission {
         number: u8,
         key: HandoverKey,
     },
+    /// A staging upload can only continue on this verified login binding.
+    Jobs {
+        binding: Hash,
+        reply: Reply,
+    },
     Reply(LoginReply),
 }
 
@@ -29,12 +37,21 @@ struct Proof {
     acked: u32,
 }
 
+// A fresh CLI can cross a handshake initiated by the idle server.
+// Only side-effect-free queries get one new signed exchange.
+enum QueryRetry {
+    Disabled,
+    FirstHello,
+    Sent(Hash),
+}
+
 /// A single request. Never start a second attempt to recover an uncertain launch.
 pub struct Login {
     attempt: Id,
     size: (u16, u16),
     request: SessionRequest,
     proof: Option<Proof>,
+    query_retry: QueryRetry,
     start: Duration,
     next: Duration,
 }
@@ -48,7 +65,9 @@ impl Login {
         now: Duration,
     ) -> Result<Self> {
         let valid = match request {
-            SessionRequest::New(_) | SessionRequest::Resume(_) => valid_size(size.0, size.1),
+            SessionRequest::New(_)
+            | SessionRequest::Resume(_)
+            | SessionRequest::Jobs(Request::Attach(_)) => valid_size(size.0, size.1),
             _ => size == (0, 0),
         };
         ensure!(valid, "invalid login dimensions");
@@ -57,15 +76,47 @@ impl Login {
             size,
             request,
             proof: None,
+            query_retry: match request {
+                SessionRequest::Jobs(Request::Lookup(_) | Request::Inspect(_)) => {
+                    QueryRetry::FirstHello
+                }
+                _ => QueryRetry::Disabled,
+            },
             start: now,
             next: now,
         })
     }
 
+    /// After polling the transport and before accepting a packet, abandon
+    /// a read-only exchange that crossed a rekey. Keep the original deadline
+    /// and selector. Discard the old proof and require a fresh challenge.
+    pub fn refresh_query(
+        &mut self,
+        current: impl FnOnce() -> Option<Hash>,
+        fresh: impl FnOnce() -> Result<Id>,
+    ) -> Result<()> {
+        if let QueryRetry::Sent(old) = self.query_retry
+            && current().is_some_and(|new| new != old)
+        {
+            let attempt = fresh()?;
+            ensure!(attempt != self.attempt, "repeated login attempt ID");
+            self.attempt = attempt;
+            self.proof = None;
+            self.next = self.start;
+            self.query_retry = QueryRetry::Disabled;
+        }
+        Ok(())
+    }
+
     fn check_time(&self, now: Duration) -> Result<()> {
         ensure!(
             now.saturating_sub(self.start) < LOGIN_TIMEOUT,
-            "login timed out after 15 seconds"
+            "{}",
+            if matches!(self.request, SessionRequest::Jobs(_)) {
+                "job login timed out, use lookup or inspect to check the outcome"
+            } else {
+                "login timed out after 15 seconds"
+            }
         );
         Ok(())
     }
@@ -73,12 +124,16 @@ impl Login {
     fn command(&self) -> bool {
         matches!(
             self.request,
-            SessionRequest::Exec(_) | SessionRequest::Recover(..)
+            SessionRequest::Exec(_)
+                | SessionRequest::Recover(..)
+                | SessionRequest::Jobs(Request::Recover(..))
         )
     }
 
     fn changed(&self) -> &'static str {
-        if self.command() {
+        if matches!(self.request, SessionRequest::Jobs(_)) {
+            "WireGuard changed during job login, use lookup or inspect to check the outcome"
+        } else if self.command() {
             "WireGuard changed during command login"
         } else {
             "WireGuard changed during login, check sg sessions before retrying"
@@ -125,7 +180,15 @@ impl Login {
                 proof.acked |= mask;
             }
             Msg::Welcome(id, session, number, secret)
-                if id == self.attempt && self.request != SessionRequest::List =>
+                if id == self.attempt
+                    && matches!(
+                        self.request,
+                        SessionRequest::New(_)
+                            | SessionRequest::Resume(_)
+                            | SessionRequest::Exec(_)
+                            | SessionRequest::Recover(..)
+                            | SessionRequest::Jobs(Request::Attach(_) | Request::Recover(..))
+                    ) =>
             {
                 ensure!(current() == Some(received), self.changed());
                 ensure!(
@@ -141,6 +204,17 @@ impl Login {
                 }));
             }
             Msg::Login(id, reply) if id == self.attempt => {
+                if matches!(self.request, SessionRequest::Jobs(_)) {
+                    ensure!(current() == Some(received), self.changed());
+                    if let LoginReply::Jobs(reply) = reply {
+                        return Ok(Some(Admission::Jobs {
+                            binding: received,
+                            reply,
+                        }));
+                    }
+                } else if matches!(reply, LoginReply::Jobs(_)) {
+                    return Ok(None);
+                }
                 return Ok(Some(Admission::Reply(reply)));
             }
             _ => {}
@@ -170,8 +244,11 @@ impl Login {
             }
         } else {
             let hello = Msg::Hello(self.attempt, self.size.0, self.size.1, self.request);
-            if !matches!(send(None, hello)?, Delivery::Sent(_)) {
+            let Delivery::Sent(binding) = send(None, hello)? else {
                 return Ok(());
+            };
+            if matches!(self.query_retry, QueryRetry::FirstHello) {
+                self.query_retry = QueryRetry::Sent(binding);
             }
         }
         self.next = now.saturating_add(RETRY);
@@ -242,6 +319,153 @@ mod tests {
                 .transmit(START + RETRY * 2, |_, _| Ok(Delivery::BindingChanged))
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_job_query_gets_no_welcome_and_must_stay_on_the_login_binding() -> Result<()> {
+        use shellguard_protocol::jobs::JobRef;
+        let job = JobRef(ID);
+        let mut login = Login::new(
+            ID,
+            (0, 0),
+            SessionRequest::Jobs(Request::Inspect(job)),
+            START,
+        )?;
+        login.accept(
+            START,
+            A,
+            Msg::Challenge(ID, B),
+            || Some(A),
+            |_, _, _| Ok(vec![1]),
+        )?;
+        let mut accept = |received, current, msg| {
+            login.accept(
+                START,
+                received,
+                msg,
+                || Some(current),
+                |_, _, _| unreachable!(),
+            )
+        };
+        let reply = || Msg::Login(ID, LoginReply::Jobs(Reply::Unknown));
+        for slot in [0, 1] {
+            assert!(accept(A, A, Msg::Welcome(ID, ID, slot, &A))?.is_none());
+        }
+        assert!(accept(B, B, reply())?.is_none());
+        assert!(accept(A, B, reply()).is_err());
+        assert!(matches!(
+            accept(A, A, reply())?,
+            Some(Admission::Jobs {
+                binding: A,
+                reply: Reply::Unknown
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn query_restarts_once_with_a_fresh_proof_and_original_deadline() -> Result<()> {
+        use shellguard_protocol::jobs::JobRef;
+        let job = JobRef(ID);
+        let lookup = Request::Lookup(shellguard_protocol::jobs::OperationId {
+            window: ID,
+            nonce: ID,
+        });
+        let retry = [9; 16];
+        for query in [lookup, Request::Inspect(job)] {
+            let request = SessionRequest::Jobs(query);
+            let mut login = Login::new(ID, (0, 0), request, START)?;
+            login.transmit(START, |_, _| Ok(Delivery::Sent(A)))?;
+            login.accept(
+                START,
+                A,
+                Msg::Challenge(ID, A),
+                || Some(A),
+                |_, _, _| Ok(vec![1]),
+            )?;
+            login.refresh_query(|| Some(A), || unreachable!())?;
+            login.refresh_query(|| Some(B), || Ok(retry))?;
+            let now = START + Duration::from_secs(14);
+            let stale = Msg::Login(ID, LoginReply::Jobs(Reply::Unknown));
+            assert!(
+                login
+                    .accept(now, A, stale, || Some(B), |_, _, _| unreachable!())?
+                    .is_none()
+            );
+            login.transmit(now, |path, msg| {
+                assert!(path.is_none());
+                assert!(matches!(msg, Msg::Hello(id, 0, 0, req) if id == retry && req == request));
+                Ok(Delivery::Sent(B))
+            })?;
+            login.accept(
+                now,
+                B,
+                Msg::Challenge(retry, B),
+                || Some(B),
+                |path, nonce, req| {
+                    assert_eq!((*path, *nonce, req), (B, B, request));
+                    Ok(vec![2])
+                },
+            )?;
+            login.transmit(now, |path, msg| {
+                assert_eq!(path, Some(B));
+                assert!(matches!(msg, Msg::Proof(id, [2]) if id == retry));
+                Ok(Delivery::Sent(B))
+            })?;
+            login.refresh_query(|| Some(A), || unreachable!())?;
+            assert!(
+                login
+                    .transmit(START + LOGIN_TIMEOUT, |_, _| unreachable!())
+                    .is_err()
+            );
+        }
+        for action in [
+            Request::Window,
+            Request::Start(job, ID),
+            Request::Stop(job),
+            Request::Discard(job),
+            Request::Recover(job, [None; 2]),
+        ] {
+            let mut login = Login::new(ID, (0, 0), SessionRequest::Jobs(action), START)?;
+            login.transmit(START, |_, _| Ok(Delivery::Sent(A)))?;
+            login.refresh_query(|| Some(B), || unreachable!())?;
+            assert_eq!(login.attempt, ID);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn jobs_can_only_attach_to_the_requested_kind_of_job() -> Result<()> {
+        use shellguard_protocol::jobs::JobRef;
+        let job = JobRef(ID);
+        for (request, size, expected) in [
+            (Request::Attach(job), (80, 24), 1),
+            (Request::Recover(job, [None; 2]), (0, 0), 0),
+        ] {
+            let mut login = Login::new(ID, size, SessionRequest::Jobs(request), START)?;
+            login.accept(
+                START,
+                A,
+                Msg::Challenge(ID, B),
+                || Some(A),
+                |_, _, _| Ok(vec![1]),
+            )?;
+            let mut welcome = |n| {
+                login.accept(
+                    START,
+                    A,
+                    Msg::Welcome(ID, ID, n, &A),
+                    || Some(A),
+                    |_, _, _| unreachable!(),
+                )
+            };
+            assert!(welcome(1 - expected).is_err());
+            assert!(matches!(
+                welcome(expected)?,
+                Some(Admission::Attached { binding: A, .. })
+            ));
+        }
         Ok(())
     }
 

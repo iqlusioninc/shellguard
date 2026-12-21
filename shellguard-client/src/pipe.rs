@@ -12,6 +12,7 @@ use anyhow::{Result, bail, ensure};
 use core::time::Duration;
 use shellguard_protocol::{
     MAX_INPUT, SessionRequest,
+    jobs::Request,
     pipe::{Exit, Message, Output, Receiver, Sender, Status},
 };
 use zeroize::Zeroizing;
@@ -62,7 +63,8 @@ impl Streams {
                 let _ = spec.decode_bytes(&header)?;
                 [Some(0); 2]
             }
-            SessionRequest::Recover(_, offsets) => {
+            SessionRequest::Recover(_, offsets)
+            | SessionRequest::Jobs(Request::Recover(_, offsets)) => {
                 ensure!(header.is_empty(), "unexpected arguments on recovery");
                 offsets
             }
@@ -72,7 +74,10 @@ impl Streams {
             header,
             input: Sender::default(),
             fin: None,
-            closed: matches!(request, SessionRequest::Recover(..)),
+            closed: matches!(
+                request,
+                SessionRequest::Recover(..) | SessionRequest::Jobs(Request::Recover(..))
+            ),
             requested,
             outputs: None,
             result: None,

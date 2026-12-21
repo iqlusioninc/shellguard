@@ -126,7 +126,7 @@ impl Peer {
         let Some((filter, pending)) = self.driver.as_mut() else {
             return false;
         };
-        let Some(mut message) = crate::parse(bytes) else {
+        let Some(mut message) = crate::parse_jobs(bytes) else {
             return false;
         };
         // Loss injection needs only the public envelope of a Welcome.

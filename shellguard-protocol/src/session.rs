@@ -96,6 +96,7 @@ pub enum SessionRequest {
     Exec(crate::pipe::Command),
     /// Reattach to the original job. Missing offsets select the first unacknowledged bytes.
     Recover(SessionName, [Option<u64>; 2]),
+    Jobs(crate::jobs::Request),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -115,6 +116,7 @@ pub enum LoginReply {
     Unavailable,
     Exists,
     Busy,
+    Jobs(crate::jobs::Reply),
 }
 
 #[cfg(test)]

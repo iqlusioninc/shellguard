@@ -58,7 +58,9 @@ pub fn select(list: SessionList, request: SessionRequest) -> Decision {
             }
         }
         SessionRequest::List => Reply(LoginReply::Sessions(list)),
-        SessionRequest::Exec(_) | SessionRequest::Recover(..) => Reply(LoginReply::Denied),
+        SessionRequest::Exec(_) | SessionRequest::Recover(..) | SessionRequest::Jobs(_) => {
+            Reply(LoginReply::Denied)
+        }
     }
 }
 
@@ -172,6 +174,12 @@ impl Session {
             self.written += count;
         }
         Ok(())
+    }
+
+    /// A partial record may already have affected the foreground process.
+    /// Check this before retiring a writer and discarding its suffix.
+    pub fn partial_input(&self) -> bool {
+        self.written != 0
     }
 
     /// On retirement, forget any unwritten suffix and its write cursor.

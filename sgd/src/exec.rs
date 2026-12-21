@@ -10,12 +10,13 @@ use anyhow::{Context, Result};
 use shellguard_protocol::{
     SessionName,
     auth::Owner,
+    jobs::State,
     pipe::{self, Exit, Message, Output},
 };
 use shellguard_server::pipe::{Job as CommandJob, Process, Receipt, Transfer};
 use std::{
     io::{ErrorKind, Read, Write},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub(crate) struct Job {
@@ -24,21 +25,74 @@ pub(crate) struct Job {
     state: CommandJob<Pipes>,
     reaper: Reaper,
     origin: Instant,
+    retention: Retention,
+}
+
+// A disconnected staged command may run longer than the entire output
+// retention interval. Keep its deadline independent of viewer activity.
+enum Retention {
+    Contact,
+    AwaitCompletion,
+    Completed(Instant),
 }
 
 impl Job {
     pub fn new(owner: Owner, spec: pipe::Command, reaper: Reaper) -> Result<Self> {
         // Keep the worker's suspend-aware clock distinct from the listener's
         // contact, heartbeat, and retransmission timers.
-        let state = CommandJob::new(spec, pipe_worker::now()?)?;
+        Ok(Self::reserved(
+            owner,
+            CommandJob::new(spec, pipe_worker::now()?)?,
+            reaper,
+        ))
+    }
+
+    pub fn staged(owner: Owner, spec: pipe::Command, reaper: Reaper) -> Result<Self> {
+        let state = CommandJob::staged(spec, pipe_worker::now()?)?;
+        let mut job = Self::reserved(owner, state, reaper);
+        job.retention = Retention::AwaitCompletion;
+        Ok(job)
+    }
+
+    fn reserved(owner: Owner, state: CommandJob<Pipes>, reaper: Reaper) -> Self {
         let origin = Instant::now();
-        Ok(Self {
+        Self {
             owner,
             contact: origin,
             state,
             reaper,
             origin,
-        })
+            retention: Retention::Contact,
+        }
+    }
+
+    pub fn deadline(&self) -> Duration {
+        self.state.deadline()
+    }
+
+    pub fn inspection(&self) -> State {
+        let (status, sent, end, termination) = self.state.inspection();
+        State::Command(status, sent, end, termination)
+    }
+
+    pub fn request_stop(&mut self) {
+        self.state.request_stop();
+        self.note_completion();
+    }
+
+    pub fn complete(&self) -> bool {
+        self.state.status().exit.is_some()
+    }
+
+    pub fn start_staged(&mut self, argv: &[u8], grant: &Validity) {
+        if self.state.start_staged(
+            argv,
+            pipe_worker::now,
+            || grant.live(),
+            |spec, argv, deadline| Self::launch(&self.reaper, spec, argv, grant, deadline),
+        ) {
+            self.contact = Instant::now();
+        }
     }
 
     // Use the same absolute deadline for admission and dispatch. Arming
@@ -49,7 +103,16 @@ impl Job {
     }
 
     pub fn abandoned(&self) -> bool {
-        self.state.abandoned(self.contact.elapsed())
+        self.abandoned_at(Instant::now())
+    }
+
+    fn abandoned_at(&self, now: Instant) -> bool {
+        let last = match self.retention {
+            Retention::Contact => self.contact,
+            Retention::AwaitCompletion => return false,
+            Retention::Completed(at) => self.contact.max(at),
+        };
+        self.state.abandoned(now.saturating_duration_since(last))
     }
 
     pub fn close_input(&mut self) {
@@ -74,20 +137,39 @@ impl Job {
         false
     }
 
+    fn launch(
+        reaper: &Reaper,
+        spec: pipe::Command,
+        argv: &[u8],
+        grant: &Validity,
+        deadline: Duration,
+    ) -> Result<Option<Pipes>> {
+        // The worker repeats the grant, deadline, and argv checks.
+        // Only a positive refusal rules out execution after dispatch.
+        match Pipes::start(reaper, spec, argv, grant, deadline)? {
+            Startup::Started(pipes) => Ok(Some(pipes)),
+            Startup::Failed => Ok(None),
+        }
+    }
+
     pub fn poll(&mut self, grant: Option<&Validity>) {
         self.state.poll(
             pipe_worker::now,
             || grant.is_some_and(Validity::live),
             |spec, argv, deadline| {
-                // The worker repeats the grant, deadline, and argv checks.
-                // Only a positive refusal rules out execution after dispatch.
                 let grant = grant.context("missing command grant")?;
-                match Pipes::start(&self.reaper, spec, argv, grant, deadline)? {
-                    Startup::Started(pipes) => Ok(Some(pipes)),
-                    Startup::Failed => Ok(None),
-                }
+                Self::launch(&self.reaper, spec, argv, grant, deadline)
             },
         );
+        self.note_completion();
+    }
+
+    fn note_completion(&mut self) {
+        // Both final lengths must be known. If a full output window
+        // stalls collection, poll still enforces the original deadline.
+        if matches!(self.retention, Retention::AwaitCompletion) && self.complete() {
+            self.retention = Retention::Completed(Instant::now());
+        }
     }
 
     pub fn send(&mut self, send: impl FnMut(Message<'_>) -> Result<bool>) -> Result<()> {
@@ -146,6 +228,34 @@ impl Process for Pipes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspecting_staged_output_neither_starts_nor_extends_retention() -> Result<()> {
+        let (spec, argv) = pipe::Command::encode("result".parse().unwrap(), &["cat".into()], 600)?;
+        let mut job = Job::staged(Owner::Sha256([1; 32]), spec, Reaper::default())?;
+        let deadline = job.deadline();
+        let quiet = Duration::from_secs(300);
+        assert!(!job.abandoned_at(job.contact + quiet));
+        job.start_staged(&argv, &Validity(0..1));
+        job.poll(None);
+        let Retention::Completed(completed) = job.retention else {
+            panic!("launch refusal must finish both output streams");
+        };
+        let contact = job.contact;
+        let before = job.inspection();
+        assert!(
+            matches!(before, State::Command(s, _, _, None) if s.exit == Some(Exit::LaunchFailed))
+        );
+        job.request_stop();
+        assert_eq!(job.inspection(), before);
+        job.start_staged(&argv, &Validity(0..u64::MAX));
+        job.poll(None);
+        assert_eq!(job.contact, contact);
+        assert_eq!(job.deadline(), deadline);
+        assert!(!job.abandoned_at(completed + quiet - Duration::from_secs(1)));
+        assert!(job.abandoned_at(completed + quiet));
+        Ok(())
+    }
 
     #[test]
     fn deadline_wakes_a_stopped_command_worker() -> Result<()> {

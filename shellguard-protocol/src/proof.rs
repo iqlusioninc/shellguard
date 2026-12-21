@@ -30,8 +30,12 @@ pub fn message(
     request: SessionRequest,
 ) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    // Bind the login to V0.1 even if another protocol uses the same fields.
-    u32::from(crate::protocol::MARKER).encode(&mut bytes)?;
+    // The signed marker must agree with the request's Hello envelope.
+    let marker = match request {
+        SessionRequest::Jobs(_) => crate::protocol::JOBS_MAGIC[2],
+        _ => crate::protocol::MARKER,
+    };
+    u32::from(marker).encode(&mut bytes)?;
     binding.encode(&mut bytes)?;
     challenge.encode(&mut bytes)?;
     user.encode(&mut bytes)?;

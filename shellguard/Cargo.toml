@@ -20,6 +20,7 @@ clap.workspace = true
 crossterm.workspace = true
 nix = { workspace = true, features = ["poll", "signal", "term"] }
 rustix = { workspace = true, features = ["stdio"] }
+serde_json.workspace = true
 shellguard-client = { workspace = true, features = ["terminal"] }
 shellguard-protocol = { workspace = true, features = ["std", "terminal"] }
 zeroize.workspace = true

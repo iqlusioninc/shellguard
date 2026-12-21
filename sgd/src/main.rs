@@ -28,6 +28,9 @@ struct Cli {
     /// Directory containing local keys and the peer pin [default: ~/.config/shellguard].
     #[arg(long, global = true, env = "SHELLGUARD_DIR", value_name = "DIR")]
     config_dir: Option<PathBuf>,
+    /// Run the opt-in jobs experiment for one operation instead of ordinary logins.
+    #[arg(long)]
+    jobs: bool,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
     #[arg(long, default_value = "127.0.0.1:51821")]
     listen: SocketAddr,
@@ -100,6 +103,10 @@ enum Command {
     PtyWorker {
         #[arg(long)]
         interactive: bool,
+        #[arg(long)]
+        valid_after: u64,
+        #[arg(long)]
+        valid_before: u64,
     },
     #[command(hide = true)]
     PipeWorker,
@@ -156,8 +163,13 @@ fn main() -> Result<()> {
     );
     // Do this before dispatch. Both kinds of worker also own child waits.
     worker::keep_exit_status()?;
-    if let Some(Command::PtyWorker { interactive }) = cli.command {
-        return worker::run(interactive);
+    if let Some(Command::PtyWorker {
+        interactive,
+        valid_after,
+        valid_before,
+    }) = cli.command
+    {
+        return worker::run(interactive, handshake::Validity(valid_after..valid_before));
     }
     if matches!(cli.command, Some(Command::PipeWorker)) {
         return pipe_worker::run();
@@ -189,7 +201,7 @@ fn main() -> Result<()> {
     } else {
         "ordinary"
     };
-    let (user, sessions) = match cli.command {
+    let (user, mut sessions) = match cli.command {
         #[cfg(target_os = "linux")]
         Some(Command::Privsep {
             monitor,
@@ -204,6 +216,10 @@ fn main() -> Result<()> {
         None => (account()?, server::Sessions::default()),
         _ => anyhow::bail!("invalid listener mode"),
     };
+    if cli.jobs {
+        sessions.enable_jobs();
+        eprintln!("sgd: experimental jobs listener, one operation per instance");
+    }
     let authority = Authority::load(&cli.user_ca.unwrap_or_else(|| dir.join("user_ca.pub")))?;
     let socket = UdpSocket::bind(cli.listen).with_context(|| format!("bind {}", cli.listen))?;
     let bound = socket.local_addr()?;

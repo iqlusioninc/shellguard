@@ -176,8 +176,12 @@ pub fn run(
     // Both modes must discard queued typeahead before returning the TTY.
     // A background recovery never reads stdin and must not take the
     // foreground job's terminal or stop on SIGTTOU during tcsetattr.
-    let background_recovery = matches!(request, SessionRequest::Recover(..))
-        && nix::unistd::tcgetpgrp(&stdin).is_ok_and(|pg| pg != nix::unistd::getpgrp());
+    let background_recovery = matches!(
+        request,
+        SessionRequest::Recover(..)
+            | SessionRequest::Jobs(shellguard_protocol::jobs::Request::Recover(..))
+    ) && nix::unistd::tcgetpgrp(&stdin)
+        .is_ok_and(|pg| pg != nix::unistd::getpgrp());
     let _tty = (stdin.is_terminal() && !background_recovery)
         .then(|| client::Tty::enter(stdin.as_fd()))
         .transpose()?;
@@ -189,7 +193,7 @@ pub fn run(
     let (binding, session, key) = match client::authenticate(
         &mut link,
         user,
-        identity,
+        &identity,
         (0, 0),
         request,
         Some(&shutdown),
@@ -212,6 +216,8 @@ pub fn run(
         }
         _ => bail!("command login refused"),
     };
+    drop(identity);
+    let jobs = matches!(request, SessionRequest::Jobs(_));
     let mut approved = Point { binding, epoch: 0 };
     let start = Instant::now();
     let mut last_reply = start;
@@ -248,7 +254,11 @@ pub fn run(
         // A connection error leaves the result available to a fresh login.
         if let Err(error) = shutdown.check().and_then(|_| pipes.progress()) {
             close(&mut link, approved.binding, scope, Message::Cancel);
-            return Err(error).context("command interrupted, requested cancellation");
+            return Err(error).context(if jobs {
+                "collection interrupted, inspect the job before recovering"
+            } else {
+                "command interrupted, requested cancellation"
+            });
         }
         if let Some((acks, exit)) = pipes.streams.finished() {
             close(&mut link, approved.binding, scope, Message::Finish(acks));
@@ -257,6 +267,9 @@ pub fn run(
                 Exit::Signal(sig) => 128 + i32::from(sig),
                 Exit::TimedOut => 124,
                 Exit::LaunchFailed => 127,
+                Exit::IoError if jobs => {
+                    bail!("output may be incomplete (stopped or remote pipe I/O failed)")
+                }
                 Exit::IoError => bail!("remote pipe I/O failed"),
             });
         }

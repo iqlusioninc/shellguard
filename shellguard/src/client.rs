@@ -27,7 +27,7 @@ use shellguard_client::{
 };
 use shellguard_protocol::{
     Delivery, Link, LoginReply, MAX_COLS, MAX_INPUT, MAX_ROWS, Msg, SessionRequest, auth::Identity,
-    keys::random, parse,
+    keys::random, parse, parse_jobs,
 };
 
 #[path = "client/continuity.rs"]
@@ -78,11 +78,16 @@ fn print_sessions(sessions: shellguard_protocol::SessionList) {
 pub(crate) fn authenticate(
     link: &mut Link,
     user: &str,
-    identity: Identity,
+    identity: &Identity,
     size: (u16, u16),
     request: SessionRequest,
     shutdown: Option<&Shutdown>,
 ) -> Result<Admission> {
+    let decode = if matches!(request, SessionRequest::Jobs(_)) {
+        parse_jobs
+    } else {
+        parse
+    };
     let mut login = Login::new(random()?, size, request, Duration::ZERO)?;
     let start = Instant::now();
     loop {
@@ -90,8 +95,10 @@ pub(crate) fn authenticate(
             shutdown.check()?;
         }
         link.tick()?;
-        if let Some((received, bytes)) = link.recv()?
-            && let Some(message) = parse(&bytes)
+        let packet = link.recv()?;
+        login.refresh_query(|| link.sending_binding(), random)?;
+        if let Some((received, bytes)) = packet
+            && let Some(message) = decode(&bytes)
             && let Some(admission) = login.accept(
                 start.elapsed(),
                 received,
@@ -255,11 +262,12 @@ pub fn login(
     let result = authenticate(
         &mut link,
         user,
-        identity,
+        &identity,
         dimensions,
         request,
         shutdown.as_ref(),
     )?;
+    drop(identity);
     let (binding, session, number, key) = match result {
         Admission::Attached {
             binding,
@@ -267,6 +275,14 @@ pub fn login(
             number,
             key,
         } => (binding, session, number, key),
+        Admission::Jobs { .. } => bail!("unexpected jobs reply"),
+        Admission::Reply(reply) if matches!(request, SessionRequest::Jobs(_)) => match reply {
+            LoginReply::Busy => bail!("listener busy, inspect the job before trying again"),
+            LoginReply::Unavailable => {
+                bail!("shell unavailable, inspect the job to check its state")
+            }
+            _ => bail!("job attachment denied"),
+        },
         Admission::Reply(reply) => match reply {
             LoginReply::Sessions(sessions) => {
                 print_sessions(sessions);
@@ -282,6 +298,7 @@ pub fn login(
                 "listener busy. Use `sg sessions HOST` to list shells or `sg -r HOST` to resume a detached shell"
             ),
             LoginReply::Denied => bail!("login refused"),
+            LoginReply::Jobs(_) => bail!("unexpected jobs reply"),
         },
     };
     let (Some(shutdown), Some(tty)) = (shutdown.as_ref(), tty) else {

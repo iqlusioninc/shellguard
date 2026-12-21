@@ -38,19 +38,21 @@ pub struct Command {
 impl Command {
     #[cfg(feature = "std")]
     pub fn encode(id: SessionName, args: &[OsString], seconds: u32) -> Result<(Self, Vec<u8>)> {
-        Self::encode_iter(id, args.iter().map(|arg| arg.as_bytes()), seconds)
+        Self::from_argv(id, Self::argv(args)?, seconds)
+    }
+
+    /// Encode the exact argument bytes for a separately reserved job.
+    #[cfg(feature = "std")]
+    pub fn argv(args: &[OsString]) -> Result<Vec<u8>> {
+        Self::argv_iter(args.iter().map(|arg| arg.as_bytes()))
     }
 
     /// Construct the signed command and the exact prefix to send on stdin.
     pub fn encode_bytes(id: SessionName, args: &[&[u8]], seconds: u32) -> Result<(Self, Vec<u8>)> {
-        Self::encode_iter(id, args.iter().copied(), seconds)
+        Self::from_argv(id, Self::argv_iter(args.iter().copied())?, seconds)
     }
 
-    fn encode_iter<'a>(
-        id: SessionName,
-        args: impl Iterator<Item = &'a [u8]>,
-        seconds: u32,
-    ) -> Result<(Self, Vec<u8>)> {
+    fn argv_iter<'a>(args: impl Iterator<Item = &'a [u8]>) -> Result<Vec<u8>> {
         let mut bytes = Vec::new();
         for arg in args {
             ensure!(!arg.contains(&0), "NUL in argument");
@@ -59,9 +61,18 @@ impl Command {
             bytes.push(0);
         }
         ensure!(bytes.first().is_some_and(|&b| b != 0), "empty program");
+        Ok(bytes)
+    }
+
+    /// Bind an encoded argument vector, including every NUL separator.
+    pub fn digest(argv: &[u8]) -> Hash {
+        Blake2s256::digest(argv).into()
+    }
+
+    fn from_argv(id: SessionName, bytes: Vec<u8>, seconds: u32) -> Result<(Self, Vec<u8>)> {
         let command = Self {
             id,
-            digest: Blake2s256::digest(&bytes).into(),
+            digest: Self::digest(&bytes),
             length: bytes.len() as u32,
             seconds,
         };
@@ -86,7 +97,7 @@ impl Command {
                 && bytes.len() == self.length as usize
                 && bytes.first() != Some(&0)
                 && bytes.last() == Some(&0)
-                && Hash::from(Blake2s256::digest(bytes)) == self.digest,
+                && Self::digest(bytes) == self.digest,
             "argument vector does not match login"
         );
         Ok(bytes[..bytes.len() - 1].split(|b| *b == 0))
@@ -153,6 +164,11 @@ pub struct Sender {
 impl Sender {
     pub fn base(&self) -> u64 {
         self.queue.front().map_or(self.end, |f| f.offset)
+    }
+
+    /// Highest offset a consumer can acknowledge, even after a resend.
+    pub fn sent(&self) -> u64 {
+        self.sent
     }
 
     pub fn end(&self) -> u64 {
@@ -301,6 +317,7 @@ mod tests {
             "".into(),
         ];
         let (spec, mut bytes) = Command::encode(id, &args, 1)?;
+        assert_eq!(Command::argv(&args)?, b"printf\0a \xff\0\0");
         assert!(spec.decode(&bytes)?.eq(args.iter()));
         bytes[2] ^= 1;
         assert!(spec.decode(&bytes).is_err());
@@ -347,6 +364,7 @@ mod tests {
         let now = Duration::ZERO;
         tx.push(b"first");
         tx.push(b"second");
+        assert_eq!((tx.sent(), tx.end()), (0, 11));
         tx.acknowledge(5);
         assert_eq!(tx.base(), 0);
         tx.pump_at(now, |offset, bytes| {
@@ -355,6 +373,7 @@ mod tests {
             }
             Ok(true)
         })?;
+        assert_eq!((tx.sent(), tx.end()), (11, 11));
         rx.insert(5, b"change");
         rx.insert(4, b"overlap");
         rx.insert(u64::MAX, b"x");

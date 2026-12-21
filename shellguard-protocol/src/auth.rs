@@ -422,6 +422,39 @@ mod tests {
     }
 
     #[test]
+    fn start_proof_binds_the_job_and_ready_nonce() -> Result<()> {
+        use crate::jobs::{JobRef, Request};
+        let mut grant = builder()?;
+        grant
+            .valid_principal("alice")?
+            .extension("permit-pty", "")?;
+        let client = identity(grant)?;
+        let job = JobRef([2; 16]);
+        let nonce = [3; 16];
+        let start = SessionRequest::Jobs(Request::Start(job, nonce));
+        let proof = client.sign(&[4; 32], &[5; 32], "alice", start)?;
+        let verify = |request| authority(3).verify(&[4; 32], &[5; 32], "alice", &proof, request);
+        verify(start)?;
+        for changed in [
+            SessionRequest::Jobs(Request::Start(JobRef([6; 16]), nonce)),
+            SessionRequest::Jobs(Request::Start(job, [7; 16])),
+            SessionRequest::Jobs(Request::Stop(job)),
+            SessionRequest::List,
+        ] {
+            assert!(verify(changed).is_err());
+        }
+        let stop = SessionRequest::Jobs(Request::Stop(job));
+        let discard = SessionRequest::Jobs(Request::Discard(job));
+        let proof = client.sign(&[4; 32], &[5; 32], "alice", stop)?;
+        assert!(
+            authority(3)
+                .verify(&[4; 32], &[5; 32], "alice", &proof, discard)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn a_resume_signature_is_specific_to_the_requested_name() -> Result<()> {
         let mut grant = builder()?;
         grant

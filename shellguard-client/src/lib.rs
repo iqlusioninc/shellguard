@@ -8,6 +8,7 @@ extern crate std;
 pub use shellguard_protocol as protocol;
 
 pub mod continuity;
+pub mod jobs;
 pub mod login;
 pub mod pipe;
 #[cfg(feature = "terminal")]

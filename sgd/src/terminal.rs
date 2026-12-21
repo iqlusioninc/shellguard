@@ -4,7 +4,10 @@
 //! every output byte updates a local terminal emulator. The network can skip
 //! any number of repaints without losing the effects of earlier escape codes.
 
-use crate::worker::{Reaper, Worker};
+use crate::{
+    handshake::Validity,
+    worker::{Reaper, Worker},
+};
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::num::NonZeroU16;
@@ -91,12 +94,7 @@ pub(crate) fn configure(cmd: &mut Command) -> Result<()> {
 }
 
 impl Terminal {
-    pub fn spawn(
-        cols: u16,
-        rows: u16,
-        reaper: &Reaper,
-        _grant: &crate::handshake::Validity,
-    ) -> Result<Self> {
+    pub fn spawn(cols: u16, rows: u16, reaper: &Reaper, grant: &Validity) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if reaper.split() {
             let (cols, rows) = dimensions(cols, rows)?;
@@ -104,16 +102,22 @@ impl Terminal {
             let slot = reaper.take_slot()?;
             let (master, slave) = slot.open_pty()?;
             Self::prepare(&master, cols, rows)?;
-            let worker = ShellWorker::Split(slot.shell(slave, _grant)?);
+            let worker = ShellWorker::Split(slot.shell(slave, grant)?);
             return Ok(Self::new(master, worker, emulator));
         }
         let mut cmd = Worker::command()?;
         configure(&mut cmd)?;
         cmd.arg("--interactive").env("TERM", "xterm-256color");
-        Self::start(cols, rows, cmd, reaper)
+        Self::start(cols, rows, cmd, reaper, grant)
     }
 
-    fn start(cols: u16, rows: u16, cmd: Command, reaper: &Reaper) -> Result<Self> {
+    fn start(
+        cols: u16,
+        rows: u16,
+        mut cmd: Command,
+        reaper: &Reaper,
+        grant: &Validity,
+    ) -> Result<Self> {
         let (cols, rows) = dimensions(cols, rows)?;
         let emulator = Emulator::new(rows, cols)?;
         let pair = nix::pty::openpty(None, None)?;
@@ -122,6 +126,13 @@ impl Terminal {
         }
         let master = File::from(pair.master);
         Self::prepare(&master, cols, rows)?;
+        // PTY setup and account lookup can block. The worker rechecks
+        // after re-exec, immediately before launching the shell.
+        cmd.arg("--valid-after")
+            .arg(grant.0.start.to_string())
+            .arg("--valid-before")
+            .arg(grant.0.end.to_string());
+        ensure!(grant.live(), "expired shell grant");
         let worker = ShellWorker::Local(Worker::start(cmd, pair.slave, reaper)?);
         Ok(Self::new(master, worker, emulator))
     }
@@ -283,12 +294,20 @@ pub(crate) fn test_terminal(program: &str, args: &[&str]) -> Result<Terminal> {
     cmd.env("HOME", "/");
     cmd.env("SHELL", program);
     cmd.env("PATH", "/usr/bin:/bin");
-    Terminal::start(80, 24, cmd, &Reaper::default())
+    Terminal::start(80, 24, cmd, &Reaper::default(), &Validity(0..u64::MAX))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pty_setup_cannot_outlive_the_shell_grant() -> Result<()> {
+        let cmd = Worker::command()?;
+        let result = Terminal::start(80, 24, cmd, &Reaper::default(), &Validity(0..1));
+        assert!(matches!(result, Err(e) if e.to_string() == "expired shell grant"));
+        Ok(())
+    }
 
     #[test]
     fn failed_shell_launch_does_not_create_a_terminal() {
