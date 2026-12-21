@@ -2,7 +2,9 @@
 resolver = "3"
 members = [
     "shellguard",
+    "shellguard-client",
     "shellguard-protocol",
+    "shellguard-server",
     "sgd",
 ]
 
@@ -11,9 +13,11 @@ edition = "2024"
 rust-version = "1.91"
 
 [workspace.dependencies]
-shellguard-protocol = { version = "0.1.0-pre", path = "shellguard-protocol" }
+shellguard-client = { version = "0.1.0-pre", path = "shellguard-client", default-features = false }
+shellguard-protocol = { version = "0.1.0-pre", path = "shellguard-protocol", default-features = false }
+shellguard-server = { version = "0.1.0-pre", path = "shellguard-server", default-features = false }
 
-anyhow = "1"
+anyhow = { version = "1", default-features = false }
 base64ct = { version = "1", features = ["alloc"] }
 blake2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -25,14 +29,15 @@ portable-pty = "0.9"
 postcard = { version = "1", default-features = false }
 rand = "0.10"
 rustix = "1"
-sanstun = { package = "iq-sanstun", version = "0.2.0", default-features = false, features = ["handshake-hash", "rust-crypto", "std", "precomputed-x25519-tables"] }
-serde = { version = "1", features = ["derive"] }
+sanstun = { package = "iq-sanstun", version = "0.2.0", default-features = false, features = ["handshake-hash", "rust-crypto", "precomputed-x25519-tables"] }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 signal-hook = { version = "0.4", default-features = false }
+ssh-encoding = { version = "0.4.2", default-features = false, features = ["alloc"] }
 ssh-key = { version = "0.7.1", default-features = false, features = ["std", "mldsa-standalone", "mldsa44-ed25519", "mldsa87-p384"] }
 tempfile = "3"
 # Source builds use PR 56 for bottom-row wrapping. Cargo drops the Git pin on publication.
 vt100 = { version = "0.18.1", git = "https://github.com/doy/vt100-rust.git", rev = "0f5c1da682a353255a25576e63a4721f5985e543", default-features = false }
-zeroize = "1"
+zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

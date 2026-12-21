@@ -12,14 +12,15 @@ use crate::{
 };
 use anyhow::Result;
 use shellguard_protocol::{
-    Delivery, Id, LoginReply, MAX_INPUT, MAX_SHELLS, Msg, Scope, Selector, SessionInfo,
-    SessionList, SessionName, SessionRequest,
+    Delivery, Id, LoginReply, MAX_SHELLS, Msg, Scope, SessionInfo, SessionList, SessionName,
+    SessionRequest,
     auth::{Authority, Owner},
     display::Screens,
     handover::HandoverKey,
     keys::random,
-    parse, valid_size,
+    parse,
 };
+use shellguard_server::session::{Decision, Session, select};
 use std::{
     sync::Arc,
     thread,
@@ -29,94 +30,41 @@ use std::{
 // A lost client need not wait for idle expiry to authenticate again. Old
 // packets remain valid only on the current authorized binding, while live.
 const QUIET: Duration = Duration::from_secs(15);
-const IDLE: Duration = Duration::from_secs(24 * 60 * 60);
-const ABANDONED: Duration = Duration::from_secs(48 * 60 * 60);
 // Keep only the latest final ACK. One second covers several 180 ms retries.
 const CLOSE_WINDOW: Duration = Duration::from_secs(1);
 const TURN: Duration = Duration::from_millis(3);
-
-/// Automatic screen pulls show that the client is still there, but only
-/// accepted keyboard input or a fresh login restarts the idle clock.
-struct Activity {
-    input: Instant,
-    contact: Instant,
-    probe: Instant,
-}
-
-impl Activity {
-    fn new(now: Instant) -> Self {
-        Self {
-            input: now,
-            contact: now,
-            probe: now,
-        }
-    }
-
-    fn expired(&mut self, now: Instant, foreground: impl FnOnce() -> Option<bool>) -> bool {
-        // Bound the lifetime of a disconnected job even if it never returns
-        // the terminal or the OS cannot identify the foreground group.
-        if now.duration_since(self.contact) >= ABANDONED {
-            return true;
-        }
-        if now.duration_since(self.input) < IDLE || now < self.probe {
-            return false;
-        }
-        self.probe = now + Duration::from_secs(1);
-        foreground() == Some(true)
-    }
-}
-
-#[derive(Default)]
-struct Input {
-    accepted: u64,
-    writing: Option<Vec<u8>>,
-}
-
-impl Input {
-    fn next(&self, seq: u64) -> bool {
-        self.accepted.checked_add(1) == Some(seq)
-    }
-
-    // Preserve the original bytes through short writes and handover.
-    // Retirement drops any suffix that has not reached the PTY.
-    fn flush(&mut self, term: &mut Terminal, activity: &mut Activity) -> Result<()> {
-        if let Some(bytes) = &self.writing
-            && term.input(bytes)?
-        {
-            self.writing = None;
-            self.accepted += 1;
-            activity.input = Instant::now();
-        }
-        Ok(())
-    }
-}
 
 struct Shell {
     number: u8,
     name: Option<SessionName>,
     owner: Owner,
     terminal: Terminal,
-    activity: Activity,
-    input: Input,
-    ended: Option<Instant>,
+    started: Instant,
+    session: Session,
 }
 
 impl Shell {
+    fn flush(&mut self) -> Result<()> {
+        if let Some(bytes) = self.session.pending() {
+            let count = self.terminal.input(bytes)?;
+            self.session.written(count, self.started.elapsed())?;
+        }
+        Ok(())
+    }
+
     /// Drain every PTY independently of requests. Give the attached viewer
     /// time to acknowledge the final frame before reporting a normal exit.
     fn finished(&mut self, now: Instant, attached: Option<&Validity>) -> Result<bool> {
-        if self.ended.is_none() && self.terminal.exited()? {
-            self.ended = Some(now);
+        let elapsed = now.duration_since(self.started);
+        if self.session.ended() || self.terminal.exited()? {
+            return Ok(self.session.poll_exit(elapsed, attached.is_some()));
         }
-        if let Some(end) = self.ended {
-            return Ok(attached.is_none() || now.duration_since(end) >= Duration::from_secs(5));
-        }
-        if self.input.writing.is_some() && attached.is_some_and(Validity::live) {
-            self.input.flush(&mut self.terminal, &mut self.activity)?;
+        if self.session.pending().is_some() && attached.is_some_and(Validity::live) {
+            self.flush()?;
         }
         Ok(self
-            .activity
-            .expired(now, || self.terminal.shell_in_foreground()))
+            .session
+            .expired(elapsed, || self.terminal.shell_in_foreground()))
     }
 }
 
@@ -127,47 +75,6 @@ struct Attachment {
     validity: Validity,
     confirmed: bool,
     screens: Screens,
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum Decision {
-    Start(u8, Option<SessionName>),
-    Resume(u8),
-    Reply(LoginReply),
-}
-
-/// Selection is read-only. Check the complete set before touching a PTY.
-/// The array is indexed by slot minus one, independent of attachment order.
-fn select(list: SessionList, request: SessionRequest) -> Decision {
-    use Decision::{Reply, Resume, Start};
-    if request != SessionRequest::List && list.iter().flatten().any(|s| s.attached) {
-        return Reply(LoginReply::Busy);
-    }
-    match request {
-        SessionRequest::New(name) => {
-            if name.is_some() && list.iter().flatten().any(|s| s.name == name) {
-                return Reply(LoginReply::Exists);
-            }
-            match list.iter().position(Option::is_none) {
-                Some(i) => Start((i + 1) as u8, name),
-                None => Reply(LoginReply::Full),
-            }
-        }
-        SessionRequest::Resume(selector) => {
-            let mut matches = list.iter().flatten().filter(|s| match selector {
-                None => true,
-                Some(Selector::Name(name)) => s.name == Some(name),
-                Some(Selector::Number(number)) => s.number == number.get(),
-            });
-            match (matches.next(), matches.next()) {
-                (None, _) => Reply(LoginReply::Unavailable),
-                (Some(shell), None) => Resume(shell.number),
-                (Some(_), Some(_)) => Reply(LoginReply::Sessions(list)),
-            }
-        }
-        SessionRequest::List => Reply(LoginReply::Sessions(list)),
-        SessionRequest::Exec(_) | SessionRequest::Recover(..) => Reply(LoginReply::Denied),
-    }
 }
 
 /// Shells are ordered by last login. Only the last entry can be attached.
@@ -262,8 +169,7 @@ impl Sessions {
         if let Some(job) = &mut self.job {
             job.close_input();
         } else if let Some(shell) = self.shells.last_mut() {
-            shell.input.writing = None;
-            shell.terminal.discard_input();
+            shell.session.discard_input();
         }
         Some(previous)
     }
@@ -305,7 +211,10 @@ impl Sessions {
             let attached = self.job.is_none()
                 && self.active.is_some()
                 && i + 1 == self.shells.len()
-                && now.duration_since(shell.activity.contact) < QUIET;
+                && now
+                    .duration_since(shell.started)
+                    .saturating_sub(shell.session.last_contact())
+                    < QUIET;
             list[usize::from(shell.number) - 1] = Some(SessionInfo {
                 number: shell.number,
                 name: shell.name,
@@ -412,7 +321,7 @@ impl Sessions {
                 let shell = &mut self.shells[index];
                 // Keep a partially accepted input record on its original
                 // attachment until its unwritten suffix reaches the PTY.
-                if shell.ended.is_some() || shell.input.writing.is_some() {
+                if shell.session.ended() || shell.session.pending().is_some() {
                     return Ok(Admission::Reply(LoginReply::Unavailable));
                 }
                 if let Err(error) = shell.terminal.resize(cols, rows) {
@@ -421,8 +330,7 @@ impl Sessions {
 
                     return Ok(Admission::Reply(LoginReply::Unavailable));
                 }
-                shell.input = Input::default();
-                shell.activity = Activity::new(Instant::now());
+                shell.session = Session::new(shell.started.elapsed());
                 self.retire();
                 self.shells.remove(index)
             }
@@ -441,9 +349,8 @@ impl Sessions {
                     name,
                     owner,
                     terminal,
-                    activity: Activity::new(Instant::now()),
-                    input: Input::default(),
-                    ended: None,
+                    started: Instant::now(),
+                    session: Session::new(Duration::ZERO),
                 }
             }
             Decision::Reply(reply) => return Ok(Admission::Reply(reply)),
@@ -602,7 +509,7 @@ impl Sessions {
             let accepted = if self.job.take().is_some() {
                 0
             } else if let Some(shell) = self.shells.pop() {
-                shell.input.accepted
+                shell.session.accepted()
             } else {
                 return Ok(());
             };
@@ -686,29 +593,26 @@ impl Sessions {
         // Only a record on the authorized binding for this epoch can affect
         // the quiet timer. The handover path alone can move the attachment.
         active.confirmed = true;
-        shell.activity.contact = Instant::now();
-        let input = &mut shell.input;
+        shell.session.contact(shell.started.elapsed());
         match msg {
-            Msg::Input(_, seq, data) if shell.ended.is_none() => {
-                if input.next(seq) && (1..=MAX_INPUT).contains(&data.len()) {
-                    input.writing.get_or_insert_with(|| data.to_vec());
-                    if let Err(error) = input.flush(&mut shell.terminal, &mut shell.activity) {
-                        return self.failed(link, error);
-                    }
+            Msg::Input(_, seq, data) if !shell.session.ended() => {
+                if shell.session.queue(seq, data)
+                    && let Err(error) = shell.flush()
+                {
+                    return self.failed(link, error);
                 }
                 if active.validity.live() {
-                    binding.send(link, Msg::Ack(scope, input.accepted))?;
+                    binding.send(link, Msg::Ack(scope, shell.session.accepted()))?;
                 }
             }
-            Msg::Resize(_, seq, cols, rows) if shell.ended.is_none() => {
-                if input.next(seq) && input.writing.is_none() && valid_size(cols, rows) {
-                    if let Err(error) = shell.terminal.resize(cols, rows) {
-                        return self.failed(link, error);
-                    }
-                    input.accepted = seq;
+            Msg::Resize(_, seq, cols, rows) if !shell.session.ended() => {
+                if let Err(error) = shell.session.resize(seq, cols, rows, |cols, rows| {
+                    shell.terminal.resize(cols, rows)
+                }) {
+                    return self.failed(link, error);
                 }
                 if active.validity.live() {
-                    binding.send(link, Msg::Ack(scope, input.accepted))?;
+                    binding.send(link, Msg::Ack(scope, shell.session.accepted()))?;
                 }
             }
             Msg::Pull(_, req) => {
@@ -726,7 +630,7 @@ impl Sessions {
                     Err(error) => return self.failed(link, error),
                 };
                 if current && active.validity.live() {
-                    if shell.ended.is_some() {
+                    if shell.session.ended() {
                         return self.finish(link);
                     }
                     binding.send(link, Msg::Current(scope))?;
@@ -836,9 +740,8 @@ mod tests {
             name: None,
             owner: Owner::Sha256([1; 32]),
             terminal: crate::terminal::test_terminal("/bin/sh", &["-i"])?,
-            activity: Activity::new(Instant::now()),
-            input: Input::default(),
-            ended: None,
+            started: Instant::now(),
+            session: Session::new(Duration::ZERO),
         })
     }
 
@@ -918,7 +821,11 @@ mod tests {
         let mut sessions = test_sessions()?;
         let mut link = test_link()?;
         let path = ReplyPath::fixture(3);
-        sessions.shells[1].input.accepted = 7;
+        for seq in 1..=7 {
+            sessions.shells[1]
+                .session
+                .resize(seq, 80, 24, |_, _| Ok(()))?;
+        }
         sessions.receive(&mut link, path, Msg::Close(INITIAL))?;
         sessions.receive(&mut link, path, Msg::Close(INITIAL))?;
         assert_eq!(sessions.shells.len(), 1);
@@ -1087,7 +994,7 @@ mod tests {
         let mut sessions = test_sessions()?;
         let mut link = test_link()?;
         let original = ReplyPath::fixture(3);
-        let contact = sessions.shells[1].activity.contact;
+        let contact = sessions.shells[1].session.last_contact();
         for (path, scope) in [
             (
                 original,
@@ -1116,8 +1023,8 @@ mod tests {
             ] {
                 sessions.receive(&mut link, path, msg)?;
                 assert_eq!(sessions.unconfirmed(), Some(INITIAL.id));
-                assert_eq!(sessions.shells[1].input.accepted, 0);
-                assert_eq!(sessions.shells[1].activity.contact, contact);
+                assert_eq!(sessions.shells[1].session.accepted(), 0);
+                assert_eq!(sessions.shells[1].session.last_contact(), contact);
                 assert_eq!(sessions.active.as_ref().unwrap().binding, original);
             }
         }
@@ -1134,9 +1041,11 @@ mod tests {
         let mut sessions = test_sessions()?;
         let mut link = test_link()?;
         let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
-        sessions.shells[1].input.accepted = 1;
-        sessions.shells[1].input.writing = Some(b"pending".to_vec());
-        let contact = sessions.shells[1].activity.contact;
+        let session = &mut sessions.shells[1].session;
+        session.resize(1, 80, 24, |_, _| Ok(()))?;
+        assert!(session.queue(2, b"sent-pending"));
+        session.written(5, Duration::ZERO)?;
+        let contact = session.last_contact();
         assert!(!sessions.commit_handover(INITIAL.id, b, 0, a));
         assert!(!sessions.commit_handover(INITIAL.id, a, 1, b));
         assert!(!sessions.commit_handover([9; 16], a, 0, b));
@@ -1155,13 +1064,13 @@ mod tests {
         assert_eq!(active.scope, moved);
         assert_eq!(active.binding, b);
         let shell = &sessions.shells[1];
-        assert_eq!(shell.input.accepted, 1);
-        assert_eq!(shell.input.writing.as_deref(), Some(b"pending".as_slice()));
-        assert_eq!(shell.activity.contact, contact);
+        assert_eq!(shell.session.accepted(), 1);
+        assert_eq!(shell.session.pending(), Some(b"pending".as_slice()));
+        assert_eq!(shell.session.last_contact(), contact);
 
         sessions.receive(&mut link, b, Msg::Detach(moved))?;
         assert!(!sessions.commit_handover(INITIAL.id, b, 1, a));
-        assert!(sessions.shells[1].input.writing.is_none());
+        assert!(sessions.shells[1].session.pending().is_none());
         assert_eq!(sessions.detached.as_ref().unwrap().scope, moved);
         Ok(())
     }
@@ -1204,7 +1113,7 @@ mod tests {
         let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
         let previous = Arc::clone(&sessions.active.as_ref().unwrap().key);
         sessions.active.as_mut().unwrap().validity = Validity(0..1);
-        sessions.shells[1].input.writing = Some(b"x".to_vec());
+        assert!(sessions.shells[1].session.queue(1, b"x"));
         assert!(sessions.handover_state().is_none());
         assert!(
             sessions
@@ -1215,8 +1124,8 @@ mod tests {
         assert!(!sessions.poll());
         assert!(sessions.active.is_none());
         assert_eq!(sessions.shells.len(), 2);
-        assert!(sessions.shells[1].input.writing.is_none());
-        assert_eq!(sessions.shells[1].input.accepted, 0);
+        assert!(sessions.shells[1].session.pending().is_none());
+        assert_eq!(sessions.shells[1].session.accepted(), 0);
         let resume = Grant {
             owner: Owner::Sha256([1; 32]),
             binding: b,
@@ -1256,82 +1165,16 @@ mod tests {
                 name,
                 owner: Owner::Sha256([1; 32]),
                 terminal,
-                activity: Activity::new(start),
-                input: Input::default(),
-                ended: None,
+                started: start,
+                session: Session::new(Duration::ZERO),
             };
             assert!(!shell.finished(start + day - Duration::from_millis(1), None)?);
             assert!(shell.finished(start + day, None)?);
-            assert!(shell.ended.is_none(), "the child exited before idle expiry");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_live_attachment_cannot_be_replaced() {
-        let mut list = [None; MAX_SHELLS];
-        list[0] = Some(SessionInfo {
-            number: 1,
-            name: Some("build".parse().unwrap()),
-            attached: true,
-        });
-        for request in [
-            SessionRequest::New(None),
-            SessionRequest::Resume(None),
-            SessionRequest::Resume(Some("build".parse().unwrap())),
-        ] {
-            assert_eq!(select(list, request), Decision::Reply(LoginReply::Busy));
-        }
-        assert_eq!(
-            select(list, SessionRequest::List),
-            Decision::Reply(LoginReply::Sessions(list))
-        );
-    }
-
-    #[test]
-    fn a_failed_resume_never_creates_a_shell() {
-        let list = [None; MAX_SHELLS];
-        for selector in [
-            None,
-            Some("build".parse().unwrap()),
-            Some("2".parse().unwrap()),
-        ] {
-            assert_eq!(
-                select(list, SessionRequest::Resume(selector)),
-                Decision::Reply(LoginReply::Unavailable)
+            assert!(
+                !shell.session.ended(),
+                "the child exited before idle expiry"
             );
         }
-        assert_eq!(
-            select(list, SessionRequest::New(None)),
-            Decision::Start(1, None)
-        );
-    }
-
-    #[test]
-    fn pulls_do_not_keep_an_idle_prompt_alive() {
-        let start = Instant::now();
-        let mut activity = Activity::new(start);
-        assert!(!activity.expired(start + IDLE - Duration::from_secs(1), || unreachable!()));
-        activity.contact = start + IDLE;
-        assert!(activity.expired(start + IDLE, || Some(true)));
-    }
-
-    #[test]
-    fn a_silent_foreground_job_gets_a_bounded_extension() {
-        let start = Instant::now();
-        for state in [Some(false), None] {
-            let mut activity = Activity::new(start);
-            assert!(!activity.expired(start + IDLE, || state));
-            assert!(!activity.expired(start + ABANDONED - Duration::from_secs(1), || state));
-            assert!(activity.expired(start + ABANDONED, || unreachable!()));
-        }
-    }
-
-    #[test]
-    fn returning_to_the_prompt_after_the_deadline_expires_the_shell() {
-        let start = Instant::now();
-        let mut activity = Activity::new(start);
-        assert!(!activity.expired(start + IDLE, || Some(false)));
-        assert!(activity.expired(start + IDLE + Duration::from_secs(1), || Some(true)));
+        Ok(())
     }
 }

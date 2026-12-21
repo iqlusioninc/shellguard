@@ -12,21 +12,25 @@ license = "Apache-2.0 OR MIT"
 repository = "https://github.com/iqlusioninc/shellguard"
 
 [features]
+default = ["std", "terminal"]
+std = ["anyhow/std", "dep:base64ct", "dep:ctutils", "dep:nix", "dep:rand", "sanstun/std", "dep:ssh-key"]
+terminal = []
 # Enabled by the client's dev-dependency for live loopback fault injection.
-test-driver = []
+test-driver = ["std"]
 
 [dependencies]
 anyhow.workspace = true
-base64ct.workspace = true
+base64ct = { workspace = true, optional = true }
 blake2.workspace = true
-ctutils.workspace = true
+ctutils = { workspace = true, optional = true }
 hmac.workspace = true
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs"], optional = true }
 postcard.workspace = true
-rand.workspace = true
+rand = { workspace = true, optional = true }
 sanstun.workspace = true
 serde.workspace = true
-ssh-key.workspace = true
+ssh-encoding.workspace = true
+ssh-key = { workspace = true, optional = true }
 zeroize.workspace = true
 
 [lints]

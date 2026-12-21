@@ -5,11 +5,47 @@
 //! 1 KiB fragment fits in a single u32 up to the 32 KiB allocation limit.
 //! Reassembly belongs to one pending challenge and dies with it.
 
+use crate::SessionRequest;
 use crate::protocol::{Id, Msg};
+use alloc::vec::Vec;
+use anyhow::Result;
+use ssh_encoding::Encode;
+
+/// SSHSIG namespace for a V0.1 login proof.
+pub const NAMESPACE: &str = "shellguard-auth@iqlusion.io";
 
 const SINGLE: usize = 1050;
 pub(crate) const PIECE: usize = 1024;
 pub const MAX_PROOF: usize = PIECE * u32::BITS as usize;
+
+/// Construct the SSHSIG message using RFC 4251 section 5 encodings.
+/// OpenSSH's PROTOCOL.sshsig section 3 omits the signer's key from the signed
+/// fields. Include the entire certificate so another grant for the same key
+/// cannot replace the one that the client presented.
+pub fn message(
+    binding: &[u8; 32],
+    challenge: &[u8; 32],
+    user: &str,
+    certificate: &[u8],
+    request: SessionRequest,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    // Bind the login to V0.1 even if another protocol uses the same fields.
+    u32::from(crate::protocol::MARKER).encode(&mut bytes)?;
+    binding.encode(&mut bytes)?;
+    challenge.encode(&mut bytes)?;
+    user.encode(&mut bytes)?;
+    certificate.encode(&mut bytes)?;
+
+    // Sign the same typed selection as Hello. The SSH string length
+    // separates this field from the grant. Changing the action, name, or
+    // slot changes the signed bytes, including when a selector is omitted.
+    let mut buf = [0; crate::MAX_PAYLOAD];
+    let selection: &[u8] = postcard::to_slice(&request, &mut buf)
+        .map_err(|e| anyhow::anyhow!("encode session request: {e}"))?;
+    selection.encode(&mut bytes)?;
+    Ok(bytes)
+}
 
 /// The caller signs once. Repeated challenges or lost ACKs retransmit slices
 /// of those same bytes, even if a new signature would be randomized.
@@ -91,8 +127,8 @@ impl Assembly {
 mod tests {
     use super::*;
     use crate::{
+        MAX_PAYLOAD,
         protocol::{MAGIC, parse},
-        transport::MAX_PAYLOAD,
     };
 
     const ATTEMPT: Id = [7; 16];

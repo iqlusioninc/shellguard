@@ -30,7 +30,7 @@ jobs:
           toolchain: stable
       - run: cargo check --workspace --all-features --all-targets --locked
       - run: cargo doc --workspace --all-features --no-deps --locked
-      # Build all three archives together before a new protocol version exists on crates.io.
+      # Build the archives together before the new libraries are on crates.io.
       - run: cargo package --workspace --locked
 
   msrv:

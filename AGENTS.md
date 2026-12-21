@@ -18,9 +18,13 @@
 
 ## Workspace
 
-- Keep the client in `shellguard` (binary `sg`) and the unprivileged server in
-  `sgd` (binary `sgd`). Keep sanstun and the common protocol in
-  `shellguard-protocol`. Only the server creates login PTYs.
+- Keep the Unix adapters in `shellguard` (binary `sg`) and `sgd` (binary
+  `sgd`). Only the daemon creates login PTYs. Keep the endpoint state
+  machines in `shellguard-client` and `shellguard-server`, and sanstun and
+  common wire types in `shellguard-protocol`.
+- Keep all three libraries usable with `no_std` and `alloc`. Accept time,
+  entropy, and I/O from the host. Test both the pipes-only build and the
+  `terminal` feature on a bare-metal target without the Unix binaries.
 - Read [PROTOCOL.md](PROTOCOL.md) before changing the wire format or session
   state machines. Update the specification and its test vectors alongside
   changes to encodings, authentication, delivery, or recovery.

@@ -3,9 +3,13 @@
 //! and job. Each move authenticates the predecessor and target bindings.
 
 use crate::{Hash, Id, Msg, protocol::MARKER};
-use anyhow::{Context, Result, ensure};
+use alloc::vec::Vec;
+#[cfg(feature = "std")]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use blake2::Blake2s256;
 use hmac::{KeyInit, Mac, SimpleHmac};
+#[cfg(feature = "std")]
 use rand::{TryRng, rngs::SysRng};
 use zeroize::Zeroizing;
 
@@ -20,11 +24,16 @@ pub struct HandoverKey(Zeroizing<[u8; 32]>);
 
 impl HandoverKey {
     /// Fill the listener's key storage directly, independently of the ID.
+    #[cfg(feature = "std")]
     pub fn generate() -> Result<Self> {
+        Self::generate_with(|bytes| SysRng.try_fill_bytes(bytes).context("OS randomness"))
+    }
+
+    /// Provision a new attachment key from the host's cryptographic RNG.
+    /// The callback must fill all 32 bytes independently of the attachment ID.
+    pub fn generate_with(fill: impl FnOnce(&mut [u8; 32]) -> Result<()>) -> Result<Self> {
         let mut key = Self(Zeroizing::new([0; 32]));
-        SysRng
-            .try_fill_bytes(&mut key.0[..])
-            .context("OS randomness")?;
+        fill(&mut key.0)?;
         Ok(key)
     }
 
@@ -203,7 +212,7 @@ pub fn accept(total: u16, index: u8, bytes: &[u8]) -> Option<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{parse, protocol::MAGIC, transport::MAX_PAYLOAD};
+    use crate::{MAX_PAYLOAD, parse, protocol::MAGIC};
 
     const A: Hash = [1; 32];
     const B: Hash = [2; 32];
@@ -218,8 +227,8 @@ mod tests {
 
     #[test]
     fn a_move_is_specific_to_the_grant_channel_and_attempt() -> Result<()> {
-        let key = HandoverKey::generate()?;
-        let other = HandoverKey::generate()?;
+        let key = HandoverKey::from_welcome(&[7; 32])?;
+        let other = HandoverKey::from_welcome(&[8; 32])?;
         let verifier = HandoverKey::from_welcome(key.welcome_bytes())?;
         let claim = Claim {
             id: ID,
@@ -298,7 +307,10 @@ mod tests {
 
     #[test]
     fn welcome_key_has_one_length() -> Result<()> {
+        #[cfg(feature = "std")]
         let key = HandoverKey::generate()?;
+        #[cfg(not(feature = "std"))]
+        let key = HandoverKey::from_welcome(&[7; 32])?;
         assert_eq!(key.welcome_bytes().len(), 32);
         for len in [0, 16, 31, 33, 64] {
             assert!(HandoverKey::from_welcome(&vec![0; len]).is_err());
@@ -371,7 +383,7 @@ mod tests {
 
     #[test]
     fn canonical_move_parts_are_complete_and_repeatable() -> Result<()> {
-        let key = HandoverKey::generate()?;
+        let key = HandoverKey::from_welcome(&[7; 32])?;
         for alternate in [None, Some(B)] {
             let mut proof = Claim {
                 id: ID,
@@ -405,7 +417,10 @@ mod tests {
 
     #[test]
     fn compare_handover_sizes() -> Result<()> {
-        let listener = HandoverKey::generate()?;
+        let listener = HandoverKey::generate_with(|bytes| {
+            bytes.fill(9);
+            Ok(())
+        })?;
         let client = HandoverKey::from_welcome(listener.welcome_bytes())?;
         let current = Point {
             binding: A,

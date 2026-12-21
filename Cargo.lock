@@ -1074,6 +1074,7 @@ dependencies = [
  "postcard",
  "rustix",
  "shellguard-protocol",
+ "shellguard-server",
  "signal-hook",
  "vt100",
  "zeroize",
@@ -1129,9 +1130,19 @@ dependencies = [
  "portable-pty",
  "rand",
  "rustix",
+ "shellguard-client",
  "shellguard-protocol",
  "ssh-key",
  "tempfile",
+ "zeroize",
+]
+
+[[package]]
+name = "shellguard-client"
+version = "0.1.0-pre"
+dependencies = [
+ "anyhow",
+ "shellguard-protocol",
  "zeroize",
 ]
 
@@ -1149,7 +1160,18 @@ dependencies = [
  "postcard",
  "rand",
  "serde",
+ "ssh-encoding",
  "ssh-key",
+ "zeroize",
+]
+
+[[package]]
+name = "shellguard-server"
+version = "0.1.0-pre"
+dependencies = [
+ "anyhow",
+ "shellguard-client",
+ "shellguard-protocol",
  "zeroize",
 ]
 

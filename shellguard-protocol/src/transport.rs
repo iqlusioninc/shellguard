@@ -1,36 +1,43 @@
-//! One WireGuard peer, one UDP socket, and a private IPv6 path for shell messages.
+//! One WireGuard peer and a private IPv6 path for shell messages.
 //!
 //! The outer endpoint can roam. The peer's static key and inner addresses are fixed.
 //! Each operation returns the Noise hash of the batch that actually carried the
 //! message so a delayed packet still has the right binding after a rekey.
 
+use alloc::vec::Vec;
+use core::{
+    net::{Ipv6Addr, SocketAddr},
+    num::NonZeroUsize,
+};
+#[cfg(feature = "std")]
 use std::{
     io::{self, ErrorKind},
-    net::{Ipv6Addr, SocketAddr, UdpSocket},
-    num::NonZeroUsize,
+    net::UdpSocket,
     time::Instant,
 };
 
 use anyhow::{Context, Result, ensure};
+#[cfg(feature = "std")]
 use rand::{TryRng, rngs::SysRng};
+pub use sanstun::Timestamp;
 use sanstun::{
-    Committed, Event, Interface, PublicKey, Received, ReceivedMessage, Timestamp, Tunnel,
-    TunnelConfig,
+    Committed, Event, Interface, PublicKey, Received, ReceivedMessage, Tunnel, TunnelConfig,
 };
 use zeroize::Zeroizing;
 
-pub const MAX_PAYLOAD: usize = 1100;
+use crate::{Delivery, MAX_PAYLOAD, Msg};
+
 const HEADER: usize = 40;
 
-// WireGuard section 5.4.6 pads to a multiple of 16, then adds a 16-byte header
-// and 16-byte tag. Including UDP and IPv6 this fits the 1280-byte minimum MTU.
-const MAX_DATAGRAM: usize = (HEADER + MAX_PAYLOAD).next_multiple_of(16) + 32;
+/// WireGuard section 5.4.6 pads to a multiple of 16, then adds a 16-byte header
+/// and 16-byte tag. Including UDP and IPv6 this fits the 1280-byte minimum MTU.
+pub const MAX_DATAGRAM: usize = (HEADER + MAX_PAYLOAD).next_multiple_of(16) + 32;
 
 /// An inbound plaintext can contain an attachment key. Keep it out of Debug,
 /// and wipe the owned buffer when the handler finishes, even on early returns.
 pub struct Packet(Zeroizing<Vec<u8>>);
 
-impl std::ops::Deref for Packet {
+impl core::ops::Deref for Packet {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
@@ -56,78 +63,62 @@ pub enum TestAction {
 #[cfg(feature = "test-driver")]
 type Filter = dyn FnMut(bool, [u8; 32], &crate::Msg<'_>) -> TestAction + Send;
 
-/// Outcome of a send constrained to one authenticated WireGuard batch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Delivery {
-    Sent([u8; 32]),
-    Retry,
-    BindingChanged,
-}
-
-pub struct Link {
+/// A paired WireGuard transport with caller-supplied datagrams and time.
+///
+/// Call `connect` once on the client, then drive `tick` and `receive`.
+/// Every emit callback gets a complete UDP payload and its destination.
+/// Return true only when the datagram has been accepted for transmission.
+/// The caller owns retries of application messages.
+pub struct Peer {
     #[cfg(feature = "test-driver")]
     driver: Option<(Box<Filter>, TestAction)>,
-    socket: UdpSocket,
     endpoint: Option<SocketAddr>,
     client: bool,
     interface: Interface,
     tunnel: Tunnel,
-    clock: Instant,
     now: Timestamp,
 }
 
-impl Link {
+impl Peer {
     /// A client supplies the server's endpoint. A server learns the client's
     /// endpoint only after sanstun authenticates its configured peer.
+    /// Supply a fresh, unpredictable seed independent of the static key.
     pub fn new(
-        socket: UdpSocket,
         remote: Option<SocketAddr>,
         secret: Zeroizing<[u8; 32]>,
         peer: [u8; 32],
+        seed: Zeroizing<[u8; 32]>,
+        now: Timestamp,
     ) -> Result<Self> {
-        socket.set_nonblocking(true)?;
-        let now = Timestamp::now();
-        let mut seed = Zeroizing::new([0u8; 32]);
-        SysRng
-            .try_fill_bytes(&mut *seed)
-            .context("could not seed WireGuard")?;
         let mut interface = Interface::new(seed, now)
             .with_static_private(secret.into())
             .with_rate_limit_sources(64);
         let peer = PublicKey::from(peer);
         ensure!(peer != interface.static_public(), "peer key is our own key");
         let tunnel = interface.new_tunnel(peer, TunnelConfig::default(), now)?;
-        let mut link = Self {
+        Ok(Self {
             #[cfg(feature = "test-driver")]
             driver: None,
-            socket,
             endpoint: remote,
             client: remote.is_some(),
             interface,
             tunnel,
-            clock: Instant::now(),
             now,
-        };
-        link.connect()?;
-        Ok(link)
+        })
     }
 
-    fn connect(&mut self) -> Result<()> {
+    /// Start a handshake on the client.
+    pub fn connect(
+        &mut self,
+        mut emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
+    ) -> Result<()> {
         if self.client
             && let Some(endpoint) = self.endpoint
             && let Some(init) = self.tunnel.initiate_handshake(self.now)
         {
-            self.emit(&init, endpoint)?;
+            emit(&init, endpoint)?;
         }
         Ok(())
-    }
-
-    #[cfg(feature = "test-driver")]
-    pub fn test_filter(
-        &mut self,
-        f: impl FnMut(bool, [u8; 32], &crate::Msg<'_>) -> TestAction + Send + 'static,
-    ) {
-        self.driver = Some((Box::new(f), TestAction::Pass));
     }
 
     #[cfg(feature = "test-driver")]
@@ -149,31 +140,25 @@ impl Link {
         }
         matches!(action, Drop | DropAndRekey)
     }
+    /// Earliest transport timeout. Application deadlines are independent.
+    pub fn deadline(&self) -> Option<Timestamp> {
+        self.tunnel.poll_timeout()
+    }
 
-    /// Drive retries, key rotation, and keepalives even during terminal silence.
-    pub fn tick(&mut self) -> Result<()> {
-        // Advance by elapsed monotonic time across backward clock corrections.
-        // Wall time also advances through suspend on systems where Instant stops.
-        let clock = Instant::now();
-        self.now = (self.now + clock.duration_since(self.clock)).max(Timestamp::now());
-        self.clock = clock;
-        #[cfg(feature = "test-driver")]
-        if let Some((_, pending)) = self.driver.as_mut() {
-            match std::mem::take(pending) {
-                TestAction::Roam => {
-                    self.socket = UdpSocket::bind("127.0.0.1:0")?;
-                    self.socket.set_nonblocking(true)?;
-                }
-                TestAction::Rekey | TestAction::DropAndRekey => self.connect()?,
-                _ => {}
-            }
-        }
+    /// Advance the transport clock before processing incoming or outgoing
+    /// datagrams. Supply nondecreasing UTC time, including elapsed suspend time.
+    pub fn tick(
+        &mut self,
+        now: Timestamp,
+        mut emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
+    ) -> Result<()> {
+        self.now = self.now.max(now);
         self.tunnel.handle_timeout(self.now);
         while let Some(event) = self.tunnel.poll_event() {
             match event {
                 Event::SendHandshakeInitiation(packet) | Event::SendKeepalive(packet) => {
                     if let Some(endpoint) = self.endpoint {
-                        self.emit(&packet, endpoint)?;
+                        emit(&packet, endpoint)?;
                     }
                 }
                 Event::Established { .. } => {}
@@ -183,20 +168,11 @@ impl Link {
                     self.tunnel =
                         self.interface
                             .new_tunnel(peer, TunnelConfig::default(), self.now)?;
-                    self.connect()?;
+                    self.connect(&mut emit)?;
                 }
             }
         }
         Ok(())
-    }
-
-    /// Return the binding only if the OS accepted the encrypted datagram.
-    /// The caller owns all retransmissions and must resubmit plaintext.
-    pub fn send(&mut self, bytes: &[u8]) -> Result<Option<[u8; 32]>> {
-        Ok(match self.send_for(bytes, None)? {
-            Delivery::Sent(hash) => Some(hash),
-            _ => None,
-        })
     }
 
     /// Check a delayed authorization decision before allocating a PTY. This
@@ -215,10 +191,23 @@ impl Link {
             .map(|batch| batch.handshake_hash())
     }
 
-    pub(crate) fn send_for(
+    /// Send one application message. Pass the binding of the
+    /// authenticated request or attachment for every constrained send.
+    pub fn transmit(
+        &mut self,
+        message: &Msg<'_>,
+        expected: Option<[u8; 32]>,
+        emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
+    ) -> Result<Delivery> {
+        let mut wire = Zeroizing::new([0; MAX_PAYLOAD]);
+        self.send_for(message.encode(&mut wire[..])?, expected, emit)
+    }
+
+    fn send_for(
         &mut self,
         bytes: &[u8],
         expected: Option<[u8; 32]>,
+        mut emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
     ) -> Result<Delivery> {
         ensure!(
             (1..=MAX_PAYLOAD).contains(&bytes.len()),
@@ -230,7 +219,7 @@ impl Link {
         let batch = match self.tunnel.begin_encapsulate(self.now) {
             Ok(batch) => batch,
             Err(sanstun::Error::NoCurrentSession) => {
-                self.connect()?;
+                self.connect(&mut emit)?;
                 return Ok(Delivery::Retry);
             }
             Err(error) => return Err(error.into()),
@@ -257,11 +246,172 @@ impl Link {
         if self.discard(true, hash, bytes) {
             return Ok(Delivery::Sent(hash));
         }
-        Ok(if self.emit(&packet, endpoint)? {
+        Ok(if emit(&packet, endpoint)? {
             Delivery::Sent(hash)
         } else {
             Delivery::Retry
         })
+    }
+
+    /// Handle one complete UDP datagram and any immediate handshake reply.
+    /// Return the binding of the actual receive batch with its plaintext.
+    pub fn receive(
+        &mut self,
+        src: SocketAddr,
+        packet: &[u8],
+        mut emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
+    ) -> Result<Option<Message>> {
+        // Source port zero supplies no return address. Drop it before
+        // requesting a cookie reply or learning a new peer endpoint.
+        if src.port() == 0 || packet.len() > MAX_DATAGRAM {
+            return Ok(None);
+        }
+        let incoming = match self.interface.receive(src, packet, self.now) {
+            Ok(Received::SendCookieReply(reply)) => {
+                emit(&reply, src)?;
+                return Ok(None);
+            }
+            Ok(Received::Message(message)) => message,
+            Err(_) => return Ok(None),
+        };
+        let reply = match incoming {
+            ReceivedMessage::HandshakeInitiation(init) => {
+                self.tunnel.handle_handshake_initiation(init, self.now)
+            }
+            ReceivedMessage::HandshakeResponse(response) => {
+                self.tunnel.handle_handshake_response(response, self.now)
+            }
+            ReceivedMessage::CookieReply(cookie) => {
+                let _ = self.tunnel.handle_cookie_reply(cookie, self.now);
+                return Ok(None);
+            }
+            ReceivedMessage::TransportData(data) => {
+                let Ok(batch) = self.tunnel.begin_decapsulate(data, self.now) else {
+                    return Ok(None);
+                };
+                let mut plain = Zeroizing::new([0; MAX_DATAGRAM]);
+                let decrypted = batch.finish().decrypt([(packet, plain.as_mut_slice())]);
+                let Ok(mut accepted) = self.tunnel.commit_decapsulate(decrypted, self.now) else {
+                    return Ok(None);
+                };
+                let Some(hash) = accepted.handshake_hash() else {
+                    return Ok(None);
+                };
+                // This one-message batch passed both AEAD and replay checks.
+                self.endpoint = Some(src);
+                if let Some(Ok(Committed::Data { buffer, len })) = accepted.next()
+                    && let Some(payload) = unpack(!self.client, &buffer[..len])
+                {
+                    #[cfg(feature = "test-driver")]
+                    if self.discard(false, hash, payload) {
+                        return Ok(None);
+                    }
+                    return Ok(Some((hash, Packet(Zeroizing::new(payload.to_vec())))));
+                }
+                return Ok(None);
+            }
+        };
+        if let Ok(reply) = reply {
+            self.endpoint = Some(src);
+            emit(&reply, src)?;
+        }
+        Ok(None)
+    }
+}
+
+/// Nonblocking UDP adapter for the same transport used by embedded callers.
+#[cfg(feature = "std")]
+pub struct Link {
+    socket: UdpSocket,
+    clock: Instant,
+    peer: Peer,
+}
+
+#[cfg(feature = "std")]
+impl Link {
+    /// A client supplies the server's endpoint. A server learns the client's
+    /// endpoint only after sanstun authenticates its configured peer.
+    pub fn new(
+        socket: UdpSocket,
+        remote: Option<SocketAddr>,
+        secret: Zeroizing<[u8; 32]>,
+        peer: [u8; 32],
+    ) -> Result<Self> {
+        socket.set_nonblocking(true)?;
+        let now = Timestamp::now();
+        let mut seed = Zeroizing::new([0u8; 32]);
+        SysRng
+            .try_fill_bytes(&mut *seed)
+            .context("could not seed WireGuard")?;
+        let mut link = Self {
+            peer: Peer::new(remote, secret, peer, seed, now)?,
+            socket,
+            clock: Instant::now(),
+        };
+        link.connect()?;
+        Ok(link)
+    }
+
+    fn connect(&mut self) -> Result<()> {
+        self.peer.connect(udp(&self.socket))
+    }
+
+    #[cfg(feature = "test-driver")]
+    pub fn test_filter(
+        &mut self,
+        f: impl FnMut(bool, [u8; 32], &crate::Msg<'_>) -> TestAction + Send + 'static,
+    ) {
+        self.peer.driver = Some((Box::new(f), TestAction::Pass));
+    }
+
+    /// Drive retries, key rotation, and keepalives even during terminal silence.
+    pub fn tick(&mut self) -> Result<()> {
+        // Advance by elapsed monotonic time across backward clock corrections.
+        // Wall time also advances through suspend on systems where Instant stops.
+        let clock = Instant::now();
+        self.peer.now = (self.peer.now + clock.duration_since(self.clock)).max(Timestamp::now());
+        self.clock = clock;
+        #[cfg(feature = "test-driver")]
+        if let Some((_, pending)) = self.peer.driver.as_mut() {
+            match std::mem::take(pending) {
+                TestAction::Roam => {
+                    self.socket = UdpSocket::bind("127.0.0.1:0")?;
+                    self.socket.set_nonblocking(true)?;
+                }
+                TestAction::Rekey | TestAction::DropAndRekey => self.connect()?,
+                _ => {}
+            }
+        }
+        self.peer.tick(self.peer.now, udp(&self.socket))
+    }
+
+    /// Return the binding only if the OS accepted the encrypted datagram.
+    /// The caller owns all retransmissions and must resubmit plaintext.
+    pub fn send(&mut self, bytes: &[u8]) -> Result<Option<[u8; 32]>> {
+        Ok(match self.send_for(bytes, None)? {
+            Delivery::Sent(hash) => Some(hash),
+            _ => None,
+        })
+    }
+
+    pub fn can_reply_on(&mut self, binding: [u8; 32]) -> bool {
+        self.peer.can_reply_on(binding)
+    }
+
+    pub fn sending_binding(&mut self) -> Option<[u8; 32]> {
+        self.peer.sending_binding()
+    }
+
+    pub(crate) fn transmit(
+        &mut self,
+        message: &Msg<'_>,
+        expected: Option<[u8; 32]>,
+    ) -> Result<Delivery> {
+        self.peer.transmit(message, expected, udp(&self.socket))
+    }
+
+    fn send_for(&mut self, bytes: &[u8], expected: Option<[u8; 32]>) -> Result<Delivery> {
+        self.peer.send_for(bytes, expected, udp(&self.socket))
     }
 
     /// Drop invalid packets silently and bound work before returning to the PTY.
@@ -281,75 +431,24 @@ impl Link {
                 Err(e) if transient(&e) => break,
                 Err(e) => return Err(e.into()),
             };
-            // Source port zero supplies no return address. Drop it before
-            // requesting a cookie reply or learning a new peer endpoint.
-            if src.port() == 0 || len > MAX_DATAGRAM {
-                continue;
-            }
-            let packet = &buf[..len];
-            let incoming = match self.interface.receive(src, packet, self.now) {
-                Ok(Received::SendCookieReply(reply)) => {
-                    self.emit(&reply, src)?;
-                    continue;
-                }
-                Ok(Received::Message(message)) => message,
-                Err(_) => continue,
-            };
-            let reply = match incoming {
-                ReceivedMessage::HandshakeInitiation(init) => {
-                    self.tunnel.handle_handshake_initiation(init, self.now)
-                }
-                ReceivedMessage::HandshakeResponse(response) => {
-                    self.tunnel.handle_handshake_response(response, self.now)
-                }
-                ReceivedMessage::CookieReply(cookie) => {
-                    let _ = self.tunnel.handle_cookie_reply(cookie, self.now);
-                    continue;
-                }
-                ReceivedMessage::TransportData(data) => {
-                    let Ok(batch) = self.tunnel.begin_decapsulate(data, self.now) else {
-                        continue;
-                    };
-                    let mut plain = Zeroizing::new([0; MAX_DATAGRAM]);
-                    let decrypted = batch.finish().decrypt([(packet, plain.as_mut_slice())]);
-                    let Ok(mut accepted) = self.tunnel.commit_decapsulate(decrypted, self.now)
-                    else {
-                        continue;
-                    };
-                    let Some(hash) = accepted.handshake_hash() else {
-                        continue;
-                    };
-                    // This one-message batch passed both AEAD and replay checks.
-                    self.endpoint = Some(src);
-                    if let Some(Ok(Committed::Data { buffer, len })) = accepted.next()
-                        && let Some(payload) = unpack(!self.client, &buffer[..len])
-                    {
-                        #[cfg(feature = "test-driver")]
-                        if self.discard(false, hash, payload) {
-                            continue;
-                        }
-                        return Ok(Some((hash, Packet(Zeroizing::new(payload.to_vec())))));
-                    }
-                    continue;
-                }
-            };
-            if let Ok(reply) = reply {
-                self.endpoint = Some(src);
-                self.emit(&reply, src)?;
+            if let Some(message) = self.peer.receive(src, &buf[..len], udp(&self.socket))? {
+                return Ok(Some(message));
             }
         }
         Ok(None)
     }
+}
 
-    fn emit(&self, bytes: &[u8], endpoint: SocketAddr) -> Result<bool> {
-        match self.socket.send_to(bytes, endpoint) {
-            Ok(n) => Ok(n == bytes.len()),
-            Err(e) if transient(&e) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
+#[cfg(feature = "std")]
+fn udp(socket: &UdpSocket) -> impl FnMut(&[u8], SocketAddr) -> Result<bool> + '_ {
+    |bytes, endpoint| match socket.send_to(bytes, endpoint) {
+        Ok(n) => Ok(n == bytes.len()),
+        Err(e) if transient(&e) => Ok(false),
+        Err(e) => Err(e.into()),
     }
 }
 
+#[cfg(feature = "std")]
 // A changing route or a full local UDP queue behaves like packet loss.
 fn transient(error: &io::Error) -> bool {
     // A smaller path MTU can invalidate a datagram already in flight.
@@ -406,7 +505,7 @@ fn unpack(from_client: bool, ip: &[u8]) -> Option<&[u8]> {
         .then_some(payload)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -424,10 +523,10 @@ mod tests {
         let (peer, mut server) = pair()?;
         wait_for_packet(&server.socket)?;
         assert!(server.recv_with(zero_port)?.is_none());
-        assert_eq!(server.endpoint, None);
+        assert_eq!(server.peer.endpoint, None);
 
         assert!(server.recv()?.is_none());
-        assert_eq!(server.endpoint, Some(peer.socket.local_addr()?));
+        assert_eq!(server.peer.endpoint, Some(peer.socket.local_addr()?));
         wait_for_packet(&peer.socket)
     }
 
@@ -440,19 +539,19 @@ mod tests {
             Zeroizing::new(rand::random()),
             PublicKey::from(&authorized).to_bytes(),
         )?;
-        server.interface = server.interface.with_handshake_limit(0);
+        server.peer.interface = server.peer.interface.with_handshake_limit(0);
         let unknown = Link::new(
             UdpSocket::bind("127.0.0.1:0")?,
             Some(server.socket.local_addr()?),
             Zeroizing::new(rand::random()),
-            server.interface.static_public().to_bytes(),
+            server.peer.interface.static_public().to_bytes(),
         )?;
         wait_for_packet(&server.socket)?;
         assert!(server.recv_with(zero_port)?.is_none());
-        assert_eq!(server.endpoint, None);
+        assert_eq!(server.peer.endpoint, None);
 
         assert!(server.recv()?.is_none());
-        assert_eq!(server.endpoint, None);
+        assert_eq!(server.peer.endpoint, None);
         wait_for_packet(&unknown.socket)
     }
 
@@ -495,7 +594,7 @@ mod tests {
             UdpSocket::bind("127.0.0.1:0")?,
             Some(peer),
             client,
-            listener.interface.static_public().to_bytes(),
+            listener.peer.interface.static_public().to_bytes(),
         )?;
         Ok((dialer, listener))
     }
@@ -544,12 +643,12 @@ mod tests {
             UdpSocket::bind("127.0.0.1:0")?,
             Some(server.socket.local_addr()?),
             Zeroizing::new(rand::random()),
-            server.interface.static_public().to_bytes(),
+            server.peer.interface.static_public().to_bytes(),
         )?;
         // Ensure the initiation arrived before checking that it is ignored.
         wait_for_packet(&server.socket)?;
         assert!(server.recv()?.is_none());
-        assert_eq!(server.endpoint, None);
+        assert_eq!(server.peer.endpoint, None);
         let error = unknown
             .socket
             .recv_from(&mut [0; MAX_DATAGRAM])
@@ -566,11 +665,11 @@ mod tests {
         other.set_nonblocking(true)?;
         other.send_to(b"noise", server.socket.local_addr()?)?;
         assert!(server.recv()?.is_none());
-        assert_eq!(server.endpoint, Some(client.socket.local_addr()?));
+        assert_eq!(server.peer.endpoint, Some(client.socket.local_addr()?));
 
         client.socket = other;
         assert_eq!(deliver(&mut client, &mut server, b"roamed")?, hash);
-        assert_eq!(server.endpoint, Some(client.socket.local_addr()?));
+        assert_eq!(server.peer.endpoint, Some(client.socket.local_addr()?));
         assert_eq!(deliver(&mut server, &mut client, b"reply")?, hash);
         Ok(())
     }
@@ -585,8 +684,8 @@ mod tests {
         let other = UdpSocket::bind("127.0.0.1:0")?;
         other.set_nonblocking(true)?;
         let original = std::mem::replace(&mut client.socket, other);
-        client.now += Duration::from_secs(1);
-        server.now += Duration::from_secs(1);
+        client.peer.now += Duration::from_secs(1);
+        server.peer.now += Duration::from_secs(1);
         client.connect()?;
         wait_for_packet(&server.socket)?;
         assert!(server.recv()?.is_none());
@@ -655,13 +754,73 @@ mod tests {
         let hash = deliver(&mut client, &mut server, b"before")?;
         // Advance beyond WireGuard's longest inactivity deadline.
         for link in [&mut client, &mut server] {
-            link.now += Duration::from_secs(600);
+            link.peer.now += Duration::from_secs(600);
         }
         assert_ne!(deliver(&mut client, &mut server, b"after")?, hash);
         assert_eq!(
             server.send_for(b"receipt", Some(hash))?,
             Delivery::BindingChanged
         );
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod memory {
+    use super::*;
+    use crate::parse;
+
+    #[test]
+    fn exchange_without_sockets_or_a_system_clock() -> Result<()> {
+        let now = Timestamp::from_second(1_800_000_000)?;
+        let a = SocketAddr::from(([192, 0, 2, 1], 30000));
+        let b = SocketAddr::from(([192, 0, 2, 2], crate::PORT));
+        // Fixed inputs make this an in-memory test fixture. Real peers need
+        // independent random seeds and separately provisioned static keys.
+        let key = |i| Zeroizing::new([i; 32]);
+        let public = |i| PublicKey::from(&sanstun::StaticSecret::from(key(i))).to_bytes();
+        let mut client = Peer::new(Some(b), key(1), public(2), key(3), now)?;
+        let mut server = Peer::new(None, key(2), public(1), key(4), now)?;
+        let mut to_server = Vec::new();
+        let mut to_client = Vec::new();
+        client.connect(|packet, dst| {
+            assert_eq!(dst, b);
+            to_server.extend_from_slice(packet);
+            Ok(true)
+        })?;
+        assert!(client.deadline().is_some());
+        server.receive(a, &to_server, |packet, dst| {
+            assert_eq!(dst, a);
+            to_client.extend_from_slice(packet);
+            Ok(true)
+        })?;
+        client.receive(b, &to_client, |_, _| Ok(true))?;
+        client.tick(now, |_, _| Ok(true))?;
+        to_server.clear();
+        let id = [11; 16];
+        let sent = client.transmit(&Msg::Ping(id), None, |packet, dst| {
+            assert_eq!(dst, b);
+            to_server.extend_from_slice(packet);
+            Ok(true)
+        })?;
+        let (binding, payload) = server
+            .receive(a, &to_server, |_, _| Ok(true))?
+            .expect("ping");
+        assert_eq!(sent, Delivery::Sent(binding));
+        assert!(matches!(parse(&payload), Some(Msg::Ping(received)) if received == id));
+
+        to_client.clear();
+        let reply = server.transmit(&Msg::Pong(id), Some(binding), |packet, dst| {
+            assert_eq!(dst, a);
+            to_client.extend_from_slice(packet);
+            Ok(true)
+        })?;
+        assert_eq!(reply, sent);
+        let (reply_binding, payload) = client
+            .receive(b, &to_client, |_, _| Ok(true))?
+            .expect("pong");
+        assert_eq!(reply_binding, binding);
+        assert!(matches!(parse(&payload), Some(Msg::Pong(received)) if received == id));
         Ok(())
     }
 }
