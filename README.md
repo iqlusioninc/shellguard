@@ -664,9 +664,19 @@ at least 1,376 bytes of IPv4 path MTU or 1,396 bytes for IPv6, plus any
 extra headers. Check the entire route, including any outer tunnel.
 ShellGuard has no DERP relay path. Data packets keep their usual size.
 
+If the local UDP stack rejects the initial hybrid handshake as too large,
+`sg` reports the size and a path MTU hint. An intermediate hop that silently
+drops the packet still causes a timeout. A later change in path MTU can
+prevent rekeying even while ordinary data packets still get through.
+
 ## Through a Tailscale bastion
 
 The intended path uses an existing [Tailscale subnet router](https://tailscale.com/kb/1019/subnets).
+[Tailscale's 1,280-byte MTU](https://tailscale.com/docs/reference/troubleshooting/network-configuration/tcp-connection-two-devices)
+is smaller than the hybrid initiation. A successful default ping tests the
+classical path only. Before relying on hybrid mode, run `sg ping --ml-kem`
+against a hybrid listener over each route you expect to use.
+
 The laptop needs a route and permission to reach the destination UDP port.
 Use the host's private address. With an example address of `10.0.0.42`,
 run these commands on the host and the laptop respectively, after pairing

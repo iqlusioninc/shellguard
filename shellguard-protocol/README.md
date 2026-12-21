@@ -45,8 +45,10 @@ every build.
   or without `std`. Pass `HandshakeProtocol::TailscaleHybrid` to
   [`Peer::new_with_protocol`] or `Link::new_with_protocol` on both ends.
   [`Peer::new`] and `Link::new` always select standard WireGuard.
-  Size UDP receive buffers for [`MAX_DATAGRAM`], including the 1,348-byte
-  hybrid initiation. The application payload limit stays unchanged.
+  Allow for a [`MAX_DATAGRAM`]-byte UDP payload, including the 1,348-byte
+  hybrid initiation. If the socket API silently truncates, receive into
+  `MAX_DATAGRAM + 1` bytes and drop oversized packets. The application
+  payload limit stays unchanged.
 
 ## Driving WireGuard
 

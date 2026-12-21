@@ -458,6 +458,18 @@ impl Peer {
             return Ok(None);
         }
 
+        // This peer has one fixed handshake. Reject other formats before
+        // sanstun can count them against the handshake budget or send a
+        // cookie. Data (including keepalives) and cookies are 16-byte aligned.
+        let protocol = self.tunnel.handshake_protocol();
+        let len = packet.len();
+        if !(len <= MAX_DATA && len.is_multiple_of(16))
+            && len != protocol.initiation_size()
+            && len != protocol.response_size()
+        {
+            return Ok(None);
+        }
+
         // The interface handles the outer packet type and cookie exchange.
         // A cookie reply can be sent before learning a paired endpoint.
         let incoming = match self.interface.receive(src, packet, self.now) {
@@ -571,17 +583,16 @@ impl Link {
         SysRng
             .try_fill_bytes(&mut *seed)
             .context("could not seed WireGuard")?;
-        let mut link = Self {
-            peer: Peer::new_with_protocol(remote, secret, peer, seed, now, protocol)?,
+        let mut peer = Peer::new_with_protocol(remote, secret, peer, seed, now, protocol)?;
+        let clock = Instant::now();
+        peer.connect(|bytes, endpoint| {
+            send_result(socket.send_to(bytes, endpoint), bytes.len(), true)
+        })?;
+        Ok(Self {
+            peer,
             socket,
-            clock: Instant::now(),
-        };
-        link.connect()?;
-        Ok(link)
-    }
-
-    fn connect(&mut self) -> Result<()> {
-        self.peer.connect(udp(&self.socket))
+            clock,
+        })
     }
 
     #[cfg(feature = "test-driver")]
@@ -612,7 +623,9 @@ impl Link {
                     self.socket = UdpSocket::bind("127.0.0.1:0")?;
                     self.socket.set_nonblocking(true)?;
                 }
-                TestAction::Rekey | TestAction::DropAndRekey => self.connect()?,
+                TestAction::Rekey | TestAction::DropAndRekey => {
+                    self.peer.connect(udp(&self.socket))?
+                }
                 _ => {}
             }
         }
@@ -686,8 +699,18 @@ impl Link {
 
 #[cfg(feature = "std")]
 fn udp(socket: &UdpSocket) -> impl FnMut(&[u8], SocketAddr) -> Result<bool> + '_ {
-    |bytes, endpoint| match socket.send_to(bytes, endpoint) {
-        Ok(n) => Ok(n == bytes.len()),
+    |bytes, endpoint| send_result(socket.send_to(bytes, endpoint), bytes.len(), false)
+}
+
+#[cfg(feature = "std")]
+fn send_result(result: io::Result<usize>, len: usize, initial: bool) -> Result<bool> {
+    match result {
+        Ok(n) => Ok(n == len),
+        // Surface a local refusal of the first large client initiation.
+        // Later route errors must never tear down a listener or a live link.
+        Err(e) if initial && len > MAX_DATA && e.raw_os_error() == Some(nix::libc::EMSGSIZE) => {
+            Err(e).with_context(|| format!("cannot send {len}-byte handshake, check the path MTU"))
+        }
         Err(e) if transient(&e) => Ok(false),
         Err(e) => Err(e.into()),
     }
@@ -817,6 +840,30 @@ mod tests {
             assert!(transient(&io::Error::from_raw_os_error(code)));
         }
         assert!(!transient(&io::Error::from_raw_os_error(nix::libc::EBADF)));
+    }
+
+    #[cfg(feature = "ml-kem")]
+    #[test]
+    fn mtu_failure_is_reported_only_for_the_first_hybrid_initiation() -> Result<()> {
+        let hybrid = HandshakeProtocol::TailscaleHybrid;
+        let large = || Err(io::Error::from_raw_os_error(nix::libc::EMSGSIZE));
+        let error = send_result(large(), hybrid.initiation_size(), true).unwrap_err();
+        assert!(error.to_string().contains("1348-byte handshake"));
+        assert_eq!(
+            error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
+            Some(nix::libc::EMSGSIZE)
+        );
+        for len in [hybrid.initiation_size(), hybrid.response_size(), MAX_DATA] {
+            assert!(!send_result(large(), len, false)?);
+        }
+        assert!(!send_result(
+            large(),
+            HandshakeProtocol::WireGuard.initiation_size(),
+            true
+        )?);
+        let busy = Err(io::Error::from_raw_os_error(nix::libc::ENOBUFS));
+        assert!(!send_result(busy, hybrid.initiation_size(), true)?);
+        Ok(())
     }
 
     #[test]
@@ -955,7 +1002,7 @@ mod tests {
         let original = std::mem::replace(&mut client.socket, other);
         client.peer.now += Duration::from_secs(1);
         server.peer.now += Duration::from_secs(1);
-        client.connect()?;
+        client.peer.connect(udp(&client.socket))?;
         wait_for_packet(&server.socket)?;
         assert!(server.recv()?.is_none());
         wait_for_packet(&client.socket)?;
@@ -1103,7 +1150,23 @@ mod memory {
             Ok(true)
         })?;
         assert_eq!(to_client.len(), reply_len);
+
+        // Under load only a matching initiation should elicit a cookie.
+        // Neither case authorizes the listener to learn the endpoint.
+        let mut busy = make(None, 2, 1, 5, responder)?;
+        busy.interface = busy.interface.with_handshake_limit(0);
+        let mut cookie = Vec::new();
+        busy.receive(a, &to_server, |packet, dst| {
+            assert_eq!(dst, a);
+            cookie.extend_from_slice(packet);
+            Ok(true)
+        })?;
+        assert_eq!(cookie.len(), if reply_len == 0 { 0 } else { 64 });
+        assert_eq!(busy.endpoint, None);
+        assert!(busy.sending_binding().is_none());
+
         if reply_len == 0 {
+            assert_eq!(server.endpoint, None);
             assert!(server.sending_binding().is_none());
             assert!(client.sending_binding().is_none());
             return Ok(());

@@ -563,9 +563,11 @@ remain outside this guarantee.
   `sg status` and `sg show` reject a pin equal to the decoded local private
   key before formatting output. Other private keys have the same encoding
   as public keys and cannot be identified by this comparison.
-- Local UDP buffer pressure and [message size errors](https://man7.org/linux/man-pages/man7/udp.7.html)
-  count as packet loss. The listener can continue serving other requests.
-  A persistently small path MTU still needs adaptive packet sizing.
+- Local UDP buffer pressure counts as packet loss. A [message size error](https://man7.org/linux/man-pages/man7/udp.7.html)
+  on the first hybrid initiation tells the client that the datagram
+  could not be sent. Report it before waiting for a reply. Listeners and
+  established links treat size errors as loss, including during rekey.
+  Reducing the application payload cannot shrink a handshake.
 
 ## Proposed authorization and session lifetime
 
