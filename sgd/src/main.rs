@@ -272,6 +272,24 @@ impl Cli {
         };
         Ok(JobPolicy { owner, reader })
     }
+
+    fn validate_extra_peer(&self) -> Result<()> {
+        if !self.extra_peer.is_empty() {
+            let is_listener = match &self.command {
+                None => true,
+                #[cfg(target_os = "linux")]
+                Some(Command::Privsep { .. }) => true,
+                _ => false,
+            };
+            ensure!(is_listener, "--extra-peer requires a listener");
+            ensure!(
+                self.extra_peer.len() < shellguard_protocol::MAX_PEERS,
+                "too many --extra-peer entries (max {})",
+                shellguard_protocol::MAX_PEERS - 1
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Establish the process role before opening the listener's key files.
@@ -282,6 +300,7 @@ impl Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let policy = cli.job_policy()?;
+    cli.validate_extra_peer()?;
 
     // Apply the local execution policy even when a helper was invoked
     // directly. In privsep the listener and monitor keep their restriction
@@ -582,5 +601,62 @@ mod tests {
                 .unwrap()
                 .no_new_privs
         );
+    }
+
+    #[test]
+    fn extra_peer_allowed_on_privsep_and_rejected_on_helpers() {
+        let subject = Owner::Sha256([1; 32]).to_string();
+
+        // Permitted on ordinary listener
+        let ordinary = Cli::try_parse_from(["sgd", "--extra-peer", "/etc/sg/b.pub"]).unwrap();
+        assert!(ordinary.validate_extra_peer().is_ok());
+
+        // Permitted on Linux privsep listener
+        let privsep = Cli::try_parse_from([
+            "sgd",
+            "--extra-peer",
+            "/etc/sg/b.pub",
+            "privsep",
+            "--login",
+            "alice",
+            "--subject",
+            &subject,
+            "--tty-gid",
+            "42",
+            "--monitor",
+            "watcher",
+        ])
+        .unwrap();
+        assert!(privsep.validate_extra_peer().is_ok());
+
+        // Rejected on all non-listener subcommands
+        let helpers: &[&[&str]] = &[
+            &["init"],
+            &["slot-worker", "--listener", "guard", "--tty-gid", "42"],
+            &["slot-monitor", "--listener", "guard", "--max-seconds", "60"],
+            &[
+                "pty-worker",
+                "--interactive",
+                "--valid-after",
+                "1",
+                "--valid-before",
+                "2",
+            ],
+            &["pipe-worker"],
+            &["pipe-exec"],
+        ];
+        for sub in helpers {
+            let cli = Cli::try_parse_from(
+                ["sgd", "--extra-peer", "/etc/sg/b.pub"]
+                    .into_iter()
+                    .chain(sub.iter().copied()),
+            )
+            .unwrap();
+            let err = cli.validate_extra_peer().unwrap_err();
+            assert!(
+                err.to_string().contains("--extra-peer requires a listener"),
+                "unexpected error for {sub:?}: {err}"
+            );
+        }
     }
 }

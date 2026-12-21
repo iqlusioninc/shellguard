@@ -110,6 +110,15 @@ pub enum TestAction {
 #[cfg(feature = "test-driver")]
 type Filter = dyn FnMut(bool, [u8; 32], &crate::Msg<'_>) -> TestAction + Send;
 
+/// Maximum authorized peer device keys per server listener.
+pub const MAX_PEERS: usize = 16;
+
+struct PeerSlot {
+    peer: PublicKey,
+    tunnel: Tunnel,
+    endpoint: Option<SocketAddr>,
+}
+
 /// A paired WireGuard transport with caller-supplied datagrams and time.
 ///
 /// Use this when your runtime owns the socket or has no operating system.
@@ -197,15 +206,6 @@ type Filter = dyn FnMut(bool, [u8; 32], &crate::Msg<'_>) -> TestAction + Send;
 ///
 /// Both sides agree about the channel. Opening a shell also takes a
 /// [signed login](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#login).
-/// Maximum distinct WireGuard peers allowed on one server listener socket.
-pub const MAX_PEERS: usize = 16;
-
-struct PeerSlot {
-    peer: PublicKey,
-    tunnel: Tunnel,
-    endpoint: Option<SocketAddr>,
-}
-
 pub struct Peer {
     #[cfg(feature = "test-driver")]
     driver: Option<(Box<Filter>, TestAction)>,
