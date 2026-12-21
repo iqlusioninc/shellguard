@@ -422,6 +422,9 @@ impl<B: Copy + Eq> Login<B> {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+
 #[cfg(test)]
 mod tests {
     use super::*;

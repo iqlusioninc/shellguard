@@ -841,6 +841,9 @@ The integration tests run real `sg` and `sgd` processes on loopback with
 disposable keys. By default Cargo builds the server from the workspace.
 Set `SHELLGUARD_TEST_SGD` to an absolute executable path to test a prebuilt
 server. CI runs the per-crate tests and checks the Rust 1.91 MSRV on Linux.
+The [Kani proofs](docs/KANI.md) check authorization decisions across retries,
+expiry, revocation, and worker handoff. Run them with `bash scripts/kani.sh`
+after installing Kani and jq.
 See [Releasing](RELEASING.md) for package checks and the tag order.
 
 ## License
