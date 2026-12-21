@@ -1,5 +1,25 @@
 //! Attach a signed command to its Unix worker and the listener's grant.
 //! The reusable server tracks the three streams across handovers.
+//!
+//! A terminal can replace an obsolete frame. A client writing an archive
+//! to a file needs a different contract. Missing even one byte matters.
+//! [`CommandJob`] supplies offsets, bounded windows, retries, and separate
+//! end positions for stdout and stderr. This module implements its
+//! [`Process`] interface using nonblocking [`Pipes`].
+//!
+//! # What starts a process?
+//!
+//! * In ordinary mode [`Job::new`] reserves time and space. The initial
+//!   bytes of the input stream encode the argument vector. [`Job::poll`]
+//!   can launch once that prefix matches the signed length and digest.
+//!   The following bytes feed the child's stdin.
+//! * In jobs mode [`Job::staged`] reserves the same budget. A separate
+//!   upload supplies argv. Only [`Job::start_staged`] can consume it,
+//!   and the new process sees stdin close.
+//!
+//! Both routes eventually call [`Pipes::start`]. Command execution, the
+//! two output EOFs, and the reader's acknowledgments can happen at
+//! different times. Track each independently.
 
 use crate::{
     handshake::Validity,
@@ -19,6 +39,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// One command's portable state and the listener's view of its lifetime.
+/// `origin` times retransmissions. `contact` records reader activity.
+/// The [absolute worker deadline](Self::deadline) runs on [`pipe_worker::now`].
 pub(crate) struct Job {
     pub owner: Owner,
     pub contact: Instant,
@@ -80,6 +103,9 @@ impl Job {
         self.note_completion();
     }
 
+    /// A terminal result with two final lengths is ready. On a local
+    /// abort, each length covers only the prefix we managed to retain.
+    /// The client may still need to recover and write those bytes.
     pub fn complete(&self) -> bool {
         self.state.status().exit.is_some()
     }
@@ -107,6 +133,9 @@ impl Job {
     }
 
     fn abandoned_at(&self, now: Instant) -> bool {
+        // A staged command may finish without a reader. Give the owner
+        // the full collection interval from completion or the last
+        // contact, whichever was later. Inspection leaves both unchanged.
         let last = match self.retention {
             Retention::Contact => self.contact,
             Retention::AwaitCompletion => return false,
@@ -119,6 +148,9 @@ impl Job {
         self.state.close_input();
     }
 
+    /// Recover stdout and stderr together. The portable state checks
+    /// both positions before freeing either prefix. A fresh login cannot
+    /// safely resume stdin in the middle of a write.
     pub fn recover(&mut self, id: SessionName, offsets: [Option<u64>; 2]) -> bool {
         if !self.state.recover(id, offsets) {
             return false;
@@ -152,6 +184,8 @@ impl Job {
         }
     }
 
+    /// Supply live time and permission checks as callbacks. Repeated
+    /// writes or process setup may cross the boundary observed on entry.
     pub fn poll(&mut self, grant: Option<&Validity>) {
         self.state.poll(
             pipe_worker::now,
@@ -177,8 +211,10 @@ impl Job {
     }
 }
 
-// Closing the private control socket on drop cancels the worker. Only it
-// owns the process group and can tell whether its leader was reaped.
+/// Translate kernel progress into the portable stream model. A short
+/// transfer advances exactly one cursor. A busy pipe leaves it unchanged.
+/// Closing the control socket on drop asks the worker to clean up. Only
+/// the worker owns the child wait and knows when the leader was reaped.
 impl Process for Pipes {
     fn write(&mut self, bytes: &[u8]) -> Result<Transfer> {
         let Some(stdin) = &mut self.stdin else {
@@ -207,6 +243,9 @@ impl Process for Pipes {
         let Some(reader) = pipe else {
             return Ok(Transfer::Closed);
         };
+
+        // EOF on stderr says nothing about stdout. Drop only this
+        // descriptor and let the other stream and exit check continue.
         match reader.read(buf) {
             Ok(0) => {
                 pipe.take();

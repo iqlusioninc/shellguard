@@ -1,5 +1,32 @@
 //! Move a live attachment to a new, locally observed WireGuard handshake.
-//! Hold all application traffic until that exact transition is confirmed.
+//!
+//! A laptop might switch from Wi-Fi to a hotspot while keeping its
+//! handshake. In that case the transport can update the return address
+//! and the shell keeps going. Conversely, a periodic rekey can change
+//! the handshake while the laptop stays put. A different sending
+//! [binding](crate::protocol::Peer::sending_binding) triggers a handover.
+//!
+//! Pause application traffic and keep the last confirmed [`Point`], its
+//! attachment key, and any pending input. Drive [`Handover::step`] until
+//! it returns a new point. Resume polls immediately with the same
+//! attachment ID and the new epoch. Keep stream offsets and terminal
+//! sequence numbers intact. The move preserves the original grant and
+//! its expiry.
+//!
+//! # What if the reply gets lost?
+//!
+//! Imagine we last confirmed handshake A at epoch 7. We prepared a proof
+//! to move to B. By the time we can receive a reply, the transport has
+//! already selected C. Which epoch should we expect on C?
+//!
+//! | What the server saw | Where it is now | After moving to C |
+//! | --- | --- | --- |
+//! | No proof for B | A, epoch 7 | Epoch 8 |
+//! | Proof for B, reply lost | B, epoch 8 | Epoch 9 |
+//!
+//! The next proof authorizes exactly these two possibilities. Even a
+//! correct reply for B arrives too late to authorize traffic on C.
+//! See [uncertain handover](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#uncertain-handover).
 
 use crate::RETRY;
 use alloc::vec::Vec;
@@ -40,16 +67,20 @@ impl Transfer {
 
     fn retarget(&self, target: Hash, attempt: Id) -> Result<Self> {
         let mut claim = self.claim;
+
+        // A hello alone cannot move the attachment. Once we have made
+        // a proof, conservatively allow for it having reached the server.
         if self.proof.is_some() {
-            // Either A is still live or the lost ACK was for A -> B.
-            // Authorize both cases for C, without asking the peer which
-            // predecessors to authorize. A third uncertain move needs a login.
+            // The claim can describe only one intermediate handshake.
+            // Replacing an existing alternate would lose an outcome that
+            // may still be live. Stop before that ambiguity grows.
             ensure!(
                 claim.alternate.is_none(),
                 "too many unconfirmed rekeys, check the original job before reconnecting"
             );
             claim.alternate = Some(self.target);
         }
+
         Self::new(claim, target, attempt)
     }
 
@@ -66,7 +97,11 @@ impl Transfer {
     }
 }
 
-/// One move, including any retargeting within its original timeout.
+/// One move, including any retargeting within its original 30-second budget.
+///
+/// Borrows the key from [`Admission::Attached`](crate::login::Admission::Attached).
+/// A new login has a different key and starts a new sequence space. Never
+/// carry uncertain input over to that new attachment.
 pub struct Handover<'a> {
     transfer: Transfer,
     key: &'a HandoverKey,
@@ -102,6 +137,10 @@ impl<'a> Handover<'a> {
     /// sending binding after receive and check each actual send batch against
     /// the requested binding. Supply fresh random IDs for probes and retries
     /// on a different target. Only a confirmed point releases job traffic.
+    ///
+    /// `Ok(None)` leaves the move pending. Stop driving this instance after
+    /// `Ok(Some(point))` or an error. A timeout can leave the server on
+    /// either side of the move.
     pub fn step(
         &mut self,
         now: Duration,
@@ -114,6 +153,9 @@ impl<'a> Handover<'a> {
             now.saturating_sub(self.start) < HANDOVER_TIMEOUT,
             "rekey unconfirmed, check the original job before reconnecting"
         );
+
+        // With no send channel, a ping gives the transport a chance to
+        // start a handshake. It carries no session input or move proof.
         let tx = &mut self.transfer;
         let Some(local) = local else {
             if now >= self.next {
@@ -122,10 +164,14 @@ impl<'a> Handover<'a> {
             }
             return Ok(None);
         };
+
+        // Check the send path before interpreting the arrival. Otherwise
+        // an ACK on B could release queued input after a switch to C.
         if local != tx.target {
             *tx = tx.retarget(local, random()?)?;
             self.next = now;
         }
+
         if let Some((received, message)) = incoming
             && received == local
         {
@@ -133,6 +179,8 @@ impl<'a> Handover<'a> {
                 Msg::MoveChallenge(attempt, nonce)
                     if attempt == tx.attempt && tx.proof.is_none() =>
                 {
+                    // Bind both possible predecessors to the same target
+                    // and challenge. Keep these exact bytes for retries.
                     let proof = tx.claim.sign(self.key, attempt, nonce, local)?;
                     tx.proof = Some((nonce, Zeroizing::new(proof)));
                     self.next = now;
@@ -145,6 +193,9 @@ impl<'a> Handover<'a> {
                 _ => {}
             }
         }
+
+        // Only the first matching challenge advances us from hello to
+        // proof. Until confirmation, repeat the current step on its timer.
         if now >= self.next {
             if let Some((_, proof)) = &tx.proof {
                 for part in fragments(tx.attempt, proof) {

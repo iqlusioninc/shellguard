@@ -1,6 +1,8 @@
 # ShellGuard design
 
-The [README](README.md) shows how to run ShellGuard. [NOTES.md](NOTES.md)
+[Reading guide](README.md) / [Follow a login](TOUR.md#from-a-paired-device-to-a-running-shell) / [Wire specification](PROTOCOL.md)
+
+The [README](../README.md) shows how to run ShellGuard. [NOTES.md](NOTES.md)
 records design decisions and alternatives. This document describes what
 [ShellGuard Protocol V0.1](PROTOCOL.md) enforces and which policy and
 isolation changes remain proposals.
@@ -167,7 +169,7 @@ The [proposed authorizer](PRIVSEP.md#admission-under-v01) needs the
 original payload to enforce it.
 
 The issuer and subject can each use any of the seven algorithms in the
-[key table](README.md#login-keys-and-user-cas).
+[key table](../README.md#login-keys-and-user-cas).
 Check the pinned SHA-256 issuer fingerprint and inexpensive eligibility
 conditions before verifying signatures. These checks can reject a request.
 Acceptance requires full certificate validation and an SSHSIG verified with
@@ -313,10 +315,10 @@ Closing one job no longer blocks the event loop for repeated sends.
 
 ### One operation per listener
 
-The opt-in [jobs experiment](README.md#recover-one-operation) implements
+The opt-in [jobs experiment](../README.md#recover-one-operation) implements
 recovery and a restricted status grant from [JOBS.md](JOBS.md). The
-[guard](shellguard-server/src/jobs.rs) owns admission and dispatch.
-The [daemon adapter](sgd/src/server/jobs.rs) maps its decisions onto the
+[guard](../shellguard-server/src/jobs.rs) owns admission and dispatch.
+The [daemon adapter](../sgd/src/server/jobs.rs) maps its decisions onto the
 existing PTY and pipe workers. A single event loop serializes claims.
 Only the first successful claim for a shell or start for a command returns
 work to dispatch. Uncertain startup spends the decision too.
@@ -330,7 +332,7 @@ The ready value establishes ordering. Independent approval is outside
 this experiment. The shell, executable lookup and filesystem can still
 change between signing and execution.
 
-An administrator can [enroll a reader](README.md#grant-status-access).
+An administrator can [enroll a reader](../README.md#grant-status-access).
 Pin the owner **before the first window** so even a full login certificate
 issued to the reader key cannot claim an empty listener. Require a
 separate, single-purpose certificate and a signed [Status request](PROTOCOL.md#restricted-status-query).
@@ -375,7 +377,7 @@ of inactivity after completion can release a command result. An ordinary
 jobs listener keeps the decision for another 300 seconds after retirement.
 A spent privsep slot follows the existing final receipt and manager
 teardown rules. A verdict about cleanup requires independent evidence,
-as checked by the [VM fixture](sgd/tests/privsep.md). When the listener
+as checked by the [VM fixture](../sgd/tests/privsep.md). When the listener
 exits, the in-memory record is lost.
 
 This gives at most one dispatch for a saved operation within a single
@@ -385,10 +387,10 @@ Fence the old instance and reconcile effects before submitting replacement
 work. There is no durable journal, worker replenishment, account generation
 service, general grant language or cross-host retry.
 
-The [schedule tests](shellguard-server/tests/jobs.rs) count dispatch
+The [schedule tests](../shellguard-server/tests/jobs.rs) count dispatch
 rights and worker calls separately across all 32,768 length-five traces of
 retry, upload, start, lost worker reply, expired grant, stop, discard and
-clock advance. Each handoff is synchronous. The [loopback tests](shellguard/tests/loopback/jobs.rs)
+clock advance. Each handoff is synchronous. The [loopback tests](../shellguard/tests/loopback/jobs.rs)
 count real executions via a file outside the listener and exercise lost
 replies, rekey and interrupted recovery. Neither test simulates durable
 commit or asynchronous supervisor revocation.
@@ -556,7 +558,7 @@ remain outside this guarantee.
   V0.1 carries formatted screen bytes. A typed cell protocol
   would decouple the viewer from the emulator's exact output grammar.
 - WireGuard private keys and peer and CA pins are read from checked file
-  descriptors. See the [path rules](README.md#cli). A trusted path under
+  descriptors. See the [path rules](../README.md#cli). A trusted path under
   the shell's UID still exposes the daemon's credentials to that shell.
   `sg status` and `sg show` reject a pin equal to the decoded local private
   key before formatting output. Other private keys have the same encoding
@@ -663,7 +665,7 @@ fresh user authorization. Never silently fall back to ID-only admission.
 
 #### What the checker covers
 
-[model.rs](sgd/examples/authorization/model.rs) starts after successful
+[model.rs](../sgd/examples/authorization/model.rs) starts after successful
 login and launch. It models a single device, service, owner, account and job,
 two attachment generations, two routes and three client handshakes. X can
 compete for the server's send path. The client observes its own handshakes
@@ -671,10 +673,10 @@ independently. A, B and C denote local events. Never order handshake hashes.
 A tick advances lease, challenge and retention deadlines. Certificate expiry
 and revocation can occur separately. Restart loses the job in this policy.
 
-[explore.rs](sgd/examples/authorization/explore.rs) checks every listed
+[explore.rs](../sgd/examples/authorization/explore.rs) checks every listed
 event from each reachable state at depths zero through seven and reports
 a shortest failing trace. It stops with an error if the state budget is
-exhausted. [Directed tests](sgd/examples/authorization/tests.rs) also cover
+exhausted. [Directed tests](../sgd/examples/authorization/tests.rs) also cover
 longer traces, expiry boundaries, read-only access and the second rekey.
 Recovery assumes a stable channel and timely delivery before expiry. A
 competing device can still disrupt traffic or displace a pending challenge.

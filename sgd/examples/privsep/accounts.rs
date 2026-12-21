@@ -1,4 +1,4 @@
-//! Deterministic traces for the fixed-UID design in PRIVSEP.md.
+//! Deterministic traces for the fixed-UID design in docs/PRIVSEP.md.
 //!
 //! One slot per account, one shell name shared by both accounts. Identities
 //! stand for verified credentials. Role-specific calls stand for delivery

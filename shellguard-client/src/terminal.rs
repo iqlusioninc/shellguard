@@ -1,6 +1,55 @@
-//! Ordered shell input and screen synchronization for one attachment.
-//! Queue at most one record. Retry it independently of screen progress.
-//! The caller owns terminal I/O, including validation of complete repaints.
+//! Drive an interactive shell with ordered input and replaceable screens.
+//!
+//! Suppose a compiler prints a thousand progress lines while your laptop
+//! is asleep. The next complete screen can show the current prompt without
+//! replaying each redraw. Now consider typing a command. Losing even one
+//! character could change its meaning. These two directions need different
+//! rules for acknowledging progress.
+//!
+//! 1. Pass arrivals to [`Terminal::accept`]. A complete [`Event::Screen`]
+//!    needs validation before display. See the [allowed repaint format](https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#repaint-format).
+//! 2. Call [`Terminal::poll`] even on turns with no arrivals. Follow the
+//!    returned [`Action`] before reading local input.
+//! 3. On [`Action::Ready`], [queue](Terminal::queue) at most one record
+//!    if none is [pending](Terminal::pending). [Transmit](Terminal::transmit)
+//!    on each ready turn, even without new input, so screen pulls continue.
+//!
+//! # What if an acknowledgment is lost?
+//!
+//! Here a local resize and a screen pull leave in the same turn. Simulate
+//! losing the resize acknowledgment. Seeing the right screen alone cannot
+//! release the input slot. The next send uses the original sequence number.
+//!
+//! ```
+//! use core::time::Duration;
+//! use shellguard_client::{
+//!     RETRY, protocol::{Delivery, Msg, Scope},
+//!     terminal::{Action, Record, Terminal},
+//! };
+//!
+//! // Stand-ins for the attachment ID and binding from the welcome.
+//! let scope = Scope { id: [1; 16], epoch: 0 };
+//! let binding = [2; 32];
+//! let mut shell = Terminal::new(scope.id, binding, Duration::ZERO);
+//! let mut sequences = Vec::new();
+//! for now in [Duration::ZERO, RETRY] {
+//!     assert!(matches!(shell.poll(now, Some(binding))?, Action::Ready));
+//!     if !shell.pending() {
+//!         shell.queue(Record::Resize(100, 30))?;
+//!     }
+//!     shell.transmit(now, |channel, msg| {
+//!         if let Msg::Resize(_, seq, 100, 30) = msg {
+//!             sequences.push(seq);
+//!         }
+//!         Ok(Delivery::Sent(channel))
+//!     })?;
+//! }
+//! assert_eq!(sequences, [1, 1]);
+//! assert!(shell.pending());
+//! shell.accept(RETRY, binding, Some(binding), Msg::Ack(scope, 1))?;
+//! assert!(!shell.pending());
+//! # Ok::<(), anyhow::Error>(())
+//! ```
 
 use crate::RETRY;
 use alloc::vec::Vec;
@@ -13,7 +62,10 @@ use zeroize::Zeroizing;
 
 /// Resizes share the sequence space and backpressure of keyboard input.
 pub enum Record {
+    /// One read of 1 to [`MAX_INPUT`] bytes. The buffer is wiped on drop.
     Keys(Zeroizing<Vec<u8>>),
+    /// New width in columns and height in rows. A resize must arrive in
+    /// order so later keystrokes apply to the intended layout.
     Resize(u16, u16),
 }
 
@@ -34,14 +86,24 @@ pub enum Action {
     Wait,
     /// Send a fresh, unscoped ping on this binding to restart the transport.
     Probe(Hash),
-    /// Suspend all traffic until a handover from this point succeeds.
-    Handover { from: Point, target: Hash },
+    /// Suspend application traffic until a handover from this point succeeds.
+    Handover {
+        /// Last confirmed handshake and epoch.
+        from: Point,
+        /// The newly observed local sending handshake.
+        target: Hash,
+    },
 }
 
 /// A complete screen still requires validation before writing it to a TTY.
 pub enum Event<'a> {
+    /// No display change or closure. An input acknowledgment may still
+    /// have freed the pending slot.
     None,
+    /// Reconstructed repaint, borrowed until the next mutable use of the
+    /// terminal. Check all control sequences before writing any of it.
     Screen(&'a [u8]),
+    /// The server closed this shell and accounted for outstanding input.
     Closed,
 }
 
@@ -89,13 +151,20 @@ impl Terminal {
         local: Option<Hash>,
         message: Msg<'_>,
     ) -> Result<Event<'_>> {
+        // During a rekey, a late ACK can still authenticate on the old
+        // channel. Require that channel to be current for sending too,
+        // then compare the attachment ID and epoch inside the message.
         if received != self.approved.binding || local != Some(received) {
             return Ok(Event::None);
         }
+
         let scope = self.scope();
         let mut event = Event::None;
         match message {
             Msg::Frame(s, part) if s == scope => {
+                // The viewer needs a complete image before the host can
+                // validate a repaint. A chunk boundary can fall inside
+                // one UTF-8 character or terminal control sequence.
                 let delay = if let Some(screen) = self.viewer.accept_at(part, now) {
                     event = Event::Screen(screen);
                     32
@@ -106,9 +175,14 @@ impl Terminal {
                 self.next_pull = now.saturating_add(Duration::from_millis(delay));
             }
             Msg::Current(s) if s == scope => {
+                // The server still has our image. Poll less often while
+                // idle and let the next input ACK trigger an earlier pull.
                 self.next_pull = now.saturating_add(Duration::from_millis(50));
             }
             Msg::Ack(s, ack) if s == scope && self.pending.is_some() && ack == self.seq => {
+                // Exactly one outstanding record means equality suffices.
+                // The PTY accepted the record. The process reading the PTY
+                // may still be busy with earlier input.
                 self.pending = None;
                 self.seq = self
                     .seq
@@ -117,6 +191,8 @@ impl Terminal {
                 self.next_pull = now;
             }
             Msg::Closed(s, accepted) if s == scope => {
+                // A final ACK may have been lost. The close receipt can
+                // still establish PTY acceptance of the pending record.
                 ensure!(
                     self.pending.is_none() || accepted == self.seq,
                     "session ended with unconfirmed input"
@@ -132,11 +208,16 @@ impl Terminal {
             }
             _ => return Ok(Event::None),
         }
+
+        // Only a reply handled above counts as contact. Packets for a
+        // previous attachment cannot keep this one alive.
         self.last_reply = now;
         Ok(event)
     }
 
     /// Call after processing arrivals, including on turns without a packet.
+    /// The client gives up after 24 hours without a qualifying reply.
+    /// The server separately tracks keyboard activity and job lifetime.
     pub fn poll(&mut self, now: Duration, local: Option<Hash>) -> Result<Action> {
         ensure!(
             now.saturating_sub(self.last_reply) < Duration::from_secs(24 * 60 * 60),
@@ -159,6 +240,8 @@ impl Terminal {
     /// Apply the point confirmed by [`crate::continuity::Handover`].
     /// Keep the outstanding input and its sequence, but discard old images.
     pub fn moved(&mut self, confirmed: Point, now: Duration) {
+        // A fresh viewer asks for a full image. Retry any input at once
+        // so the server can finish its pending write or repeat its ACK.
         self.approved = confirmed;
         self.viewer = Viewer::default();
         self.last_reply = now;
@@ -213,6 +296,9 @@ impl Terminal {
     }
 
     /// Retire local access. Never move a possibly retired attachment to recover a receipt.
+    /// This consumes the terminal. The caller must wait until input is
+    /// confirmed before detaching and discard any unread local typeahead
+    /// before restoring control to the invoking shell.
     pub fn detach(self, now: Duration) -> Result<Detach> {
         ensure!(!self.pending(), "cannot detach with unconfirmed input");
         Ok(Detach {
@@ -225,6 +311,9 @@ impl Terminal {
 }
 
 /// A pending detach can only recover its receipt on the original binding.
+/// Only [`Self::accept`] returning `Ok(true)` confirms the detach. A lost
+/// receipt leaves the outcome uncertain. Ask for a signed session listing
+/// to see whether the shell is available for resume.
 pub struct Detach {
     scope: Scope,
     binding: Hash,

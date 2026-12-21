@@ -1,4 +1,44 @@
-//! One unprivileged server for a paired WireGuard peer and Unix account.
+//! Run the Unix end of a ShellGuard session.
+//!
+//! Open a shell with `sg -S build host`, run `make`, detach with `Ctrl-]`,
+//! then return with `sg -r -S build host`. Who read the compiler's output
+//! while your laptop was asleep? The listener kept draining a pseudoterminal
+//! (PTY) into a terminal emulator. The next client can ask for the current
+//! screen even though it missed every line of the build log.
+//!
+//! # Follow the first keystroke
+//!
+//! 1. [Startup](fn@main) selects one Unix account, a paired device, and a
+//!    trusted user CA. In [the event loop](server::serve), a successful
+//!    ping demonstrates a working transport. Opening a shell takes a
+//!    [separate, signed request](handshake).
+//! 2. [Admission](server::Sessions::login) checks whose shells are present
+//!    and which operation the user signed. For a new shell, the
+//!    [terminal](terminal::Terminal) keeps the PTY master. A [worker]
+//!    starts the shell on the other end and reports launch over a separate
+//!    socket. The listener can now welcome the viewer.
+//! 3. [Session state](shellguard_server::session::Session) tracks exactly
+//!    how many input bytes the PTY accepted. If the write stops halfway,
+//!    the daemon can retry the suffix. The viewer asks for [screen
+//!    updates](shellguard_protocol::display::Screens) independently.
+//! 4. The [reply path](reply) ties each response to its WireGuard handshake.
+//!    On rekey, [handover] can keep this attachment and its input sequence.
+//!    After detach, resuming means a fresh login to the same running shell.
+//!
+//! For the complete log, use a [piped command](exec). Each output stream
+//! has its own byte offsets, so the client can account for every byte it
+//! writes. The experimental `--jobs` listener also tracks a signed
+//! operation across separate requests to reserve, start, and inspect it.
+//!
+//! # What belongs here?
+//!
+//! The [portable server](shellguard_server) decides what can happen next.
+//! This binary supplies the clocks, keys, worker processes, and Unix I/O.
+//! With an ordinary listener, the shell runs as the daemon's own user and
+//! can read its keys. Use an isolated test account and disposable keys.
+//! The Linux `privsep` experiment needs [separately provisioned services][vm].
+//!
+//! [vm]: https://github.com/iqlusioninc/shellguard/blob/main/sgd/tests/privsep.md
 
 mod exec;
 mod handover;
@@ -72,6 +112,8 @@ struct Cli {
 }
 
 impl Cli {
+    /// Select one transport before reading any network data. Compiling in
+    /// the hybrid handshake still leaves the ordinary handshake as default.
     fn protocol(&self) -> shellguard_protocol::HandshakeProtocol {
         use shellguard_protocol::HandshakeProtocol;
 
@@ -177,6 +219,12 @@ fn restrict_exec(required: bool) -> Result<()> {
     Ok(())
 }
 
+/// Local enrollment for the experimental jobs listener.
+///
+/// The owner may operate the job. A separately enrolled reader has a
+/// time-limited view of coarse status. Enabling that second identity
+/// requires pinning the first so that their roles are unambiguous even
+/// before anyone submits work.
 #[derive(Debug, Default, Eq, PartialEq)]
 struct JobPolicy {
     owner: Option<Owner>,
@@ -222,9 +270,18 @@ impl Cli {
     }
 }
 
+/// Establish the process role before opening the listener's key files.
+///
+/// Several cooperating processes enter through this binary. The service
+/// manager or a local parent chooses the role. Only a listener goes on to
+/// bind a UDP socket and admit remote operations.
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let policy = cli.job_policy()?;
+
+    // Apply the local execution policy even when a helper was invoked
+    // directly. In privsep the listener and monitor keep their restriction
+    // independently of the policy chosen for the worker's children.
     #[cfg(target_os = "linux")]
     restrict_exec(
         cli.no_new_privs
@@ -238,8 +295,12 @@ fn main() -> Result<()> {
         !uid.is_root() && Uid::current() == uid,
         "sgd requires an unprivileged Unix account"
     );
+
     // Do this before dispatch. Both kinds of worker also own child waits.
     worker::keep_exit_status()?;
+
+    // Helpers inherit a private control channel on fd 0. Return here so
+    // a helper never proceeds to initialize the network peer.
     if let Some(Command::PtyWorker {
         interactive,
         valid_after,
@@ -267,11 +328,16 @@ fn main() -> Result<()> {
     if let Some(Command::SlotWorker { listener, tty_gid }) = &cli.command {
         return slot::run(listener, *tty_gid, cli.no_new_privs);
     }
+
     let protocol = cli.protocol();
     let dir = config_dir(cli.config_dir)?;
     if matches!(cli.command, Some(Command::Init)) {
         return keys::init(&dir);
     }
+
+    // Freeze the mapping from the certified principal to a local account.
+    // Ordinary jobs inherit our UID. A split listener can only use the
+    // fixed worker that the manager provisioned for this account.
     worker::close_on_exec()?;
     #[cfg(target_os = "linux")]
     let mode = if matches!(cli.command, Some(Command::Privsep { .. })) {
@@ -293,6 +359,7 @@ fn main() -> Result<()> {
         None => (account()?, server::Sessions::default()),
         _ => anyhow::bail!("invalid listener mode"),
     };
+
     if cli.jobs {
         let reader = policy.reader;
         sessions.enable_jobs(policy)?;
@@ -304,6 +371,10 @@ fn main() -> Result<()> {
         }
         eprintln!("sgd: experimental jobs listener, one operation per instance");
     }
+
+    // The CA verifies user requests. The device pin authenticates the
+    // transport. Leave the UDP return address unset until the transport
+    // learns where it can reach that peer.
     let authority = Authority::load(&cli.user_ca.unwrap_or_else(|| dir.join("user_ca.pub")))?;
     let socket = UdpSocket::bind(cli.listen).with_context(|| format!("bind {}", cli.listen))?;
     let bound = socket.local_addr()?;
@@ -314,6 +385,7 @@ fn main() -> Result<()> {
         keys::peer(&dir)?,
         protocol,
     )?;
+
     #[cfg(target_os = "linux")]
     eprintln!(
         "Listening on {bound} for {user} (mode={mode}, job no_new_privs={})",

@@ -4,6 +4,44 @@
 //! Before reporting contact or applying a record, check the live grant,
 //! attachment ID, epoch, and binding. A handover preserves [`Session`].
 //! A fresh login or resume starts a new one.
+//!
+//! # Write a key sequence once
+//!
+//! A pseudo-terminal (PTY) makes a process think it has a local terminal.
+//! Writing to its master end supplies keyboard input. Reading that end
+//! gives the bytes a terminal emulator uses to paint a screen. The host
+//! drains the PTY even while the viewer is away. A viewer can skip old
+//! screen images with [`crate::protocol::display::Screens`]. Dropping a
+//! single input byte, on the other hand, can change a command.
+//!
+//! Suppose the first PTY write accepts only two of the three bytes in
+//! `pwd`. The viewer still sees sequence zero acknowledged. It retries
+//! record 1, and the server uses its saved cursor to write just `d`.
+//!
+//! ```
+//! use core::time::Duration;
+//! use shellguard_server::session::Session;
+//!
+//! let now = Duration::ZERO;
+//! let mut session = Session::new(now);
+//! assert!(session.queue(1, b"pwd"));
+//! session.written(2, now).unwrap();
+//! assert_eq!(session.accepted(), 0);
+//!
+//! // A retransmission leaves the saved write position intact.
+//! assert!(session.queue(1, b"pwd"));
+//! assert_eq!(session.pending(), Some(&b"d"[..]));
+//! session.written(1, now).unwrap();
+//! assert_eq!(session.accepted(), 1);
+//!
+//! // Even if the ACK is lost, the PTY will receive no second copy.
+//! assert!(!session.queue(1, b"pwd"));
+//! assert_eq!(session.pending(), None);
+//! ```
+//!
+//! Reply with [`Session::accepted`] even on duplicates. It tells the client
+//! what the PTY accepted. It cannot say whether a shell read the input,
+//! executed a command, or saved anything to disk.
 
 use alloc::vec::Vec;
 use anyhow::{Result, ensure};
@@ -30,6 +68,12 @@ pub enum Decision {
 
 /// Selection is read-only. Check the complete set before touching a PTY.
 /// The array is indexed by slot minus one, independent of attachment order.
+///
+/// The host supplies the current `attached` flags. In `sgd`, after 15
+/// seconds of silence a shell appears detached and a fresh authorized
+/// login may replace the viewer. Silence alone leaves its grant in place.
+/// The host must also enforce exclusions outside this list, such as a
+/// retained command.
 pub fn select(list: SessionList, request: SessionRequest) -> Decision {
     use Decision::{Reply, Resume, Start};
     if request != SessionRequest::List && list.iter().flatten().any(|s| s.attached) {
@@ -51,6 +95,9 @@ pub fn select(list: SessionList, request: SessionRequest) -> Decision {
                 Some(Selector::Name(name)) => s.name == Some(name),
                 Some(Selector::Number(number)) => s.number == number.get(),
             });
+
+            // Looking at the first two matches distinguishes none, one,
+            // and many. On ambiguity let the user choose explicitly.
             match (matches.next(), matches.next()) {
                 (None, _) => Reply(LoginReply::Unavailable),
                 (Some(shell), None) => Resume(shell.number),
@@ -111,6 +158,8 @@ impl Session {
     /// Call once the shell has exited and on each subsequent poll. Close
     /// immediately without a viewer. Otherwise, allow up to five seconds
     /// to confirm the final screen, closing sooner upon confirmation.
+    /// Drain the terminal first. A `true` return ends the wait. The host
+    /// can also end it on a pull that acknowledges the final image.
     pub fn poll_exit(&mut self, now: Duration, attached: bool) -> bool {
         self.discard_input();
         let end = *self.ended.get_or_insert(now);
@@ -120,10 +169,18 @@ impl Session {
     /// After 24 hours idle, poll at most once per second for a return to
     /// the shell prompt. A foreground job or unknown foreground group can
     /// defer expiry until 48 hours without contact.
+    ///
+    /// Supply `Some(true)` when the shell owns the foreground process
+    /// group, `Some(false)` for a different group, and `None` if unknown.
+    /// This is a hint about activity. A running program may be silent,
+    /// and a prompt may redraw itself while nobody is typing.
     pub fn expired(&mut self, now: Duration, foreground: impl FnOnce() -> Option<bool>) -> bool {
         if now.saturating_sub(self.contact) >= ABANDONED {
             return true;
         }
+
+        // A screen pull refreshes contact but leaves the input clock
+        // untouched. Only query the host once that second clock is due.
         if now.saturating_sub(self.input) < IDLE || now < self.probe {
             return false;
         }
@@ -142,6 +199,8 @@ impl Session {
 
     /// Queue the next keyboard record. Return true if a write can be tried.
     /// A retry may advance the original write but cannot replace its bytes.
+    /// Always take the write slice from [`Self::pending`]. Keep polling for
+    /// writable space even if the client sends no further packets.
     pub fn queue(&mut self, seq: u64, data: &[u8]) -> bool {
         if !self.next(seq) || !(1..=MAX_INPUT).contains(&data.len()) {
             return false;
@@ -158,6 +217,10 @@ impl Session {
 
     /// Commit a prefix of [`Self::pending`]. Zero indicates backpressure.
     /// Only completing the record allows the next sequence to proceed.
+    ///
+    /// # Errors
+    /// Returns an error without advancing if no record is pending or
+    /// `count` exceeds the remaining bytes.
     pub fn written(&mut self, count: usize, now: Duration) -> Result<()> {
         let Some(bytes) = self.pending() else {
             anyhow::bail!("no pending terminal input");
@@ -166,6 +229,9 @@ impl Session {
             count <= bytes.len(),
             "terminal write exceeded pending input"
         );
+
+        // `bytes` is already the suffix. A full write here completes the
+        // record even if earlier calls committed most of its contents.
         if count == bytes.len() {
             self.discard_input();
             self.accepted += 1;
@@ -189,6 +255,12 @@ impl Session {
     }
 
     /// Apply a resize only if it is next in the shared input sequence.
+    /// A pending keyboard write owns that sequence until it finishes.
+    /// Read [`Self::accepted`] for the ACK, since ignored resizes also
+    /// return `Ok(())`.
+    ///
+    /// # Errors
+    /// Propagates an error from `apply` without advancing the sequence.
     pub fn resize(
         &mut self,
         seq: u64,

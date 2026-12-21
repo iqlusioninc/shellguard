@@ -1,12 +1,14 @@
 # Jobs, authority, and recovery in ShellGuard
 
+[Reading guide](README.md) / [Try a submission](../README.md#recover-one-operation) / [Wire format](PROTOCOL.md#experimental-job-operations)
+
 **Design proposal.** [ShellGuard Protocol V0.1][protocol] remains the wire
 specification. This document assigns no message numbers and adds no
 negotiation or fallback.
 
-The [one-operation spike](README.md#recover-one-operation) exercises
+The [one-operation spike](../README.md#recover-one-operation) exercises
 shell and command recovery with real workers. Its [private encoding](PROTOCOL.md#experimental-job-operations)
-is opt-in. A second certified key can [query lifecycle status](README.md#grant-status-access)
+is opt-in. A second certified key can [query lifecycle status](../README.md#grant-status-access)
 under a separate local grant. Concurrent attachments, output observers,
 general action grants and the isolated build remain proposals.
 
@@ -444,6 +446,6 @@ workload changes what the guard must authorize, remember or recover.
 [privsep]: PRIVSEP.md#linux-privsep
 [cleanup]: PRIVSEP.md#what-cleanup-proves
 [libraries]: DESIGN.md#library-and-host-responsibilities
-[process]: shellguard-server/src/pipe.rs
-[fixture]: sgd/tests/privsep.md
+[process]: ../shellguard-server/src/pipe.rs
+[fixture]: ../sgd/tests/privsep.md
 [model]: DESIGN.md#executable-authorization-model

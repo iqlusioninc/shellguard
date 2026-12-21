@@ -4,6 +4,37 @@
 //! nonblocking process I/O, and a checked launch operation. Keep the same
 //! [`Job`] across handovers. Recovery requires fresh authorization and
 //! discards pending stdin. Dropping a job initiates process cancellation.
+//!
+//! # Follow a command through the listener
+//!
+//! An interactive viewer wants the latest screen. A command that produces
+//! a file needs every byte of stdout, even while stderr is busy. Keep three
+//! independent byte positions. Each position names the **next** byte and
+//! acknowledges the prefix before it. Output pairs always put stdout first.
+//!
+//! 1. After authorizing `Exec`, reserve a [`Job::new`]. Its welcome permits
+//!    the client to upload the exact argument vector committed to by the
+//!    signature. Only the host's launch callback can start a process.
+//! 2. Route authorized [`Message`] values through [`Job::receive`]. Use its
+//!    [`Receipt`] to update contact or close the attachment. Call [`Job::poll`]
+//!    regularly, including between packets. This is where pending bytes
+//!    reach the process and the deadline is enforced.
+//! 3. On a confirmed, live attachment, call [`Job::send`] to report progress
+//!    and transmit buffered output. A full output window pauses reads from
+//!    that pipe. The other output and the deadline can still progress.
+//! 4. Keep the job until completion is acknowledged, cancellation, or
+//!    cleanup under the host's retention policy. A fresh [`Job::recover`]
+//!    can collect output but closes stdin. A transport [handover](crate::handover)
+//!    preserves the existing reader and writer instead.
+//!
+//! For example, `cat` takes four bytes of argument data including its NUL.
+//! With one three-byte input frame and a child accepting one byte per write,
+//! the server reports input offsets 4, 4, then 7. If the output datagram
+//! is lost, the viewer may learn the exit code and both output lengths
+//! before seeing any data. The [in-memory test][streams] drives both ends
+//! of this exchange with a simulated process.
+//!
+//! [streams]: https://github.com/iqlusioninc/shellguard/blob/main/shellguard-server/tests/streams.rs
 
 use alloc::vec::Vec;
 use anyhow::{Context, Result, ensure};
@@ -31,6 +62,11 @@ pub enum Transfer {
 
 /// Launched process with independent stdin, stdout, and stderr.
 /// Dropping this handle must initiate cancellation if still running.
+///
+/// The listener services several streams in one turn. Use nonblocking I/O
+/// and return [`Transfer::Pending`] when a descriptor would block. An error
+/// ends collection on both outputs. Keep process cleanup in the host even
+/// when no further packets arrive.
 pub trait Process {
     /// Write to the child's stdin.
     fn write(&mut self, bytes: &[u8]) -> Result<Transfer>;
@@ -77,6 +113,11 @@ enum Failure {
 }
 
 /// Bounded stream windows and process state for one signed command.
+///
+/// Choose [`Self::new`] for ordinary commands or [`Self::staged`] for the
+/// experimental [jobs listener](crate::jobs). Each output retains at most
+/// 32 frames of up to 960 bytes each. A receiver can free some of a frame
+/// by acknowledging an offset in its middle.
 pub struct Job<P> {
     spec: Command,
     header: Zeroizing<Vec<u8>>,
@@ -96,6 +137,10 @@ pub struct Job<P> {
 impl<P: Process> Job<P> {
     /// Reserve the command. Argument transfer consumes the same budget as
     /// execution and output collection.
+    ///
+    /// # Errors
+    /// Rejects a malformed argument length, an invalid time budget, or a
+    /// deadline that cannot be represented on the host's clock.
     pub fn new(spec: Command, now: Duration) -> Result<Self> {
         ensure!(spec.valid(), "invalid command limits");
         let deadline = now
@@ -121,6 +166,10 @@ impl<P: Process> Job<P> {
     /// Reserve a command for a separately authorized start. The caller
     /// stages the immutable argv outside this job. No pipe record can
     /// launch it, change the staged argv, or supply input to the child.
+    /// Pass the deadline from [`Self::deadline`] to [`crate::jobs::Guard::claim`].
+    ///
+    /// # Errors
+    /// Applies the same limit and overflow checks as [`Self::new`].
     pub fn staged(spec: Command, now: Duration) -> Result<Self> {
         let mut job = Self::new(spec, now)?;
         job.mode = Input::Staged;
@@ -141,11 +190,18 @@ impl<P: Process> Job<P> {
         if self.mode != Input::Staged {
             return false;
         }
+
+        // The guard has already consumed the signed Start. Close this
+        // local gate too, before any failure or worker call. A lost reply
+        // from a worker cannot tell us whether it began execution.
         self.mode = Input::Closed;
         if self.spec.decode_bytes(argv).is_err() {
             self.fail(Failure::LaunchFailed);
             return true;
         }
+
+        // Use the same offsets as a stream command. Its first `length`
+        // bytes would have carried the argv we just validated separately.
         self.input = Receiver::starting_at(self.spec.length.into());
         if let Some(exit) = self.deadline_failure(now()) {
             self.fail(exit);
@@ -176,6 +232,12 @@ impl<P: Process> Job<P> {
 
     /// Should the caller discard this job after `quiet` without contact?
     /// A timeout before the full argv can never make a reservation recoverable.
+    ///
+    /// Ordinary commands get 15 seconds while awaiting the argument prefix
+    /// and 300 seconds once it is complete. For a staged command, enforce
+    /// the reservation deadline separately. After dispatch, `sgd` waits for
+    /// completion and measures silence from the later of completion and
+    /// the last reader contact.
     pub fn abandoned(&self, quiet: Duration) -> bool {
         let limit = if self.mode == Input::Staged {
             return false;
@@ -200,6 +262,13 @@ impl<P: Process> Job<P> {
 
     /// Apply an authorized recovery. Validate both cursors before releasing
     /// either prefix. The new client cannot replay a partial write safely.
+    ///
+    /// Supply the next desired byte for each output. `None` selects the
+    /// retained base and can repeat a write whose acknowledgement was lost.
+    /// For a stream buffered through 120, sent through 100, and acknowledged
+    /// through 80, any cursor in `80..=100` is valid. Bytes below 80 are
+    /// gone and the client could not yet have received bytes at 100 or later.
+    /// A `false` return leaves both streams and stdin unchanged.
     pub fn recover(&mut self, id: SessionName, offsets: [Option<u64>; 2]) -> bool {
         if self.spec.id != id
             || self.input.offset() < u64::from(self.spec.length)
@@ -212,12 +281,18 @@ impl<P: Process> Job<P> {
         {
             return false;
         }
+
+        // Both requested positions exist. Release only their confirmed
+        // prefixes and make the suffixes eligible for immediate delivery.
         for (stream, offset) in self.output.iter_mut().zip(offsets) {
             if let Some(n) = offset {
                 stream.acknowledge(n);
             }
             stream.resend();
         }
+
+        // Let the new reader learn the starting offsets immediately,
+        // even if the previous reader just received an identical status.
         self.close_input();
         self.last = None;
         true
@@ -258,6 +333,12 @@ impl<P: Process> Job<P> {
     /// Keep the process result and observed EOFs independent of a local
     /// abort. Only offsets from base through sent are eligible for recovery.
     /// This snapshot cannot acknowledge bytes or authorize recovery.
+    ///
+    /// Returns the observations, highest sent offsets, buffered ends, and
+    /// optional local termination reason, in that order. For example, a
+    /// child may have exited successfully while the listener still held
+    /// unread pipe data at timeout. [`Self::status`] reports the timeout to
+    /// the reader. Inspection preserves both observations for the owner.
     pub fn inspection(&self) -> (Status, [u64; 2], [u64; 2], Option<Termination>) {
         let streams = self.output.each_ref();
         (
@@ -287,6 +368,10 @@ impl<P: Process> Job<P> {
     }
 
     /// Accept a message on the current authorized attachment.
+    /// The host checks the scope, binding, and grant first. Keep the
+    /// original message kind when acting on [`Receipt::Close`], since an
+    /// experimental jobs reader can cancel collection independently of
+    /// the command.
     pub fn receive(&mut self, msg: Message<'_>) -> Receipt {
         match msg {
             Message::Input(offset, bytes) => {
@@ -298,6 +383,10 @@ impl<P: Process> Job<P> {
                 for (stream, ack) in self.output.iter_mut().zip(acks) {
                     stream.acknowledge(ack);
                 }
+
+                // The final length may outrun the last input frame.
+                // Freeze the first plausible length. It must include
+                // argv and every byte we have already acknowledged.
                 if let Some(end) = fin
                     && end >= self.input.offset().max(self.spec.length.into())
                 {
@@ -305,6 +394,9 @@ impl<P: Process> Job<P> {
                 }
             }
             Message::Finish(acks) => {
+                // An exit can overtake output. Require the exact ends
+                // of both streams and evidence we sent that far before
+                // allowing the host to release the result.
                 let status = self.status();
                 return if status.exit.is_some()
                     && status.eof == acks.map(Some)
@@ -341,6 +433,10 @@ impl<P: Process> Job<P> {
             self.fail(exit);
             return;
         }
+
+        // A live writer is required only for new input and dispatch.
+        // Continue collecting output while the reader is away, or a
+        // child could stall on a full pipe despite available buffer space.
         if self.mode == Input::Stream
             && let Err(failure) = self.write(&mut now, &mut live, launch)
         {
@@ -373,6 +469,9 @@ impl<P: Process> Job<P> {
             if !live() {
                 return Ok(());
             }
+
+            // A frame represents [offset, end). Refuse a frame crossing
+            // the declared end before writing any of it to the child.
             let end = self.input.offset() + bytes.len() as u64;
             if self.fin.is_some_and(|n| end > n) {
                 return Err(if self.child.is_some() {
@@ -381,6 +480,10 @@ impl<P: Process> Job<P> {
                     Failure::LaunchFailed
                 });
             }
+
+            // Before launch the receiver is assembling argv. A frame
+            // must end at or before the signed boundary so no input can
+            // slip through in the same frame that creates the process.
             let Some(child) = &mut self.child else {
                 if end > self.spec.length.into() {
                     return Err(Failure::LaunchFailed);
@@ -400,6 +503,10 @@ impl<P: Process> Job<P> {
                 }
                 continue;
             };
+
+            // After launch, keep a private byte cursor within this frame.
+            // A partial write advances only that cursor. The public input
+            // offset advances once the child has accepted the whole frame.
             let pending = &bytes[self.written..];
             match child.write(pending).map_err(|_| Failure::IoError)? {
                 Transfer::Pending => return Ok(()),
@@ -416,6 +523,9 @@ impl<P: Process> Job<P> {
             self.input.advance();
             self.written = 0;
         }
+
+        // A gap leaves the child's stdin open even after a final length
+        // arrived. Many programs flush their output only when stdin closes.
         if self.fin == Some(self.input.offset()) && live() {
             self.close_input();
         }
@@ -452,6 +562,11 @@ impl<P: Process> Job<P> {
 
     /// Offer status and eligible frames on a confirmed, live attachment.
     /// Use a monotonic clock for retries. Return true only for actual sends.
+    /// Status changes are eligible immediately. An unchanged status becomes
+    /// eligible again after 180 ms. Each output frame has its own retry timer.
+    ///
+    /// # Errors
+    /// Propagates the first send error. Earlier successful sends still count.
     pub fn send(
         &mut self,
         now: Duration,

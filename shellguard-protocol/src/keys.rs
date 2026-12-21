@@ -1,5 +1,34 @@
-//! WireGuard's one-line, padded base64 keys. Only the public half is printed
-//! during initialization. Read the peer pin from disk before sending any login.
+//! Pair the client and listener using [WireGuard device keys][wg].
+//!
+//! Run `sg init` on the client and `sgd init` on the server. Each creates
+//! its own key pair and prints its public half. Compare those public values
+//! over a trusted channel, then install each as the other end's `peer.pub`.
+//! Pinning means selecting a specific key in advance. It lets the device
+//! recognize the same peer even if its UDP address changes.
+//!
+//! | File | On the laptop | On the target |
+//! | --- | --- | --- |
+//! | `private.key` | Laptop's device secret | Target's device secret |
+//! | `public.key` | Give this to the target | Give this to the laptop |
+//! | `peer.pub` | Copy of target's public key | Copy of laptop's public key |
+//!
+//! [`secret`] and [`peer`] load the two inputs to [`Peer::new`](crate::Peer::new)
+//! that identify the devices. Pairing is enough for a ping. Opening a shell
+//! also requires [user authentication](crate::auth). The listener pins a
+//! separate OpenSSH CA for that decision. Its key and the user's signing key
+//! have different roles and file formats from those in the table.
+//!
+//! # Reading a pin
+//!
+//! A public key can be shared freely, but the listener needs to know who
+//! could have changed its local copy. For `peer.pub`, `private.key`, and the
+//! user CA pin, the loader opens each component from its checked parent.
+//! Use a path without symlinks or `..`. The file and directories must belong
+//! to root or the effective user and deny group and other writes. A root-owned
+//! sticky directory such as `/tmp` may be an ancestor. The immediate key
+//! directory still needs the stricter permissions.
+//!
+//! [wg]: https://www.wireguard.com/quickstart/#key-generation
 
 use std::{
     fs::{self, DirBuilder, OpenOptions},
@@ -23,8 +52,14 @@ use rand::{TryRng, rngs::SysRng};
 use sanstun::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
+/// A decoded WireGuard key whose owned storage is wiped on drop. Keep
+/// plaintext out of diagnostics and avoid making unprotected copies.
 pub type Secret = Zeroizing<[u8; 32]>;
 
+/// Request `N` independent random bytes from the operating system.
+///
+/// Use fresh values when creating an attempt ID or challenge nonce.
+/// Retransmissions within an attempt reuse the original values.
 pub fn random<const N: usize>() -> Result<[u8; N]> {
     let mut data = [0; N];
     SysRng.try_fill_bytes(&mut data).context("OS randomness")?;
@@ -33,16 +68,25 @@ pub fn random<const N: usize>() -> Result<[u8; N]> {
 
 fn generate() -> Result<Secret> {
     let mut secret = Zeroizing::new(random()?);
-    // Match wg genkey. RFC 7748 section 5 masks the scalar to a multiple
-    // of eight in [2^254, 2^255) before X25519 uses it.
+
+    // Match wg genkey. X25519 reads a little-endian scalar (RFC 7748
+    // section 5). Clearing the lowest three bits makes it divisible by
+    // eight. Clearing bit 255 and setting bit 254 puts it in [2^254, 2^255).
     secret[0] &= 248;
     secret[31] = (secret[31] & 127) | 64;
     Ok(secret)
 }
 
 fn decode(input: impl Read) -> Result<Secret> {
+    // A 32-byte WireGuard key takes 4 * ceil(32 / 3) = 44 characters
+    // in padded base64. Leave room for whitespace, but bound the read
+    // before allocating enough text for an arbitrary file.
     let mut text = Zeroizing::new(String::new());
     input.take(128).read_to_string(&mut text)?;
+
+    // Public and private keys have the same representation. Protect
+    // both buffers until decoding finishes and check the decoded length.
+    // A full 128-byte read may be a truncated prefix, so reject it.
     let mut key = Zeroizing::new([0; 32]);
     let bytes = Base64::decode(text.trim(), &mut *key)
         .map_err(|_| anyhow::anyhow!("expected a base64 WireGuard key"))?;
@@ -127,6 +171,9 @@ impl Handle {
 
 /// Read one OpenSSH CA public key, including its optional comment.
 pub(crate) fn read_pin(path: &Path) -> Result<String> {
+    // Read one byte past the maximum to distinguish an exactly full file
+    // from a prefix of a longer one. SSH keys can be much larger than
+    // the fixed-width WireGuard keys decoded above.
     const LIMIT: u64 = 64 * 1024;
     let mut text = String::new();
     Handle::open(path)?
@@ -136,6 +183,10 @@ pub(crate) fn read_pin(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+/// Load `private.key` from the given configuration directory.
+///
+/// In addition to the path checks, require zero group and other permissions
+/// on the file itself. The usual mode is `0600`.
 pub fn secret(dir: &Path) -> Result<Secret> {
     let file = Handle::open(&dir.join("private.key")).context("open private.key (run sg init)")?;
     ensure!(
@@ -149,6 +200,10 @@ fn read_peer(dir: &Path) -> Result<Secret> {
     decode(Handle::open(&dir.join("peer.pub")).context("open peer.pub")?)
 }
 
+/// Load the remote device's pinned public key from `peer.pub`.
+///
+/// File and length checks cannot determine whose key it is. Compare the
+/// public value at provisioning time before installing the pin.
 pub fn peer(dir: &Path) -> Result<[u8; 32]> {
     Ok(*read_peer(dir)?)
 }
@@ -157,11 +212,17 @@ fn public(key: Secret) -> String {
     Base64::encode_string(PublicKey::from(&StaticSecret::from(key)).as_bytes())
 }
 
-/// Make stdout usable for pipes, but do not rely on a caller's umask when
-/// creating a private key on disk. The named destination must be new.
+/// Generate only a private key. Prefer [`init`] to create both device files.
+///
+/// With a path, require a new destination and request mode `0600`. With
+/// `None`, write the secret to standard output for use in a trusted pipe.
+/// Refuse terminals and regular files that have another owner or any
+/// group or other permissions.
 pub fn genkey(output: Option<&Path>) -> Result<()> {
     let key = Zeroizing::new(Base64::encode_string(&*generate()?));
     if let Some(path) = output {
+        // Create exclusively with restrictive permissions from the start.
+        // The caller's umask can only remove permissions.
         let mut file = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -170,6 +231,8 @@ pub fn genkey(output: Option<&Path>) -> Result<()> {
             .context("create private key without overwriting")?;
         writeln!(file, "{}", key.as_str())?;
     } else {
+        // Redirection can open a file before this process starts. Inspect
+        // the actual stdout descriptor before sending a secret to it.
         let out = io::stdout();
         let stat = fstat(out.as_raw_fd())?;
         ensure!(
@@ -183,12 +246,21 @@ pub fn genkey(output: Option<&Path>) -> Result<()> {
     Ok(())
 }
 
+/// Read a base64 private key from standard input and print its public key.
+/// Like `wg pubkey`, this derives the public half without writing a key file.
 pub fn pubkey() -> Result<()> {
     println!("{}", public(decode(io::stdin().lock())?));
     Ok(())
 }
 
+/// Initialize the local device, leaving installation of `peer.pub` to the operator.
+///
+/// Writes `private.key` and `public.key` and prints only the public value.
+/// Creates new files exclusively. The two writes are separate, so inspect
+/// the directory after an I/O error before retrying.
 pub fn init(dir: &Path) -> Result<()> {
+    // Prepare a private directory and check for an existing public half
+    // before starting the two-file update.
     DirBuilder::new().mode(0o700).recursive(true).create(dir)?;
     ensure!(
         fs::metadata(dir)?.permissions().mode() & 0o022 == 0,
@@ -198,9 +270,15 @@ pub fn init(dir: &Path) -> Result<()> {
         !dir.join("public.key").try_exists()?,
         "public.key already exists"
     );
+
+    // Both files describe one device. Encode the private bytes before
+    // moving the key into the public-key derivation.
     let key = generate()?;
     let encoded = Zeroizing::new(Base64::encode_string(&*key));
     let public = public(key);
+
+    // Publish the public half only after the corresponding private file
+    // has been created and written successfully.
     let mut private = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -219,8 +297,14 @@ pub fn init(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Print the local public key and configured peer for `sg status`.
+///
+/// Derive the public half from the private key the transport would use.
+/// A missing pin shows as unpaired. A malformed pin, an untrusted path,
+/// or a pin containing the local private bytes aborts the report.
 pub fn show(dir: &Path) -> Result<()> {
     let private = secret(dir)?;
+
     // Only a missing entry means unpaired. Even a dangling symlink must
     // pass through the same descriptor-based checks as any other entry.
     let peer = match fs::symlink_metadata(dir.join("peer.pub")) {
@@ -238,6 +322,9 @@ pub fn show(dir: &Path) -> Result<()> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => "(unpaired)".to_owned(),
         Err(error) => return Err(error.into()),
     };
+
+    // Wait for all checks before printing either key. Deriving the local
+    // value also avoids reporting a stale public.key after a rotation.
     let local = public(private);
     println!(
         "config: {}\npublic key: {local}\npeer: {peer}",

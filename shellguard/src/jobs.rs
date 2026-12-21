@@ -1,5 +1,27 @@
-//! Explicit job controls. The caller saves the operation ID before submission.
-//! A failed request never generates a replacement or falls back to a label.
+//! Keep an operation identifiable even if the first reply gets lost.
+//!
+//! With a dedicated `sgd --jobs` listener, `sg jobs host prepare` asks
+//! for the current submission window and appends a client nonce. Save
+//! the resulting [operation ID](OperationId) **before** submitting work.
+//! If submission times out, use `lookup` with that ID. A delayed request
+//! may still arrive. The CLI never substitutes a new ID on your behalf.
+//!
+//! # Follow a command through the experiment
+//!
+//! | Action | What to keep | What it establishes |
+//! | --- | --- | --- |
+//! | `reserve` | [Job reference](JobRef) | The server recorded the job name, argv digest and length, and time budget. |
+//! | `stage` | The same reference | The server accepted the argument bytes for the reservation. |
+//! | `inspect` | Ready token, when available | A ready token identifies a frozen plan awaiting a signed decision. |
+//! | `start` | The same reference | The server recorded a dispatch decision. Launch and exit still need separate evidence. |
+//! | `recover` | Output and exit status | The [pipe client](crate::exec) collects both streams, then releases the result. |
+//!
+//! [`submit`](Control::submit) combines reservation and staging. Only
+//! `start` requests execution of that command. An interactive `shell`
+//! request launches immediately and leaves its PTY detached for `attach`.
+//! See the [jobs guide][guide] for listener policy and retention limits.
+//!
+//! [guide]: https://github.com/iqlusioninc/shellguard/blob/main/docs/JOBS.md
 
 use crate::{
     Destination,
@@ -106,6 +128,8 @@ struct Submission {
     argv: Vec<OsString>,
 }
 
+/// The link and signing identity can serve several control requests in one
+/// invocation. Each request still needs its own challenge and signature.
 struct Control {
     link: Link,
     user: String,
@@ -114,6 +138,9 @@ struct Control {
 
 impl Jobs {
     pub(crate) fn run(self, dir: &Path) -> Result<()> {
+        // Attach and recover open live sessions. Give the terminal or pipe
+        // driver the exact job reference and let it own the entire exchange,
+        // including any later handover. Control replies need no such loop.
         let action = match self.action {
             Action::Attach { job } => {
                 return self
@@ -138,18 +165,24 @@ impl Jobs {
             }
             action => action,
         };
+
         let (link, user, identity) = self.destination.open(dir)?;
         let mut control = Control {
             link,
             user,
             identity,
         };
+
+        // Restrict machine-readable output to queries. Owner inspection
+        // includes offsets and possibly a ready token. A separately
+        // authorized status reader gets only a lifecycle summary.
         let as_json = matches!(
             action,
             Action::Lookup { json: true, .. }
                 | Action::Inspect { json: true, .. }
                 | Action::Status { json: true, .. }
         );
+
         let request = match action {
             Action::Prepare => Request::Window,
             Action::Shell { op, name } => Request::Shell(op, name, 80, 24),
@@ -168,6 +201,9 @@ impl Jobs {
                 return Ok(());
             }
             Action::Start { job, ready } => {
+                // A bare start first asks which frozen plan is ready.
+                // An explicit token lets a caller repeat that exact decision
+                // after losing the reply. Never synthesize a new challenge.
                 let token = match ready {
                     Some(token) => token,
                     None => match control.inspect(job)? {
@@ -189,16 +225,20 @@ impl Jobs {
             Action::Discard { job } => Request::Discard(job),
             Action::Attach { .. } | Action::Recover { .. } => unreachable!(),
         };
+
         let (_, reply) = control.request(request)?;
         if as_json {
             println!("{}", query_json(request, reply)?);
             return Ok(());
         }
+
         match (request, reply) {
             (Request::Status(job), Reply::Summary(actual, state)) if job == actual => {
                 println!("{}", summary_name(state));
             }
             (Request::Window, Reply::Window(window)) => {
+                // The listener supplies a short-lived window. The client
+                // supplies the nonce to distinguish operations in it.
                 let op = OperationId {
                     window,
                     nonce: keys::random()?,
@@ -217,6 +257,8 @@ impl Jobs {
     }
 }
 
+/// Preserve uncertainty. A listener with no record of an operation
+/// cannot tell us that an earlier listener never executed it.
 fn unexpected<T>(reply: Reply) -> Result<T> {
     match reply {
         Reply::Unknown => bail!("unknown operation or job, execution cannot be ruled out"),
@@ -227,7 +269,8 @@ fn unexpected<T>(reply: Reply) -> Result<T> {
 }
 
 impl Control {
-    // Reuse the tunnel, never a signature, login attempt or challenge.
+    /// A staging upload must keep the binding that authorized it. Return
+    /// that binding alongside the reply even when a query needs only the reply.
     fn request(&mut self, request: Request) -> Result<(Hash, Reply)> {
         match client::authenticate(
             &mut self.link,
@@ -255,6 +298,8 @@ impl Control {
         }
     }
 
+    /// Reserve the exact plan. With `upload`, also drive it to Ready.
+    /// Both paths print the same job reference for the same reservation.
     fn submit(mut self, submission: Submission, upload: bool) -> Result<()> {
         let Submission {
             op,
@@ -262,6 +307,9 @@ impl Control {
             timeout,
             argv,
         } = submission;
+
+        // Produce the signed description and upload from one encoding so
+        // empty arguments, separators, and non-UTF-8 bytes agree exactly.
         let (spec, bytes) = pipe::Command::encode(name, &argv, timeout)?;
         let bytes = Zeroizing::new(bytes);
         let job = match self.request(Request::Reserve(op, spec))?.1 {
@@ -272,6 +320,7 @@ impl Control {
             ),
             reply => return unexpected(reply),
         };
+
         if upload {
             // Reserve compares the entire intent even on a retry. Inspect
             // recovers a lost final ACK or the current upload generation.
@@ -285,6 +334,9 @@ impl Control {
         Ok(())
     }
 
+    /// Send the argument vector on the binding that admitted this upload.
+    /// After a rekey, inspect the reservation for a new generation or a
+    /// completed plan. An upload has no attachment key for a handover.
     fn stage(mut self, job: JobRef, generation: u32, bytes: Zeroizing<Vec<u8>>) -> Result<()> {
         let request = Request::Stage(
             job,
@@ -294,6 +346,10 @@ impl Control {
         );
         let (binding, reply) = self.request(request)?;
         drop(self.identity);
+
+        // An accepted Stage consumes generation g and returns g + 1.
+        // Pin the transfer to its own upload ID so delayed acknowledgments
+        // from an abandoned upload cannot count toward this one.
         let id = match reply {
             Reply::Upload(actual, id, next)
                 if actual == job && generation.checked_add(1) == Some(next) =>
@@ -302,6 +358,7 @@ impl Control {
             }
             reply => return unexpected(reply),
         };
+
         let mut upload = Upload::new(job, id, binding, bytes)?;
         let link = &mut self.link;
         let start = Instant::now();
@@ -321,7 +378,8 @@ impl Control {
     }
 }
 
-// Version the CLI schema independently from postcard and Rust's Debug output.
+/// Version the CLI schema independently from postcard and Rust's debug output.
+/// A successful query can still report an unknown or unseen operation.
 fn query_json(request: Request, reply: Reply) -> Result<Value> {
     let mut value = match (request, reply) {
         (Request::Lookup(op), Reply::Known(job)) => {
@@ -379,7 +437,14 @@ fn state_json(state: State) -> Value {
         State::Retired => json!({"state": "retired"}),
         State::InputBlocked => json!({"state": "input-blocked"}),
         State::Command(s, sent, end, termination) => {
+            // Each stream retains [base, end). The caller can resume at
+            // any offset from base through sent inclusive. [sent, end)
+            // remains buffered on the server awaiting its first send.
             let stream = |i: usize| json!({"base": s.base[i], "sent": sent[i], "end": end[i], "eof": s.eof[i]});
+
+            // A worker can exit successfully before the listener finishes
+            // reading its pipes. Report a later stop or I/O error separately
+            // so a caller can tell whether the result might be truncated.
             let exit = s.exit.map(|exit| match exit {
                 Exit::Code(n) => json!({"kind": "code", "value": n}),
                 Exit::Signal(n) => json!({"kind": "signal", "value": n}),

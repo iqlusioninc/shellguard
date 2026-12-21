@@ -1,7 +1,9 @@
 # ShellGuard engineering notebook
 
+[Reading guide](README.md) / [History](TOUR.md#where-the-ideas-came-from) / [Source map](README.md#find-the-code)
+
 This is the background to the first three-crate prototype. Use the
-[README](README.md) for commands and [DESIGN.md](DESIGN.md) for the trust
+[README](../README.md) for commands and [DESIGN.md](DESIGN.md) for the trust
 model, implemented checks, and deployment blockers.
 
 ## The terminal we wanted
@@ -108,7 +110,7 @@ assumptions, wire costs, and executable authorization model.
 
 ### SSH identities
 
-ShellGuard accepts the keys in the [algorithm table](README.md#login-keys-and-user-cas).
+ShellGuard accepts the keys in the [algorithm table](../README.md#login-keys-and-user-cas).
 [Standalone ML-DSA support](https://github.com/RustCrypto/SSH/pull/699)
 lets an issuer or subject use ML-DSA directly. The two composites fix
 their classical partners. We do not synthesize new pairings or try a
@@ -117,8 +119,10 @@ component after verification fails.
 A user can migrate before the CA, and the CA can migrate before the user.
 That is the reason for 7 x 7 tests. A classical issuer can still authorize
 new subjects, and a classical user still signs the login. Report those
-roles separately. This choice leaves the classical WireGuard server identity
-and key exchange unchanged. The prototype has no configured WireGuard PSK.
+roles separately. These choices leave the WireGuard device identity
+and handshake selection independent. The default handshake uses X25519.
+The [hybrid experiment](../README.md#experimental-hybrid-key-exchange)
+requires both endpoints to opt in. The prototype has no configured WireGuard PSK.
 
 A future Laissez or agent integration could keep long-lived signing material
 out of the client. Standalone ML-DSA is interesting for an Apple Secure
@@ -159,7 +163,7 @@ transport, login transcript, and screen synchronization. The endpoint
 libraries let another host run the same login, handover, and job state
 machines without a Unix runtime. The daemon owns PTYs and job policy.
 CI checks the MSRV on Linux and builds the libraries for bare metal.
-The [release guide](RELEASING.md) covers publication of all five packages.
+The [release guide](../RELEASING.md) covers publication of all five packages.
 
 The first review made the distinction between a device, an authorized
 operation, an active viewer, and a retained job especially important.
