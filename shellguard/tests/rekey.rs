@@ -23,7 +23,8 @@ use nix::{
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use shellguard_protocol::{
-    Hash, Id, Link, LoginReply, Msg, Packet, Scope, SessionRequest, TestAction, account,
+    HandshakeProtocol, Hash, Id, Link, LoginReply, Msg, Packet, Scope, SessionRequest, TestAction,
+    account,
     auth::Identity,
     handover::{Claim, HandoverKey, Point, fragments},
     keys, parse,
@@ -195,13 +196,20 @@ impl Trace {
     }
 }
 
-fn connect(target: SocketAddr) -> Result<Link> {
+#[derive(Clone, Copy)]
+struct Target {
+    addr: SocketAddr,
+    protocol: HandshakeProtocol,
+}
+
+fn connect(target: Target) -> Result<Link> {
     let dir = Path::new(".");
-    Link::new(
+    Link::new_with_protocol(
         UdpSocket::bind(LOCAL)?,
-        Some(target),
+        Some(target.addr),
         keys::secret(dir)?,
         keys::peer(dir)?,
+        target.protocol,
     )
 }
 
@@ -225,7 +233,7 @@ fn exchange(link: &mut Link, msg: Msg<'_>) -> Result<(Hash, Packet)> {
 // X has the paired device credential, no SSH identity and no attachment key.
 // First use invented public fields. A rejected proof must leave the challenge
 // unchanged whether or not another viewer is attached.
-fn outsider(target: SocketAddr, known: Option<(Hash, Scope, u64)>) -> Result<()> {
+fn outsider(target: Target, known: Option<(Hash, Scope, u64)>) -> Result<()> {
     let mut x = connect(target)?;
     let (a, scope, seq) = known.unwrap_or((
         [0; 32],
@@ -279,7 +287,7 @@ fn outsider(target: SocketAddr, known: Option<(Hash, Scope, u64)>) -> Result<()>
 /// Exercise the point where a client first has the key. Lose the first
 /// Welcome across a rekey, discover the job with a fresh signed List, and
 /// resume it. Rekey again before *any* ordinary record reaches the server.
-fn welcome_boundary(target: SocketAddr) -> Result<()> {
+fn welcome_boundary(target: Target) -> Result<()> {
     use TestAction::*;
     let identity = || Identity::load(Path::new("subject"), Path::new("subject-cert.pub"));
     let user = account()?;
@@ -359,7 +367,7 @@ fn welcome_boundary(target: SocketAddr) -> Result<()> {
 
 // Exercise the normal pipe loop, including retransmission of a dropped
 // input frame, an output gap spanning a real rekey, and a lost final ACK.
-fn pipes(target: SocketAddr) -> Result<()> {
+fn pipes(target: Target) -> Result<()> {
     use shellguard_protocol::pipe::{Command, Message, Output};
     let (spec, header) = Command::encode(
         "stream".parse().unwrap(),
@@ -405,7 +413,7 @@ fn pipes(target: SocketAddr) -> Result<()> {
     Ok(())
 }
 
-fn interactive(target: SocketAddr, run: Run) -> Result<()> {
+fn interactive(target: Target, run: Run) -> Result<()> {
     let case = match run {
         Run::Recovery(case) => case,
         Run::PairedPeer => Case::LostProofBeforeC,
@@ -443,7 +451,7 @@ fn interactive(target: SocketAddr, run: Run) -> Result<()> {
     Ok(())
 }
 
-fn exercise(case: Run) -> Result<()> {
+fn exercise(case: Run, flags: &[&str]) -> Result<()> {
     let temp = tempfile::tempdir()?;
     let client = temp.path().join("client");
     let server = temp.path().join("server");
@@ -479,6 +487,7 @@ fn exercise(case: Run) -> Result<()> {
     let log = server.join("listener.log");
     let mut daemon = Process(Box::new(
         Command::new(support::server())
+            .args(flags)
             .args(["--config-dir", ".", "--listen", LOCAL])
             .env_clear()
             .env("SHELL", "/bin/sh")
@@ -511,6 +520,7 @@ fn exercise(case: Run) -> Result<()> {
         fs::write(&data, &bytes)?;
         let output = Command::new(env::current_exe()?)
             .args(["--client", &addr, "Pipes"])
+            .args(flags)
             .env_clear()
             .env("HOME", &client)
             .current_dir(&client)
@@ -543,6 +553,7 @@ fn exercise(case: Run) -> Result<()> {
     cmd.env("TERM", "xterm-256color");
     cmd.cwd(&client);
     cmd.args(["--client", &addr, &format!("{case:?}")]);
+    cmd.args(flags);
     let mut viewer = Process(pair.slave.spawn_command(cmd)?);
     drop(pair.slave);
     let fd = pair.master.as_raw_fd().context("missing PTY descriptor")?;
@@ -620,21 +631,33 @@ fn main() -> Result<()> {
     ];
     let mut args = env::args().skip(1);
     if args.next().as_deref() == Some("--client") {
-        let target = args.next().context("missing endpoint")?.parse()?;
+        let addr = args.next().context("missing endpoint")?.parse()?;
         let name = args.next().context("missing case")?;
         let case = cases
             .into_iter()
             .find(|c| format!("{c:?}") == name)
             .context("unknown case")?;
-        return interactive(target, case);
+        let protocol = match args.next().as_deref() {
+            None => HandshakeProtocol::WireGuard,
+            #[cfg(feature = "ml-kem")]
+            Some("--ml-kem") => HandshakeProtocol::TailscaleHybrid,
+            _ => anyhow::bail!("unknown client handshake"),
+        };
+        return interactive(Target { addr, protocol }, case);
     }
     if Uid::effective().is_root() {
         eprintln!("interactive rekey tests require a non-root user");
         return Ok(());
     }
-    for case in cases {
-        exercise(case)?;
-        println!("live rekey {case:?} ... ok");
+    for (mode, flags) in [
+        ("WireGuard", &[][..]),
+        #[cfg(feature = "ml-kem")]
+        ("hybrid", &["--ml-kem"][..]),
+    ] {
+        for case in cases {
+            exercise(case, flags).with_context(|| format!("{mode} {case:?}"))?;
+            println!("live rekey {mode} {case:?} ... ok");
+        }
     }
     Ok(())
 }
