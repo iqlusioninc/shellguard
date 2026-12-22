@@ -1237,6 +1237,7 @@ name = "shellguard-server"
 version = "0.1.0-pre"
 dependencies = [
  "anyhow",
+ "iq-sanstun",
  "shellguard-client",
  "shellguard-protocol",
  "shikaku",
