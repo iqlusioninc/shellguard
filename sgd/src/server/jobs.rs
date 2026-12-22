@@ -22,7 +22,7 @@
 
 use super::{Job, Sessions, Shell, Terminal};
 use crate::{
-    handshake::{Admission, Grant},
+    handshake::{Admission, OwnerRequest, StatusAnswer, StatusQuery},
     pipe_worker,
     reply::{ReplyPath, ServerLink},
 };
@@ -67,11 +67,59 @@ pub(super) struct Jobs {
 }
 
 impl Jobs {
-    fn reader_window(&self) -> Option<&Window<Owner, ReplyPath>> {
-        if self.reader.as_ref()?.revoked.load(Ordering::SeqCst) {
+    fn policy(&self) -> Option<ReaderPolicy<'_>> {
+        Some(ReaderPolicy {
+            window: self.window.as_ref()?,
+            revoked: &self.reader.as_ref()?.revoked,
+        })
+    }
+}
+
+/// A live borrow of one enrollment. The signal handler can revoke it
+/// even while the listener is processing a batch. Never cache a load.
+pub(crate) struct ReaderPolicy<'a> {
+    window: &'a Window<Owner, ReplyPath>,
+    revoked: &'a AtomicBool,
+}
+
+impl ReaderPolicy<'_> {
+    /// Only this module can supply a policy. Only the verifier knows the
+    /// subject and job in the query. Neither exposes them to the caller.
+    pub(crate) fn snapshot(
+        self,
+        reader: &Owner,
+        job: JobRef,
+        complete: impl FnOnce() -> bool,
+    ) -> Option<StatusReceipt> {
+        self.authorize(|window, now| window.status(reader, job, now, complete))
+    }
+
+    fn authorize<T>(
+        self,
+        inspect: impl FnOnce(&Window<Owner, ReplyPath>, Duration) -> Option<T>,
+    ) -> Option<T> {
+        let now = pipe_worker::now().ok()?;
+        if self.revoked.load(Ordering::SeqCst) {
             return None;
         }
-        self.window.as_ref()
+        let value = inspect(self.window, now)?;
+        // A signal during lookup also suppresses the result. Once released
+        // to the transport a datagram cannot be recalled.
+        (!self.revoked.load(Ordering::SeqCst)).then_some(value)
+    }
+}
+
+/// One read of this listener's job. The private closure answers only
+/// "complete?" and cannot be replaced by the caller. The reader never
+/// receives a session list, a command handle, an owner guard, or a link.
+pub(crate) struct StatusReader<'a, F> {
+    policy: ReaderPolicy<'a>,
+    complete: F,
+}
+
+impl<F: FnOnce() -> bool> StatusReader<'_, F> {
+    pub(crate) fn query(self, query: StatusQuery) -> Option<StatusAnswer> {
+        query.snapshot(self.policy, self.complete)
     }
 }
 
@@ -105,25 +153,15 @@ impl Sessions {
         Ok(())
     }
 
-    /// Authorize a status snapshot without creating an attachment.
-    /// The portable state machine consults only the completion predicate.
-    /// It never receives output bytes, offsets, or a command exit code here.
-    pub(super) fn status_login(&self, grant: &Grant, job: JobRef) -> Admission {
-        let denied = Admission::Reply(LoginReply::Denied);
-        let Some(window) = self.jobs.as_ref().and_then(Jobs::reader_window) else {
-            return denied;
-        };
-        let Ok(now) = pipe_worker::now() else {
-            return denied;
-        };
-        if !grant.validity.live() {
-            return denied;
-        }
-        window
-            .status(&grant.owner, job, now, || {
-                self.job.as_ref().is_some_and(Job::complete)
-            })
-            .map_or(denied, Admission::Status)
+    /// Narrow the inventory here, before entering the reader path.
+    /// Capture the command separately so the closure never borrows all
+    /// of the listener. Even the completion bit is sampled lazily.
+    pub(crate) fn status_reader(&self) -> Option<StatusReader<'_, impl FnOnce() -> bool + '_>> {
+        let command = self.job.as_ref();
+        Some(StatusReader {
+            policy: self.jobs.as_ref()?.policy()?,
+            complete: move || command.is_some_and(Job::complete),
+        })
     }
 
     /// Resolve the same snapshot on retry, checking that it can still be
@@ -131,8 +169,8 @@ impl Sessions {
     pub(super) fn status_reply(&self, receipt: StatusReceipt) -> LoginReply {
         self.jobs
             .as_ref()
-            .and_then(Jobs::reader_window)
-            .and_then(|w| w.resolve_status(receipt, pipe_worker::now().ok()?))
+            .and_then(Jobs::policy)
+            .and_then(|policy| policy.authorize(|w, now| w.resolve_status(receipt, now)))
             .map_or(LoginReply::Denied, LoginReply::Jobs)
     }
 
@@ -209,7 +247,10 @@ impl Sessions {
 
     /// Apply one signed owner request. First choose the operation window,
     /// then let its state machine decide whether an OS effect is due.
-    pub(super) fn jobs_login(&mut self, grant: Grant, request: Request) -> Result<Admission> {
+    pub(super) fn jobs_login(&mut self, grant: OwnerRequest) -> Result<Admission> {
+        let SessionRequest::Jobs(request) = grant.request else {
+            return Ok(Admission::Reply(LoginReply::Denied));
+        };
         let unavailable = Admission::Reply(LoginReply::Unavailable);
         let now = pipe_worker::now()?;
         let jobs = self.jobs.as_mut().expect("opt-in listener");
@@ -336,7 +377,7 @@ impl Sessions {
                 let Some(Plan::Command(spec)) = guard.dispatched(job) else {
                     return Ok(unavailable);
                 };
-                self.login_job(Grant {
+                self.login_job(OwnerRequest {
                     request: SessionRequest::Recover(spec.id, offsets),
                     ..grant
                 })
@@ -346,7 +387,7 @@ impl Sessions {
                     return Ok(unavailable);
                 }
                 // This listener can contain only the referenced shell.
-                self.ordinary_login(Grant {
+                self.ordinary_login(OwnerRequest {
                     request: SessionRequest::Resume(None),
                     ..grant
                 })
@@ -393,11 +434,11 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handshake::Validity;
+    use crate::handshake::{OwnerGrant, Validity};
     use shellguard_protocol::jobs::OperationId;
 
     fn login(s: &mut Sessions, req: Request) -> Result<Admission> {
-        s.login(Grant {
+        s.login(OwnerGrant::fixture(OwnerRequest {
             owner: Owner::Sha256([1; 32]),
             binding: ReplyPath::fixture(3),
             size: if matches!(req, Request::Attach(_)) {
@@ -407,7 +448,51 @@ mod tests {
             },
             request: SessionRequest::Jobs(req),
             validity: Validity(0..u64::MAX),
-        })
+        }))
+    }
+
+    #[test]
+    fn revocation_during_lookup_suppresses_the_result() -> Result<()> {
+        let owner = Owner::Sha256([1; 32]);
+        let reader = Owner::Sha256([2; 32]);
+        let now = pipe_worker::now()?;
+        let op = OperationId {
+            window: [3; 16],
+            nonce: [4; 16],
+        };
+        let job = JobRef([5; 16]);
+        let mut window =
+            Window::with_status_reader(owner, op.window, now, reader, Duration::from_secs(60))
+                .unwrap();
+        assert!(matches!(
+            window
+                .authorize(&owner)
+                .unwrap()
+                .claim(op, job, Plan::Shell(None, 80, 24), now, None),
+            Decision::Proceed(())
+        ));
+        let revoked = AtomicBool::new(false);
+        let policy = || ReaderPolicy {
+            window: &window,
+            revoked: &revoked,
+        };
+        let receipt = policy().snapshot(&reader, job, || unreachable!()).unwrap();
+        // Toggle the same flag SIGUSR1 sets, between a successful lookup
+        // and release. This schedule needs no sleeps or signal handler.
+        let result = policy().authorize(|w, at| {
+            let reply = w.resolve_status(receipt, at);
+            assert!(matches!(reply, Some(Reply::Summary(id, _)) if id == job));
+            revoked.store(true, Ordering::SeqCst);
+            reply
+        });
+        assert!(result.is_none());
+        assert!(
+            policy()
+                .authorize::<()>(|_, _| panic!("read after revocation"))
+                .is_none()
+        );
+        assert!(window.authorize(&owner).is_some());
+        Ok(())
     }
 
     #[test]

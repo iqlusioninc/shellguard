@@ -41,6 +41,8 @@ each. Update that list alongside new or renamed proofs.
 | [Reservation and retries](../shellguard-server/src/jobs/proofs.rs) | An open window admits a command only within the signed budget. A second shell claim cannot dispatch again, even after retirement. An identical retry still identifies the original job. |
 | [Start](../shellguard-server/src/jobs/proofs.rs) | Given a staged command, only the right job and ready token before the deadline can release its arguments. Cancellation prevents dispatch. A corrected retry can succeed and a duplicate success returns the original decision. |
 | [Status](../shellguard-server/src/jobs/proofs.rs) | The reader cannot acquire the owner's guard. A query outside the reader grant cannot sample completion. Revocation or expiry before delivery invalidates an outstanding receipt. |
+| [Status retry](../shellguard-server/src/jobs/proofs.rs) | A receipt can disclose a snapshot only for its original window and job. After retirement, a fresh query sees the change and a retry retains the earlier answer. Expiry and revocation disable both receipts. |
+| [Status cache](../shellguard-server/src/login/proofs.rs) | Recording a status decision preserves the pending owner Welcome and ordinary reply. Only a receipt for the signed job can survive as a successful reader decision. The reader and owner have independent retry deadlines and certificate intervals. |
 
 ## Terminal input across handover
 
@@ -141,12 +143,30 @@ viewer state and the rest of `Terminal`.
 The host has already authenticated the subject and supplied the binding,
 clocks and live attachment. The login harnesses start at the cache boundary.
 They use byte-sized binding labels and a two-byte opaque final packet.
+The status proof records an owner Welcome and an ordinary owner reply.
+Two seconds later it proposes a receipt, a Welcome, a raw summary, or an
+owner result for a symbolic reader target. Each entry has a distinct
+attempt, packet and certificate interval. The proof checks the fields
+stored by `Login::record` for all three entries. At arbitrary later
+monotonic times and arbitrary wall clock readings it checks the Welcome
+and reader lifetimes. The owner retry deadline can pass while the
+reader entry remains live, or the reader certificate can expire first.
+A denial can be repeated without a live certificate because it discloses
+no job information.
+The [loopback test](../shellguard/tests/loopback/jobs.rs) exercises the
+packet retry and signal path with real certificates.
+
 The handover proof checks the epoch predicates with arbitrary 64-bit epochs
 and an arbitrary current binding. Signature and MAC verification, parsing
 and the host's final send check are outside these proofs.
 
-The jobs harnesses consider a single window. They use byte-sized subjects,
-fixed reference values and symbolic requests. The shell retry varies
+The jobs harnesses use byte-sized subjects and symbolic requests. The
+status retry proof claims a shell ten seconds after opening the window.
+It resolves a receipt, then checks a second window with an arbitrary
+different pair of window and job IDs. Either ID alone may match. The
+host must keep the pair unique. The proof compares both snapshots at
+an arbitrary retry time after the claim, with or without revocation.
+The other jobs proofs consider a single window. The shell retry varies
 the operation and column count. The command harness starts after upload
 validation with a two-byte argument and models one request and one retry.
 It checks permission to dispatch. It cannot establish that a process ran.

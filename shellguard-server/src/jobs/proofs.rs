@@ -186,6 +186,69 @@ fn status_requires_a_live_reader_at_query_and_delivery() {
 
 #[kani::proof]
 #[kani::unwind(17)]
+fn status_retry_preserves_the_snapshot_but_rechecks_the_grant() {
+    const READER: u8 = 2;
+    const CLAIM: Duration = Duration::from_secs(10);
+    const LEASE: Duration = Duration::from_secs(60);
+
+    // A delayed claim starts the lease at second 10, so it expires at
+    // second 70 even though the submission window closes at second 60.
+    fn claimed(id: Id, job: JobRef) -> Window<u8, u8> {
+        let mut window =
+            Window::with_status_reader(OWNER, id, Duration::ZERO, READER, LEASE).unwrap();
+        let op = OperationId { window: id, ..OP };
+        let plan = Plan::Shell(None, 80, 24);
+        let mut guard = window.authorize(&OWNER).unwrap();
+        assert!(matches!(
+            guard.claim(op, job, plan, CLAIM, None),
+            Decision::Proceed(())
+        ));
+        window
+    }
+
+    // The first release succeeded but the client did not receive it.
+    // A shell must never consult the command completion callback.
+    let mut window = claimed(OP.window, JOB);
+    let cached = window
+        .status(&READER, JOB, CLAIM, || unreachable!())
+        .unwrap();
+    let original = Reply::Summary(JOB, Summary::DispatchPossible);
+    assert!(window.resolve_status(cached, CLAIM) == Some(original));
+
+    // Another live grant for the same subject cannot release this
+    // receipt. Vary each selector independently to check both comparisons.
+    let id: Id = kani::any();
+    let job = JobRef(kani::any());
+    kani::assume(id != OP.window || job != JOB);
+    let other = claimed(id, job);
+    assert!(other.resolve_status(cached, CLAIM).is_none());
+    kani::cover!(id != OP.window && job == JOB, "only the window differs");
+    kani::cover!(id == OP.window && job != JOB, "only the job differs");
+
+    // A new query observes retirement. A retry must repeat its earlier
+    // snapshot, subject to exactly the same live lease as the new query.
+    window.retire();
+    let fresh = window
+        .status(&READER, JOB, CLAIM, || unreachable!())
+        .unwrap();
+    let revoke = kani::any();
+    if revoke {
+        window.revoke_status();
+    }
+    let at: Duration = kani::any();
+    kani::assume(at >= CLAIM);
+    let expires = Duration::from_secs(70);
+    let live = !revoke && at < expires;
+    let retired = Reply::Summary(JOB, Summary::Retired);
+    assert!(window.resolve_status(cached, at) == live.then_some(original));
+    assert!(window.resolve_status(fresh, at) == live.then_some(retired));
+    kani::cover!(live && at >= ADMISSION, "retry after submissions close");
+    kani::cover!(revoke && at < expires, "revocation after the first send");
+    kani::cover!(!revoke && at == expires, "retry exactly at expiry");
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
 fn shell_retry_cannot_reopen_a_claim_even_after_retirement() {
     let mut window = Window::<_, u8>::new(OWNER, OP.window, Duration::ZERO);
     let plan = Plan::Shell(None, 80, 24);

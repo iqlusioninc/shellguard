@@ -20,6 +20,7 @@ first. For a script, start with [commands and pipes](../README.md#commands-and-p
 | What does this build enforce? What still needs work? | [Trust model](DESIGN.md#prototype-trust-model), [implemented checks](DESIGN.md#what-the-prototype-enforces), and [verification priorities](DESIGN.md#verification-priorities) |
 | Who holds the keys and starts a process? | [Privilege separation proposal](PRIVSEP.md), [implemented Linux subset](PRIVSEP.md#linux-privsep), and [disposable VM fixture](../sgd/tests/privsep.md) |
 | Did my build start? Can a colleague check its status? | [Jobs design](JOBS.md), [one-operation experiment](../README.md#recover-one-operation), and [restricted status reader](PROTOCOL.md#restricted-status-query) |
+| What can the status reader do with a signed query? | [Reader authority](AUTHORITY.md#the-status-reader-as-a-caretaker), [compiler checks](../sgd/tests/authority.sh), and [Kani proofs](KANI.md#what-the-proofs-check) |
 | Why does handover use a MAC? | [Original rationale](NOTES.md#why-use-a-mac-for-handover), [alternative designs](DESIGN.md#comparing-handover-proofs), and [executable model](DESIGN.md#executable-authorization-model) |
 
 The [command reference](../README.md#cli) describes the checkout.

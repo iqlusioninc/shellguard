@@ -137,11 +137,19 @@ struct StatusReader<O> {
 
 /// Opaque snapshot for the login cache. Resolve it against the same
 /// window and live grant before the first send and on every retry.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct StatusReceipt {
     window: Id,
     pub(crate) job: JobRef,
     summary: Summary,
+}
+
+// Formatting an Admission must not disclose the snapshot or its selectors,
+// including after the grant has been revoked.
+impl core::fmt::Debug for StatusReceipt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("StatusReceipt { .. }")
+    }
 }
 
 /// A window belongs to one stable subject under the host's pinned CA.
