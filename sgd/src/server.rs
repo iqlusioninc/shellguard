@@ -26,7 +26,7 @@ use crate::{
     handover::{Active, Handover},
     handshake::{Admission, Handshake, LoginDelivery, OwnerGrant, OwnerRequest, Validity},
     reply::{ReplyPath, ServerLink},
-    terminal::{ResumePolicy, Terminal},
+    terminal::Terminal,
     worker::Reaper,
 };
 use anyhow::Result;
@@ -127,7 +127,6 @@ pub(crate) struct Sessions {
     detached: Option<DetachReceipt>,
     closed: Option<CloseReceipt>,
     reaper: Reaper,
-    resume_policy: ResumePolicy,
     // Pre-enrollment applies before the first job, including a signed List.
     subject: Option<Owner>,
 }
@@ -161,10 +160,6 @@ struct DetachReceipt {
 }
 
 impl Sessions {
-    pub(crate) fn set_resume_allow(&mut self, allowed: Vec<String>) {
-        self.resume_policy = ResumePolicy::new(allowed);
-    }
-
     fn empty(&self) -> bool {
         self.shells.is_empty() && self.job.is_none()
     }
@@ -440,13 +435,7 @@ impl Sessions {
             }
             Decision::Start(number, name) => {
                 // Failure to allocate a PTY must leave other jobs intact.
-                let terminal = match Terminal::spawn(
-                    cols,
-                    rows,
-                    &self.reaper,
-                    &validity,
-                    self.resume_policy.clone(),
-                ) {
+                let terminal = match Terminal::spawn(cols, rows, &self.reaper, &validity) {
                     Ok(terminal) => terminal,
                     Err(error) => {
                         eprintln!("start session {number}: {error}");
@@ -974,7 +963,6 @@ mod tests {
             detached: None,
             closed: None,
             reaper: Reaper::default(),
-            resume_policy: ResumePolicy::default(),
             subject: None,
         })
     }
@@ -1237,6 +1225,7 @@ mod tests {
                 Msg::Resize(scope, 1, 80, 24),
                 Msg::Input(scope, 1, b"x"),
                 Msg::Pull(scope, Default::default()),
+                Msg::SignalsAck(scope, 1),
                 Msg::Detach(scope),
                 Msg::Close(scope),
             ] {

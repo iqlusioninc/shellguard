@@ -1227,7 +1227,6 @@ dependencies = [
  "postcard",
  "rand",
  "serde",
- "sha2",
  "ssh-encoding",
  "ssh-key",
  "zeroize",

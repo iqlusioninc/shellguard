@@ -104,7 +104,8 @@ pub enum Event<'a> {
     /// Reconstructed repaint, borrowed until the next mutable use of the
     /// terminal. Check all control sequences before writing any of it.
     Screen(&'a [u8]),
-    /// Coalesced terminal attention/status/resume signals with newer revision.
+    /// Untrusted display hints from PTY output. Any process can supply these
+    /// strings. Never use them for authorization, execution or raw TTY output.
     Signals(Box<TerminalSignals>),
     /// The server closed this shell and accounted for outstanding input.
     Closed,
@@ -261,7 +262,8 @@ impl Terminal {
         // so the server can finish its pending write or repeat its ACK.
         self.approved = confirmed;
         self.viewer = Viewer::default();
-        self.signal_rev = 0;
+        // The same PTY survives. A repeated snapshot on the new epoch
+        // merits another ACK, but must not replay a notification.
         self.pending_signal_ack = None;
         self.last_reply = now;
         self.next_pull = now;
@@ -470,6 +472,80 @@ mod tests {
             shell.accept(START, B, Some(B), Msg::Closed(NEXT, 2))?,
             Event::Closed
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn status_and_clear_survive_retries_and_handover_without_replaying_events() -> Result<()> {
+        use shellguard_protocol::{MAX_PAYLOAD, parse, signals::SignalParser};
+
+        let mut shell = Terminal::new(ID, A, START);
+        let mut parser = SignalParser::new();
+        assert!(parser.feed(b"\x1b]7501;state=blocked:kind=auth\x07"));
+        let status = parser.signals().clone();
+        let mut buf = [0; MAX_PAYLOAD];
+        let wire = Msg::Signals(FIRST, status.clone()).encode(&mut buf)?;
+        for (received, local) in [(B, Some(B)), (A, Some(B)), (A, None)] {
+            assert!(matches!(
+                shell.accept(START, received, local, parse(wire).unwrap())?,
+                Event::None
+            ));
+        }
+        assert_eq!(shell.pending_signal_ack, None);
+        assert!(matches!(
+            shell.accept(START, A, Some(A), parse(wire).unwrap())?,
+            Event::Signals(s) if *s == status
+        ));
+        shell.transmit(START, |binding, msg| {
+            assert_eq!(binding, A);
+            assert!(matches!(msg, Msg::SignalsAck(FIRST, 1)));
+            Ok(Delivery::BindingChanged)
+        })?;
+        shell.moved(
+            Point {
+                binding: B,
+                epoch: 1,
+            },
+            START,
+        );
+        assert_eq!(shell.pending_signal_ack, None);
+        assert!(matches!(
+            shell.accept(START, B, Some(B), parse(wire).unwrap())?,
+            Event::None
+        ));
+        assert_eq!(shell.pending_signal_ack, None);
+        assert!(matches!(
+            shell.accept(START, B, Some(B), Msg::Signals(NEXT, status.clone()))?,
+            Event::None
+        ));
+        assert_eq!(shell.pending_signal_ack, Some(1));
+
+        assert!(parser.feed(b"\x1b]7501;state=clear\x07"));
+        let wire = Msg::Signals(NEXT, parser.signals().clone()).encode(&mut buf)?;
+        assert!(matches!(
+            shell.accept(START, B, Some(B), parse(wire).unwrap())?,
+            Event::Signals(s) if s.status.is_none() && s.rev == 2 && s.notification.is_some()
+        ));
+        assert!(matches!(
+            shell.accept(START, B, Some(B), Msg::Signals(NEXT, status))?,
+            Event::None
+        ));
+        let mut acks = 0;
+        shell.transmit(START, |binding, msg| {
+            assert_eq!(binding, B);
+            if let Msg::SignalsAck(scope, rev) = msg {
+                assert_eq!((scope, rev), (NEXT, 2));
+                acks += 1;
+            }
+            Ok(Delivery::Sent(B))
+        })?;
+        assert_eq!(acks, 1);
+        assert_eq!(shell.pending_signal_ack, None);
+        assert!(matches!(
+            shell.accept(START, B, Some(B), parse(wire).unwrap())?,
+            Event::None
+        ));
+        assert_eq!(shell.pending_signal_ack, Some(2));
         Ok(())
     }
 

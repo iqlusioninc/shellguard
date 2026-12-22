@@ -760,6 +760,9 @@ The [engineering notebook](docs/NOTES.md) records why we made these choices.
    The client checks the full UTF-8 image, then generates a local repaint
    using a restricted set of cursor, color, erase, and mode operations.
    Unsupported terminal controls cause the client to reject the frame.
+   Separately, `sgd` extracts bounded [status and notification hints](docs/PROTOCOL.md#terminal-signals)
+   from PTY output. The client library reports them as untrusted display data.
+   `sg` acknowledges and ignores them. OSC 7577 program resume is unsupported.
 6. **Commands.** The signed request commits to the name, runtime limit,
    encoded argument length, and BLAKE2s digest. The server checks the
    argument vector before spawning the process. Each pipe has an independent

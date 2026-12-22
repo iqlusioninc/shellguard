@@ -1,6 +1,6 @@
 //! ShellGuard Protocol V0.1. Each message occupies one WireGuard data packet.
 //! The wire format fixes both the enum order and the field order.
-//! Variable-sized fields borrow the datagram until the handler returns.
+//! Large byte strings borrow the datagram. Terminal metadata owns its text.
 
 use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
@@ -63,6 +63,13 @@ pub struct Scope {
     /// Starts at zero and advances once per committed handover.
     pub epoch: u64,
 }
+
+// Reserve the job observer tag even in builds without that experiment.
+// An empty enum cannot decode any payload. Skipping a variant with serde
+// would change the decoder's numbering for every subsequent message.
+#[doc(hidden)]
+#[derive(Serialize, Deserialize)]
+pub enum ReservedObserver {}
 
 /// One application datagram, before WireGuard encryption or after decryption.
 ///
@@ -165,9 +172,12 @@ pub enum Msg<'a> {
     JobPart(JobRef, Id, u32, &'a [u8]),
     /// Acknowledge the exclusive end of an accepted upload fragment.
     JobAck(JobRef, Id, u32),
-    /// Coalesced server-parsed terminal attention/status/resume signals.
+    /// Tag 27 belongs to the jobs observer experiment.
+    #[doc(hidden)]
+    ReservedObserver(ReservedObserver),
+    /// A snapshot of untrusted display hints from the PTY.
     Signals(Scope, crate::signals::TerminalSignals),
-    /// Acknowledge the highest received `TerminalSignals::rev`.
+    /// Acknowledge the most recent terminal signal revision.
     SignalsAck(Scope, u64),
 }
 
@@ -445,29 +455,50 @@ mod tests {
             status: Some(ProgramStatus {
                 state: ProgramState::Blocked,
                 kind: Some(BlockedKind::Permission),
-                app: Some("claude".into()),
-                msg: Some("Approve tool?".into()),
+                app: Some("demo".into()),
+                msg: Some("ok".into()),
                 ..ProgramStatus::default()
             }),
             ..TerminalSignals::default()
         };
         let mut wire = [0; MAX_PAYLOAD];
         let encoded = Msg::Signals(scope, sigs.clone()).encode(&mut wire).unwrap();
-        assert_eq!(&encoded[..4], b"SG\x05\x1b");
+        assert_eq!(&encoded[..4], b"SG\x05\x1c");
+        assert_eq!(&encoded[4..20], &[7; 16]);
+        assert_eq!(
+            &encoded[20..],
+            b"\x03\x05\x01\x02\x01\x00\x01\x04demo\x00\x01\x02ok\x00\x00\x00"
+        );
         assert!(
             matches!(parse(encoded), Some(Msg::Signals(s, decoded)) if s == scope && decoded == sigs)
         );
 
         let ack = Msg::SignalsAck(scope, 5).encode(&mut wire).unwrap();
-        assert_eq!(&ack[..4], b"SG\x05\x1c");
+        assert_eq!(&ack[..4], b"SG\x05\x1d");
+        assert_eq!(&ack[4..20], &[7; 16]);
+        assert_eq!(&ack[20..], b"\x03\x05");
         assert!(matches!(parse(ack), Some(Msg::SignalsAck(s, 5)) if s == scope));
 
-        let mut bad = sigs;
-        bad.status.as_mut().unwrap().progress = Some(101);
-        let len = 3 + postcard::to_slice(&Msg::Signals(scope, bad), &mut wire[3..])
+        // No signals under the jobs marker or with the observer tag.
+        let len = Msg::Signals(scope, sigs.clone())
+            .encode(&mut wire)
             .unwrap()
             .len();
+        wire[..3].copy_from_slice(JOBS_MAGIC);
+        assert!(parse_jobs(&wire[..len]).is_none());
         wire[..3].copy_from_slice(MAGIC);
+        wire[3] = 27;
         assert!(parse(&wire[..len]).is_none());
+
+        let mut bad_progress = sigs.clone();
+        bad_progress.status.as_mut().unwrap().progress = Some(101);
+        let mut bad_text = sigs;
+        bad_text.status.as_mut().unwrap().msg = Some("\x1b[2J".into());
+        for bad in [bad_progress, bad_text, TerminalSignals::default()] {
+            let len = 3 + postcard::to_slice(&Msg::Signals(scope, bad), &mut wire[3..])
+                .unwrap()
+                .len();
+            assert!(parse(&wire[..len]).is_none());
+        }
     }
 }

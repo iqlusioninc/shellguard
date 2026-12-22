@@ -304,13 +304,7 @@ impl Sessions {
                 if let Decision::Reply(reply) = guard.claim(op, job, plan, now, None) {
                     return Ok(Admission::Reply(reply));
                 }
-                let terminal = match Terminal::spawn(
-                    cols,
-                    rows,
-                    &self.reaper,
-                    &grant.validity,
-                    self.resume_policy.clone(),
-                ) {
+                let terminal = match Terminal::spawn(cols, rows, &self.reaper, &grant.validity) {
                     Ok(terminal) => terminal,
                     Err(error) => {
                         eprintln!("sgd: job shell startup: {error}");

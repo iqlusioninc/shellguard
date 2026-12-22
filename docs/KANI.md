@@ -131,6 +131,12 @@ accepting the whole record, the receipt can recover a lost ACK.
   scope, only an exact `Closed` receipt reports a successful exit with
   input pending. A different final sequence or `Unavailable` reports an error.
 
+The two client input harnesses pass only `Ack`, `Closed` or `Unavailable`
+to `Terminal::accept`. They replace `TerminalSignals::valid` with an
+unreachable assertion. This keeps the unrelated text parser and postcard
+encoder out of the input proofs. Reaching that check fails verification.
+Unit tests cover signal validation, retries, and handover separately.
+
 The host supplies the confirmed move and preserves the server session.
 These three-byte examples check the exact bytes at each endpoint. They
 exclude the adapter that routes packets and the actual PTY. An ACK

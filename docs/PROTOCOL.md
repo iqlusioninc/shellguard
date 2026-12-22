@@ -140,12 +140,12 @@ In the message tables, C denotes the client and S the server.
 | 22 | S | `Unavailable(scope: Scope)` |
 | 23 | S | `Welcome(attempt: Id, attachment: Id, slot: u8, key: Bytes)` |
 | 24 | Both | `Pipe(scope: Scope, message: PipeMessage)` |
-| 27 | S | `Signals(scope: Scope, signals: TerminalSignals)` |
-| 28 | C | `SignalsAck(scope: Scope, rev: u64)` |
+| 28 | S | `Signals(scope: Scope, signals: TerminalSignals)` |
+| 29 | C | `SignalsAck(scope: Scope, rev: u64)` |
 
-Note: tags 25 and 26 (`JobPart` and `JobAck`) use the `SGK` envelope under
-[Experimental job operations](#experimental-job-operations). `Signals` and
-`SignalsAck` use the standard `SG\x05` envelope.
+Tags 25 and 26 use the [experimental jobs envelope](#experimental-job-operations).
+Tag 27 is reserved for job observers. [Terminal signals](#terminal-signals)
+use the ordinary V0.1 marker.
 
 The server echoes a `Ping` identifier in `Pong`. This exchange grants no
 access to jobs or inventory. Generate each new `Id`, challenge nonce, and
@@ -349,8 +349,9 @@ Unknown and mismatched scopes receive the same `Unavailable(scope)` reply,
 subject to the bounded detach and close receipts below.
 
 The only scoped client request for a command is `Pipe`. Shells accept
-`Input`, `Resize`, `Pull`, `Detach`, and `Close`. A request for the wrong
-kind of job MUST NOT confirm the attachment or refresh its contact timer.
+`Input`, `Resize`, `Pull`, `SignalsAck`, `Detach`, and `Close`. A request for
+the wrong kind of job MUST NOT confirm the attachment or refresh its
+contact timer.
 
 In `sgd`, contact starts at attachment. Authorized shell requests and
 command `Input` or `Poll` messages refresh it, including duplicates.
@@ -495,6 +496,49 @@ copying. The prefix and suffix together MUST fit the base, and the complete
 image MUST fit 2,097,152 bytes. A chunk can split a UTF-8 character or
 terminal operation. Render only a complete, validated image. After 800 ms
 without progress, `sg` abandons that ID and pulls again with `seen` intact.
+
+### Terminal signals
+
+PTY output can supply untrusted display hints. A writer can forge every
+field, including the application name and requests for permission. Never
+treat a signal as a command, approval or identity claim. The server
+processes BEL and OSC 9, 99, 133, 777 and 7501 alongside its emulator.
+It discards OSC payloads longer than 2,048 bytes and ignores OSC 7577.
+Signals carry no program resume data. The CLI never renders signal text.
+
+`TerminalSignals` is a complete snapshot of at most 960 encoded bytes.
+The following records list fields in wire order. Every string is UTF-8
+encoded as `Bytes` without Unicode control characters. Limit `app` to 48
+bytes, `id` to 64 and each other string to 160. With the widest counters
+and all optional fields present, the canonical snapshot occupies at most
+796 bytes. A status and a notification always fit together.
+
+| Record | Fields |
+| --- | --- |
+| TerminalSignals | `rev: u64, status: ProgramStatus?, notification: Notification?` |
+| ProgramStatus | `state: State, kind: Kind?, app: Bytes?, title: Bytes?, msg: Bytes?, id: Bytes?, progress: u8?` |
+| Notification | `seq: u64, source: Source, title: Bytes?, body: Bytes?` |
+
+The following enums use consecutive tags from zero. State is Idle, Working,
+Blocked, Done or Error. Kind is Permission, Question or Auth and may be
+present only for Blocked. Progress is at most 100. Source is Bell, Osc9,
+Osc99, Osc777 or Osc7501. Reject invalid fields. Missing status clears
+the previous status. An unchanged notification can remain across a clear.
+
+The server maintains a positive revision per PTY, increasing it on each
+update. Each new notification advances its own sequence from one through
+at most the revision. A `Pull` can return one additional `Signals` packet
+on the same live attachment and reply path. The server sends the latest
+unacknowledged snapshot at most once every 180 ms. Newer updates replace
+older ones. Signal delivery never delays terminal close.
+
+On the approved binding and scope, apply only a newer revision. Send
+`SignalsAck` for that revision, including on a duplicate. Ignore older
+updates. Acknowledge these snapshots independently of screen transfers
+and input. The server ignores ACKs beyond the current revision. Handover
+resets server ACK state. The client drops any pending ACK and keeps its
+last applied revision so a retry on the new epoch cannot replay an event.
+A new attachment starts with no prior revision.
 
 ### Repaint format
 
@@ -753,6 +797,18 @@ are, in order, the claim without an alternate and the claim including `B`.
 f63e743cfa171ea3985f1060f9315e0978e3526020fc34be8601c3e0afbbc733
 701581c06f8bd90aed116dcca0692da21fb8451f2e29427b4e910c91628f3f85
 ```
+
+### Terminal signal vectors
+
+Let `I` denote 16 copies of byte `07`. At epoch 3, revision 5 reports
+Blocked for Permission with app `demo`, message `ok` and all other
+optional fields absent. The [wire tests](../shellguard-protocol/src/protocol.rs)
+check both directions.
+
+| Message | Hex bytes |
+| --- | --- |
+| Signals | `53 47 05 1c I 03 05 01 02 01 00 01 04 64 65 6d 6f 00 01 02 6f 6b 00 00 00` |
+| SignalsAck | `53 47 05 1d I 03 05` |
 
 ### Command and recovery
 

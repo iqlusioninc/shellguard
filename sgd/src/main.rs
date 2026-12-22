@@ -90,10 +90,6 @@ struct Cli {
     /// Status grant lifetime from job claim, in seconds (1..=86400).
     #[arg(long, requires = "status_reader", value_parser = clap::value_parser!(u32).range(1..=86400))]
     status_seconds: Option<u32>,
-    /// Allowlist program names/paths for `OSC 7577` resume descriptors.
-    /// Deny-all by default. Repeat for multiple allowed programs.
-    #[arg(long = "resume-allow", value_name = "PROGRAM")]
-    resume_allow: Vec<String>,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
     #[arg(long, default_value = "127.0.0.1:51821")]
     listen: SocketAddr,
@@ -272,16 +268,6 @@ impl Cli {
         };
         Ok(JobPolicy { owner, reader })
     }
-
-    fn validate_resume_allow(&self) -> Result<()> {
-        if !self.resume_allow.is_empty() {
-            ensure!(
-                self.command.is_none(),
-                "--resume-allow is only supported on the ordinary listener (not privsep or helpers)"
-            );
-        }
-        Ok(())
-    }
 }
 
 /// Establish the process role before opening the listener's key files.
@@ -292,7 +278,6 @@ impl Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let policy = cli.job_policy()?;
-    cli.validate_resume_allow()?;
 
     // Apply the local execution policy even when a helper was invoked
     // directly. In privsep the listener and monitor keep their restriction
@@ -374,10 +359,6 @@ fn main() -> Result<()> {
         None => (account()?, server::Sessions::default()),
         _ => anyhow::bail!("invalid listener mode"),
     };
-
-    if !cli.resume_allow.is_empty() {
-        sessions.set_resume_allow(cli.resume_allow);
-    }
 
     if cli.jobs {
         let reader = policy.reader;
@@ -562,56 +543,5 @@ mod tests {
                 .unwrap()
                 .no_new_privs
         );
-    }
-
-    #[test]
-    fn resume_allow_rejected_on_privsep_and_helpers() {
-        let subject = Owner::Sha256([1; 32]).to_string();
-
-        // Permitted on ordinary listener
-        let ordinary = Cli::try_parse_from(["sgd", "--resume-allow", "vim"]).unwrap();
-        assert!(ordinary.validate_resume_allow().is_ok());
-
-        // Rejected on Linux privsep listener and all non-listener subcommands
-        let rejected: &[&[&str]] = &[
-            &[
-                "privsep",
-                "--login",
-                "alice",
-                "--subject",
-                &subject,
-                "--tty-gid",
-                "42",
-                "--monitor",
-                "watcher",
-            ],
-            &["init"],
-            &["slot-worker", "--listener", "guard", "--tty-gid", "42"],
-            &["slot-monitor", "--listener", "guard", "--max-seconds", "60"],
-            &[
-                "pty-worker",
-                "--interactive",
-                "--valid-after",
-                "1",
-                "--valid-before",
-                "2",
-            ],
-            &["pipe-worker"],
-            &["pipe-exec"],
-        ];
-        for sub in rejected {
-            let cli = Cli::try_parse_from(
-                ["sgd", "--resume-allow", "vim"]
-                    .into_iter()
-                    .chain(sub.iter().copied()),
-            )
-            .unwrap();
-            let err = cli.validate_resume_allow().unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("--resume-allow is only supported on the ordinary listener"),
-                "unexpected error for {sub:?}: {err}"
-            );
-        }
     }
 }
