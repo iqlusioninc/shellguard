@@ -128,7 +128,7 @@ fn first_release_and_immediate_retry() {
         unix: Some(unix),
     };
     let mut d = decision();
-    d.status = Some(JobRef(requested));
+    d.role = Role::Status(JobRef(requested));
     let mut cache = Login::default();
     let reply = Admission::Status(r);
     let first = cache.record(now, d, reply, Some(from..until));
@@ -197,12 +197,13 @@ fn check_cache(
 ) {
     assert!(cache.pending.is_none() && cache.verifying.is_none());
     assert!(cache.welcome.is_none() && cache.other.is_none());
+    assert!(cache.observer_welcome.is_none() && cache.observer_other.is_none());
     assert!(cache.next_check == Duration::ZERO);
     assert!(cache.status.is_some() == retained);
     if let Some(c) = &cache.status {
         assert!(c.at == at && c.validity.as_ref() == Some(&validity));
         assert!(c.decision.attempt() == ATTEMPT && c.decision.binding() == PATH);
-        assert!(c.decision.packet == PACKET && c.decision.status == Some(JOB));
+        assert!(c.decision.packet == PACKET && c.decision.role == Role::Status(JOB));
         assert!(c.reply == reply);
     }
 }
@@ -225,7 +226,7 @@ fn retry_step_preserves_the_original_decision() {
     let retained = kani::any();
     if retained {
         let mut d = decision();
-        d.status = Some(JOB);
+        d.role = Role::Status(JOB);
         let now = Time {
             elapsed: at,
             unix: Some(from),
