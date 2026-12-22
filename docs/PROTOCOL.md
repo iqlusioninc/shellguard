@@ -499,31 +499,34 @@ without progress, `sg` abandons that ID and pulls again with `seen` intact.
 
 ### Terminal signals
 
-PTY output can supply untrusted display hints. A writer can forge every
+PTY output can supply untrusted hints. A writer can forge every
 field, including the application name and requests for permission. Never
 treat a signal as a command, approval or identity claim. The server
 processes BEL and OSC 9, 99, 133, 777 and 7501 alongside its emulator.
-It discards OSC payloads longer than 2,048 bytes and ignores OSC 7577.
-Signals carry no program resume data. The CLI never renders signal text.
+It discards OSC payloads longer than 2,048 bytes. OSC 7577 requires explicit
+local enrollment. The CLI never renders signal text or acts on a profile.
 
 `TerminalSignals` is a complete snapshot of at most 960 encoded bytes.
 The following records list fields in wire order. Every string is UTF-8
 encoded as `Bytes` without Unicode control characters. Limit `app` to 48
-bytes, `id` to 64 and each other string to 160. With the widest counters
-and all optional fields present, the canonical snapshot occupies at most
-796 bytes. A status and a notification always fit together.
+bytes, `id` and `program` to 64 and each other string to 160. With the
+widest counters and all optional fields present, the canonical snapshot
+occupies at most 882 bytes. Status, notification and resume fit together.
 
 | Record | Fields |
 | --- | --- |
-| TerminalSignals | `rev: u64, status: ProgramStatus?, notification: Notification?` |
+| TerminalSignals | `rev: u64, status: ProgramStatus?, notification: Notification?, resume: ResumeDescriptor?` |
 | ProgramStatus | `state: State, kind: Kind?, app: Bytes?, title: Bytes?, msg: Bytes?, id: Bytes?, progress: u8?` |
 | Notification | `seq: u64, source: Source, title: Bytes?, body: Bytes?` |
+| ResumeDescriptor | `program: Bytes, time: u64, seq: u64` |
 
 The following enums use consecutive tags from zero. State is Idle, Working,
 Blocked, Done or Error. Kind is Permission, Question or Auth and may be
 present only for Blocked. Progress is at most 100. Source is Bell, Osc9,
 Osc99, Osc777 or Osc7501. Reject invalid fields. Missing status clears
-the previous status. An unchanged notification can remain across a clear.
+the previous status. Missing resume clears the previous profile. Both
+resume counters must be positive and the program must be a valid profile
+ID as defined below. A notification can remain across either clear.
 
 The server maintains a positive revision per PTY, increasing it on each
 update. Each new notification advances its own sequence from one through
@@ -539,6 +542,72 @@ and input. The server ignores ACKs beyond the current revision. Handover
 resets server ACK state. The client drops any pending ACK and keeps its
 last applied revision so a retry on the new epoch cannot replay an event.
 A new attachment starts with no prior revision.
+
+#### OSC 7577 resume profiles
+
+A profile is an opaque, case-sensitive ASCII ID matching
+`[A-Za-z0-9][A-Za-z0-9._-]{0,63}`. A set requires an exact match in the
+daemon's local allowlist. The ID cannot specify an executable, arguments,
+working directory or PID. Do not accept legacy reports carrying these
+fields or try another authentication format.
+
+With an empty allowlist, ignore OSC 7577 and omit `OSC7577_TOKEN`. Otherwise
+generate 32 independent random bytes per new PTY and pass their 64 lowercase
+hex digits to the shell in `OSC7577_TOKEN`. Keep the same token and ordering
+state across viewer changes. The token and tag never go in `Signals`.
+
+After `ESC ] 7577 ;` accept exactly one of these ASCII payloads terminated
+by BEL or `ESC \`. Spaces between framing tokens encode no bytes.
+
+```text
+time=T:seq=N:program=ID:mac=TAG
+time=T:seq=N:clear=1:mac=TAG
+```
+
+`T` and `N` are positive decimal u64 values without signs or leading zeros.
+`T` is Unix time in seconds. Accept reports from the preceding 60 seconds
+through the current second, inclusive. Time may stay equal but never
+decrease. `N` must increase strictly across **both** sets and clears for
+this PTY. Keep both counters even after clearing an empty slot. Ignore
+invalid, duplicate or out-of-order reports without changing the revision,
+either counter or the previous hint. A successful report advances the
+snapshot revision once.
+
+`TAG` is the full lowercase hexadecimal HMAC-SHA256. The key is the 64
+ASCII bytes of the environment value. Authenticate the ASCII string
+`shellguard-osc7577-v1`, one zero byte, then the exact payload through the
+last byte before `:mac=`. For the test key `0123456789abcdef` repeated four
+times, the following bodies and tags are interoperable test vectors.
+
+| Body | Tag |
+| --- | --- |
+| `time=100:seq=1:program=demo` | `6809e7748fb9025393d2480183835126dfe84b705d764ac2d4125eff4a741938` |
+| `time=100:seq=2:clear=1` | `b8de0230e694d9e089af9e1cadb939077980f349a755e3e656d72e4c305ab8b4` |
+
+A producer can use `shellguard_protocol::signals::osc7577_mac_hex` or
+compute the same report as follows. Coordinate the sequence across all
+producers on a PTY.
+
+```python
+import hmac, os, sys, time
+
+def report(seq, action):
+    token = os.environ["OSC7577_TOKEN"].encode("ascii")
+    body = f"time={int(time.time())}:seq={seq}:{action}".encode("ascii")
+    tag = hmac.digest(token, b"shellguard-osc7577-v1\0" + body, "sha256").hex()
+    sys.stdout.buffer.write(b"\x1b]7577;" + body + b":mac=" + tag.encode("ascii") + b"\x07")
+    sys.stdout.buffer.flush()
+
+report(1, "program=demo")
+# Report the next sequence when clearing the hint.
+report(2, "clear=1")
+```
+
+Any descendant with the token can forge these hints. Freshness applies at
+ingestion only. A retained snapshot can be older and close can overtake
+a clear. Discard cached hints when an attachment ends. A client must
+authorize a restart independently and resolve the ID through trusted
+local policy. Never execute text from a signal.
 
 ### Repaint format
 
@@ -807,7 +876,8 @@ check both directions.
 
 | Message | Hex bytes |
 | --- | --- |
-| Signals | `53 47 05 1c I 03 05 01 02 01 00 01 04 64 65 6d 6f 00 01 02 6f 6b 00 00 00` |
+| Signals | `53 47 05 1c I 03 05 01 02 01 00 01 04 64 65 6d 6f 00 01 02 6f 6b 00 00 00 00` |
+| Signals with profile `demo` | `53 47 05 1c I 03 06 00 00 01 04 64 65 6d 6f 64 01` |
 | SignalsAck | `53 47 05 1d I 03 05` |
 
 ### Command and recovery

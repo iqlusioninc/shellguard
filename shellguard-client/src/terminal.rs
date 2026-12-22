@@ -104,7 +104,7 @@ pub enum Event<'a> {
     /// Reconstructed repaint, borrowed until the next mutable use of the
     /// terminal. Check all control sequences before writing any of it.
     Screen(&'a [u8]),
-    /// Untrusted display hints from PTY output. Any process can supply these
+    /// Untrusted display and resume hints. Shell descendants can supply these
     /// strings. Never use them for authorization, execution or raw TTY output.
     Signals(Box<TerminalSignals>),
     /// The server closed this shell and accounted for outstanding input.
@@ -477,12 +477,28 @@ mod tests {
 
     #[test]
     fn status_and_clear_survive_retries_and_handover_without_replaying_events() -> Result<()> {
-        use shellguard_protocol::{MAX_PAYLOAD, parse, signals::SignalParser};
+        use shellguard_protocol::{
+            MAX_PAYLOAD, parse,
+            signals::{ResumeContext, SignalParser, osc7577_mac_hex},
+        };
 
         let mut shell = Terminal::new(ID, A, START);
         let mut parser = SignalParser::new();
+        let token = "a".repeat(64);
+        let ctx = ResumeContext {
+            token: &token,
+            allow: &|id| id == "demo",
+        };
+        let report = |parser: &mut SignalParser, body: &str| {
+            let tag = osc7577_mac_hex(body, &token);
+            for byte in alloc::format!("\x1b]7577;{body}:mac={tag}\x07").bytes() {
+                parser.feed_byte_with_resume(byte, 100, &ctx);
+            }
+        };
         assert!(parser.feed(b"\x1b]7501;state=blocked:kind=auth\x07"));
+        report(&mut parser, "time=100:seq=1:program=demo");
         let status = parser.signals().clone();
+        assert_eq!(status.resume.as_ref().unwrap().program, "demo");
         let mut buf = [0; MAX_PAYLOAD];
         let wire = Msg::Signals(FIRST, status.clone()).encode(&mut buf)?;
         for (received, local) in [(B, Some(B)), (A, Some(B)), (A, None)] {
@@ -498,7 +514,7 @@ mod tests {
         ));
         shell.transmit(START, |binding, msg| {
             assert_eq!(binding, A);
-            assert!(matches!(msg, Msg::SignalsAck(FIRST, 1)));
+            assert!(matches!(msg, Msg::SignalsAck(FIRST, 2)));
             Ok(Delivery::BindingChanged)
         })?;
         shell.moved(
@@ -518,13 +534,14 @@ mod tests {
             shell.accept(START, B, Some(B), Msg::Signals(NEXT, status.clone()))?,
             Event::None
         ));
-        assert_eq!(shell.pending_signal_ack, Some(1));
+        assert_eq!(shell.pending_signal_ack, Some(2));
 
         assert!(parser.feed(b"\x1b]7501;state=clear\x07"));
+        report(&mut parser, "time=100:seq=2:clear=1");
         let wire = Msg::Signals(NEXT, parser.signals().clone()).encode(&mut buf)?;
         assert!(matches!(
             shell.accept(START, B, Some(B), parse(wire).unwrap())?,
-            Event::Signals(s) if s.status.is_none() && s.rev == 2 && s.notification.is_some()
+            Event::Signals(s) if s.status.is_none() && s.resume.is_none() && s.rev == 4 && s.notification.is_some()
         ));
         assert!(matches!(
             shell.accept(START, B, Some(B), Msg::Signals(NEXT, status))?,
@@ -534,7 +551,7 @@ mod tests {
         shell.transmit(START, |binding, msg| {
             assert_eq!(binding, B);
             if let Msg::SignalsAck(scope, rev) = msg {
-                assert_eq!((scope, rev), (NEXT, 2));
+                assert_eq!((scope, rev), (NEXT, 4));
                 acks += 1;
             }
             Ok(Delivery::Sent(B))
@@ -545,7 +562,7 @@ mod tests {
             shell.accept(START, B, Some(B), parse(wire).unwrap())?,
             Event::None
         ));
-        assert_eq!(shell.pending_signal_ack, Some(2));
+        assert_eq!(shell.pending_signal_ack, Some(4));
         Ok(())
     }
 

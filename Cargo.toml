@@ -18,6 +18,7 @@ shellguard-protocol = { version = "0.1.0-pre", path = "shellguard-protocol", def
 shellguard-server = { version = "0.1.0-pre", path = "shellguard-server", default-features = false }
 
 anyhow = { version = "1", default-features = false }
+base16ct = { version = "1", default-features = false, features = ["alloc"] }
 base64ct = { version = "1", features = ["alloc"] }
 blake2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 clap = { version = "4", features = ["derive", "env"] }
@@ -32,6 +33,7 @@ rustix = "1"
 sanstun = { package = "iq-sanstun", version = "0.2.1", default-features = false, features = ["handshake-hash", "rust-crypto", "precomputed-x25519-tables"] }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
 serde_json = "1"
+sha2 = { version = "0.11", default-features = false, features = ["zeroize"] }
 signal-hook = { version = "0.4", default-features = false }
 ssh-encoding = { version = "0.4.2", default-features = false, features = ["alloc"] }
 ssh-key = { version = "0.7.1", default-features = false, features = ["std", "mldsa-standalone", "mldsa44-ed25519", "mldsa87-p384"] }

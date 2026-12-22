@@ -175,7 +175,7 @@ pub enum Msg<'a> {
     /// Tag 27 belongs to the jobs observer experiment.
     #[doc(hidden)]
     ReservedObserver(ReservedObserver),
-    /// A snapshot of untrusted display hints from the PTY.
+    /// A snapshot of untrusted display and resume hints from the PTY.
     Signals(Scope, crate::signals::TerminalSignals),
     /// Acknowledge the most recent terminal signal revision.
     SignalsAck(Scope, u64),
@@ -444,7 +444,9 @@ mod tests {
 
     #[test]
     fn signals_and_ack_round_trip_and_enforce_bounds() {
-        use crate::signals::{BlockedKind, ProgramState, ProgramStatus, TerminalSignals};
+        use crate::signals::{
+            BlockedKind, ProgramState, ProgramStatus, ResumeDescriptor, TerminalSignals,
+        };
 
         let scope = Scope {
             id: [7; 16],
@@ -467,10 +469,30 @@ mod tests {
         assert_eq!(&encoded[4..20], &[7; 16]);
         assert_eq!(
             &encoded[20..],
-            b"\x03\x05\x01\x02\x01\x00\x01\x04demo\x00\x01\x02ok\x00\x00\x00"
+            b"\x03\x05\x01\x02\x01\x00\x01\x04demo\x00\x01\x02ok\x00\x00\x00\x00"
         );
         assert!(
             matches!(parse(encoded), Some(Msg::Signals(s, decoded)) if s == scope && decoded == sigs)
+        );
+
+        let profile = |program: &str, time, seq| TerminalSignals {
+            rev: 6,
+            resume: Some(ResumeDescriptor {
+                program: program.into(),
+                time,
+                seq,
+            }),
+            ..TerminalSignals::default()
+        };
+        let resume = profile("demo", 100, 1);
+        let encoded = Msg::Signals(scope, resume.clone())
+            .encode(&mut wire)
+            .unwrap();
+        assert_eq!(&encoded[..4], b"SG\x05\x1c");
+        assert_eq!(&encoded[4..20], &[7; 16]);
+        assert_eq!(&encoded[20..], b"\x03\x06\x00\x00\x01\x04demo\x64\x01");
+        assert!(
+            matches!(parse(encoded), Some(Msg::Signals(s, decoded)) if s == scope && decoded == resume)
         );
 
         let ack = Msg::SignalsAck(scope, 5).encode(&mut wire).unwrap();
@@ -494,7 +516,17 @@ mod tests {
         bad_progress.status.as_mut().unwrap().progress = Some(101);
         let mut bad_text = sigs;
         bad_text.status.as_mut().unwrap().msg = Some("\x1b[2J".into());
-        for bad in [bad_progress, bad_text, TerminalSignals::default()] {
+        for bad in [
+            bad_progress,
+            bad_text,
+            TerminalSignals::default(),
+            profile("demo", 0, 2),
+            profile("demo", 100, 0),
+            profile("", 100, 1),
+            profile("/tmp/untrusted/demo", 100, 1),
+            profile("demo --help", 100, 1),
+            profile(&"a".repeat(65), 100, 1),
+        ] {
             let len = 3 + postcard::to_slice(&Msg::Signals(scope, bad), &mut wire[3..])
                 .unwrap()
                 .len();

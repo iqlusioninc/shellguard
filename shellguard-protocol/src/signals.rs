@@ -1,4 +1,4 @@
-//! Bounded display hints from PTY output. Any writer can forge these values.
+//! Untrusted display and resume hints from PTY output.
 //! Never use them to identify a program, invoke commands or grant access.
 //! The terminal feature extracts hints from these sequences.
 //!
@@ -8,6 +8,7 @@
 //! - `OSC 777;notify;<title>;<body>` (urxvt / WezTerm notifications)
 //! - `OSC 133;A` (shell integration prompt return clearing transient states)
 //! - `OSC 7501` (Rex Program Status Protocol)
+//! - `OSC 7577` (opt-in ShellGuard resume profile reports)
 
 use alloc::string::String;
 use serde::{Deserialize, Serialize};
@@ -16,6 +17,10 @@ use serde::{Deserialize, Serialize};
 mod parser;
 #[cfg(feature = "terminal")]
 pub use parser::{MAX_OSC_BYTES, SignalParser};
+#[cfg(feature = "terminal")]
+mod resume;
+#[cfg(feature = "terminal")]
+pub use resume::{ResumeContext, osc7577_mac_hex};
 
 pub const MAX_TEXT: usize = 160;
 pub const MAX_APP: usize = 48;
@@ -102,12 +107,42 @@ impl Notification {
     }
 }
 
+/// A local profile selector. Never use this value as an executable,
+/// argument, path, process identity or authorization to start a program.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ResumeDescriptor {
+    /// An opaque ID to look up under the consumer's independent policy.
+    pub program: String,
+    /// Unix seconds on the host that supplied the report.
+    pub time: u64,
+    /// Strictly increasing across sets and clears on this PTY.
+    pub seq: u64,
+}
+
+/// Profile IDs are case-sensitive ASCII. No paths, options or shell syntax.
+pub fn valid_program_id(id: &str) -> bool {
+    (1..=MAX_ID).contains(&id.len())
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+impl ResumeDescriptor {
+    /// Validate the wire form. Local policy still decides whether this ID is usable.
+    pub fn valid(&self) -> bool {
+        self.time != 0 && self.seq != 0 && valid_program_id(&self.program)
+    }
+}
+
 /// Coalesced latest terminal signals carried alongside ShellGuard screen frames.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TerminalSignals {
     pub rev: u64,
     pub status: Option<ProgramStatus>,
     pub notification: Option<Notification>,
+    /// None also clears an earlier hint. Repeated snapshots are state, never commands.
+    pub resume: Option<ResumeDescriptor>,
 }
 
 impl TerminalSignals {
@@ -121,6 +156,9 @@ impl TerminalSignals {
             .as_ref()
             .is_some_and(|n| n.seq == 0 || n.seq > self.rev || !n.valid())
         {
+            return false;
+        }
+        if self.resume.as_ref().is_some_and(|r| !r.valid()) {
             return false;
         }
         let mut buf = [0u8; MAX_ENCODED_SIGNALS];

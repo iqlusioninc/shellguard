@@ -21,19 +21,22 @@ use crate::{
     handshake::Validity,
     worker::{Reaper, Worker},
 };
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::num::NonZeroU16;
 use std::os::fd::AsRawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::unistd::{Uid, User};
 use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
-use shellguard_protocol::signals::{SignalParser, TerminalSignals};
+use shellguard_protocol::signals::{ResumeContext, SignalParser, TerminalSignals};
+use zeroize::Zeroizing;
 
 const DRAIN_BUDGET: Duration = Duration::from_millis(2);
 
@@ -69,6 +72,32 @@ enum ShellWorker {
     Split(crate::slot::Slot),
 }
 
+/// Exact, case-sensitive IDs fixed by local policy before login.
+pub(crate) type ResumePrograms = Arc<BTreeSet<String>>;
+
+/// One token per opted-in PTY, retained across attachment changes. Every
+/// descendant can inherit it, so a report identifies no executable or user.
+struct ResumeSession {
+    programs: ResumePrograms,
+    token: Zeroizing<String>,
+}
+
+impl ResumeSession {
+    fn provision(cmd: &mut Command, programs: &ResumePrograms) -> Result<Option<Self>> {
+        if programs.is_empty() {
+            cmd.env_remove("OSC7577_TOKEN");
+            return Ok(None);
+        }
+        let bytes = Zeroizing::new(shellguard_protocol::keys::random::<32>()?);
+        let token = Zeroizing::new(base16ct::lower::encode_string(&*bytes));
+        cmd.env("OSC7577_TOKEN", token.as_str());
+        Ok(Some(Self {
+            programs: programs.clone(),
+            token,
+        }))
+    }
+}
+
 /// Everything that stays with a shell while its viewer is away.
 ///
 /// A buffered read may end halfway through a control sequence. The reader
@@ -79,6 +108,7 @@ pub struct Terminal {
     reader: BufReader<File>,
     emulator: Emulator,
     signals: SignalParser,
+    resume: Option<ResumeSession>,
 }
 
 /// Both PTYs and pipe commands run as the same local account, in its
@@ -116,16 +146,23 @@ pub(crate) fn configure(cmd: &mut Command) -> Result<()> {
 impl Terminal {
     /// Prepare a master and an emulator with the same dimensions, then
     /// obtain launch confirmation from a local or preassigned worker.
-    pub fn spawn(cols: u16, rows: u16, reaper: &Reaper, grant: &Validity) -> Result<Self> {
+    pub fn spawn(
+        cols: u16,
+        rows: u16,
+        reaper: &Reaper,
+        grant: &Validity,
+        programs: &ResumePrograms,
+    ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if reaper.split() {
+            ensure!(programs.is_empty(), "resume hints unavailable in privsep");
             let (cols, rows) = dimensions(cols, rows)?;
             let emulator = Emulator::new(rows, cols)?;
             let slot = reaper.take_slot()?;
             let (master, slave) = slot.open_pty()?;
             Self::prepare(&master, cols, rows)?;
             let worker = ShellWorker::Split(slot.shell(slave, grant)?);
-            return Ok(Self::new(master, worker, emulator));
+            return Ok(Self::new(master, worker, emulator, None));
         }
 
         // In ordinary mode the local PTY worker inherits the account's
@@ -134,7 +171,7 @@ impl Terminal {
         let mut cmd = Worker::command()?;
         configure(&mut cmd)?;
         cmd.arg("--interactive").env("TERM", "xterm-256color");
-        Self::start(cols, rows, cmd, reaper, grant)
+        Self::start(cols, rows, cmd, reaper, grant, programs)
     }
 
     fn start(
@@ -143,6 +180,7 @@ impl Terminal {
         mut cmd: Command,
         reaper: &Reaper,
         grant: &Validity,
+        programs: &ResumePrograms,
     ) -> Result<Self> {
         let (cols, rows) = dimensions(cols, rows)?;
         let emulator = Emulator::new(rows, cols)?;
@@ -153,6 +191,8 @@ impl Terminal {
         let master = File::from(pair.master);
         Self::prepare(&master, cols, rows)?;
 
+        let resume = ResumeSession::provision(&mut cmd, programs)?;
+
         // PTY setup and account lookup can block. The worker rechecks
         // after re-exec, immediately before launching the shell.
         cmd.arg("--valid-after")
@@ -161,7 +201,7 @@ impl Terminal {
             .arg(grant.0.end.to_string());
         ensure!(grant.live(), "expired shell grant");
         let worker = ShellWorker::Local(Worker::start(cmd, pair.slave, reaper)?);
-        Ok(Self::new(master, worker, emulator))
+        Ok(Self::new(master, worker, emulator, resume))
     }
 
     /// Publish the initial size before the shell can query it. Only the
@@ -176,12 +216,18 @@ impl Terminal {
         Ok(())
     }
 
-    fn new(master: File, worker: ShellWorker, emulator: Emulator) -> Self {
+    fn new(
+        master: File,
+        worker: ShellWorker,
+        emulator: Emulator,
+        resume: Option<ResumeSession>,
+    ) -> Self {
         Self {
             worker,
             reader: BufReader::with_capacity(1024, master),
             emulator,
             signals: SignalParser::new(),
+            resume,
         }
     }
 
@@ -244,8 +290,14 @@ impl Terminal {
         // A process can finish with output waiting in the kernel. Delay
         // the final snapshot across as many read turns as that requires.
         let start = Instant::now();
+        // One wall-clock sample per drain. Without a Unix time only
+        // display signals are eligible.
+        let resume = self.resume.as_ref().and_then(|session| {
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+            Some((session, now.as_secs()))
+        });
         let drained = self.emulator.with(|parser| {
-            drain(parser, &mut self.signals, &mut self.reader, || {
+            drain(parser, &mut self.signals, resume, &mut self.reader, || {
                 start.elapsed() >= DRAIN_BUDGET
             })
         })??;
@@ -259,9 +311,20 @@ impl Terminal {
 fn drain(
     parser: &mut vt100::Parser,
     signals: &mut SignalParser,
+    resume: Option<(&ResumeSession, u64)>,
     reader: &mut impl BufRead,
     mut should_yield: impl FnMut() -> bool,
 ) -> io::Result<bool> {
+    let allow = |id: &str| resume.is_some_and(|(session, _)| session.programs.contains(id));
+    let context = resume.map(|(session, now)| {
+        (
+            now,
+            ResumeContext {
+                token: &session.token,
+                allow: &allow,
+            },
+        )
+    });
     loop {
         let bytes = match reader.fill_buf() {
             Ok([]) => return Ok(true),
@@ -275,7 +338,11 @@ fn drain(
         let len = bytes.len();
         for (index, byte) in bytes.iter().enumerate() {
             parser.process(std::slice::from_ref(byte));
-            signals.feed_byte(*byte);
+            if let Some((now, context)) = &context {
+                signals.feed_byte_with_resume(*byte, *now, context);
+            } else {
+                signals.feed_byte(*byte);
+            }
             if should_yield() {
                 // Leave the exact unread suffix buffered for the next turn.
                 reader.consume(index + 1);
@@ -332,6 +399,15 @@ fn render(screen: &vt100::Screen) -> Vec<u8> {
 
 #[cfg(test)]
 pub(crate) fn test_terminal(program: &str, args: &[&str]) -> Result<Terminal> {
+    test_terminal_with_programs(program, args, &ResumePrograms::default())
+}
+
+#[cfg(test)]
+fn test_terminal_with_programs(
+    program: &str,
+    args: &[&str],
+    programs: &ResumePrograms,
+) -> Result<Terminal> {
     let mut cmd = Worker::command()?;
     match args {
         ["-i"] => {
@@ -343,17 +419,36 @@ pub(crate) fn test_terminal(program: &str, args: &[&str]) -> Result<Terminal> {
     cmd.env("HOME", "/");
     cmd.env("SHELL", program);
     cmd.env("PATH", "/usr/bin:/bin");
-    Terminal::start(80, 24, cmd, &Reaper::default(), &Validity(0..u64::MAX))
+    Terminal::start(
+        80,
+        24,
+        cmd,
+        &Reaper::default(),
+        &Validity(0..u64::MAX),
+        programs,
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use shellguard_protocol::signals::osc7577_mac_hex;
+
+    fn demo_programs() -> ResumePrograms {
+        Arc::new(BTreeSet::from(["demo".into()]))
+    }
 
     #[test]
     fn pty_setup_cannot_outlive_the_shell_grant() -> Result<()> {
         let cmd = Worker::command()?;
-        let result = Terminal::start(80, 24, cmd, &Reaper::default(), &Validity(0..1));
+        let result = Terminal::start(
+            80,
+            24,
+            cmd,
+            &Reaper::default(),
+            &Validity(0..1),
+            &demo_programs(),
+        );
         assert!(matches!(result, Err(e) if e.to_string() == "expired shell grant"));
         Ok(())
     }
@@ -361,6 +456,7 @@ mod tests {
     #[test]
     fn failed_shell_launch_does_not_create_a_terminal() {
         assert!(test_terminal("/dev/null", &["-i"]).is_err());
+        assert!(test_terminal_with_programs("/dev/null", &["-i"], &demo_programs()).is_err());
     }
 
     #[test]
@@ -398,7 +494,7 @@ mod tests {
             let data = format!("{}{}\r\nz", "\r\n".repeat(usize::from(rows.get())), line);
             let mut reader = BufReader::with_capacity(3, data.as_bytes());
             let mut signals = SignalParser::new();
-            emulator.with(|parser| drain(parser, &mut signals, &mut reader, || false))??;
+            emulator.with(|parser| drain(parser, &mut signals, None, &mut reader, || false))??;
 
             // Replaying a misplaced glyph can wrap it again. Check both
             // grids so a correct-looking repaint cannot hide a lost cell.
@@ -436,11 +532,18 @@ mod tests {
         let mut reader = BufReader::with_capacity(7, data);
         let mut signals = SignalParser::new();
         for _ in data {
-            assert!(!drain(&mut actual, &mut signals, &mut reader, || true)?);
+            assert!(!drain(
+                &mut actual,
+                &mut signals,
+                None,
+                &mut reader,
+                || true
+            )?);
         }
         assert!(drain(
             &mut actual,
             &mut signals,
+            None,
             &mut reader,
             || unreachable!()
         )?);
@@ -538,12 +641,84 @@ mod tests {
     }
 
     #[test]
+    fn resume_hints_require_the_same_pty_and_exact_id_at_drain_time() -> Result<()> {
+        let mut cmd = Worker::command()?;
+        let session = ResumeSession::provision(&mut cmd, &demo_programs())?.unwrap();
+        let other = ResumeSession::provision(&mut cmd, &demo_programs())?.unwrap();
+        let mut parser = vt100::Parser::default();
+        let mut signals = SignalParser::new();
+        let mut report = |body: &str, signer: &ResumeSession, now| -> Result<u64> {
+            let mac = osc7577_mac_hex(body, &signer.token);
+            let bytes = format!("\x1b]7577;{body}:mac={mac}\x07");
+            let mut reader = BufReader::with_capacity(3, bytes.as_bytes());
+            while !drain(
+                &mut parser,
+                &mut signals,
+                Some((&session, now)),
+                &mut reader,
+                || true,
+            )? {}
+            Ok(signals.signals().rev)
+        };
+        let set = "time=100:seq=1:program=demo";
+        assert_eq!(report(set, &other, 100)?, 0);
+        assert_eq!(report(set, &session, 900)?, 0);
+        for value in [
+            "Demo",
+            "/tmp/untrusted/demo",
+            "demo:argv=evil",
+            "demo:cwd=tmp",
+        ] {
+            let body = format!("time=100:seq=1:program={value}");
+            assert_eq!(report(&body, &session, 100)?, 0);
+        }
+        assert_eq!(report(set, &session, 100)?, 1);
+        assert_eq!(report("time=100:seq=2:clear=1", &other, 100)?, 1);
+        assert_eq!(report("time=100:seq=2:clear=1", &session, 100)?, 2);
+        assert_eq!(report(set, &session, 100)?, 2);
+        assert!(signals.signals().resume.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn opted_in_shell_inherits_a_token_and_can_set_and_clear_a_hint() -> Result<()> {
+        let mut term = test_terminal_with_programs("/bin/sh", &["-i"], &demo_programs())?;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        for (seq, field) in [(1, "program=demo"), (2, "clear=1")] {
+            let body = format!("time={now}:seq={seq}:{field}");
+            let mac = osc7577_mac_hex(&body, &term.resume.as_ref().unwrap().token);
+            // The real shell must have a lowercase hex token. Keep its
+            // value out of the PTY, command arguments and test output.
+            let script = format!(
+                "case \"${{OSC7577_TOKEN}}\" in *[!a-f0-9]*) exit 1;; esac; \
+                 test \"${{#OSC7577_TOKEN}}\" = 64 && printf '\\033]7577;{body}:mac={mac}\\007'\r"
+            );
+            assert_eq!(term.input(script.as_bytes())?, script.len());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while term.signals().rev < seq {
+                ensure!(
+                    Instant::now() < deadline && !term.exited()?,
+                    "missing PTY hint"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let hint = term.signals().resume.as_ref();
+            assert_eq!(
+                hint.map(|r| (r.seq, r.program.as_str())),
+                (seq == 1).then_some((1, "demo"))
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn pty_metadata_is_display_only() -> Result<()> {
         use shellguard_protocol::signals::{BlockedKind, ProgramState};
 
         let mut term = test_terminal("/bin/sh", &[])?;
-        let script =
-            b"printf '\\033]7501;state=blocked:kind=permission:app=demo:msg=QXBwcm92ZT8=\\007'; \
+        assert!(term.resume.is_none());
+        let script = b"test -z \"${OSC7577_TOKEN+x}\" || exit 1; \
+              printf '\\033]7501;state=blocked:kind=permission:app=demo:msg=QXBwcm92ZT8=\\007'; \
                        printf '\\033]7577;pid=99:time=100:argv=ZGVtbw==\\007'; \
                        printf '\\033]7577;clear=1\\007'; \
                        exit 0\r";

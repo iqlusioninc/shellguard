@@ -26,7 +26,7 @@ use crate::{
     handover::{Active, Handover},
     handshake::{Admission, Handshake, LoginDelivery, OwnerGrant, OwnerRequest, Validity},
     reply::{ReplyPath, ServerLink},
-    terminal::Terminal,
+    terminal::{ResumePrograms, Terminal},
     worker::Reaper,
 };
 use anyhow::Result;
@@ -127,6 +127,7 @@ pub(crate) struct Sessions {
     detached: Option<DetachReceipt>,
     closed: Option<CloseReceipt>,
     reaper: Reaper,
+    resume_programs: ResumePrograms,
     // Pre-enrollment applies before the first job, including a signed List.
     subject: Option<Owner>,
 }
@@ -160,6 +161,13 @@ struct DetachReceipt {
 }
 
 impl Sessions {
+    pub(crate) fn ordinary(programs: Vec<String>) -> Self {
+        Self {
+            resume_programs: Arc::new(programs.into_iter().collect()),
+            ..Self::default()
+        }
+    }
+
     fn empty(&self) -> bool {
         self.shells.is_empty() && self.job.is_none()
     }
@@ -435,7 +443,13 @@ impl Sessions {
             }
             Decision::Start(number, name) => {
                 // Failure to allocate a PTY must leave other jobs intact.
-                let terminal = match Terminal::spawn(cols, rows, &self.reaper, &validity) {
+                let terminal = match Terminal::spawn(
+                    cols,
+                    rows,
+                    &self.reaper,
+                    &validity,
+                    &self.resume_programs,
+                ) {
                     Ok(terminal) => terminal,
                     Err(error) => {
                         eprintln!("start session {number}: {error}");
@@ -963,6 +977,7 @@ mod tests {
             detached: None,
             closed: None,
             reaper: Reaper::default(),
+            resume_programs: ResumePrograms::default(),
             subject: None,
         })
     }

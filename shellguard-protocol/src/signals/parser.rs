@@ -1,6 +1,6 @@
 use super::{
     BlockedKind, MAX_APP, MAX_ID, MAX_TEXT, Notification, NotificationSource, ProgramState,
-    ProgramStatus, TerminalSignals,
+    ProgramStatus, ResumeContext, TerminalSignals, resume,
 };
 use alloc::{
     string::{String, ToString},
@@ -26,12 +26,13 @@ struct KittyPending {
     body: String,
 }
 
-/// One streaming parser per PTY. The latest display hints survive viewer changes.
+/// One streaming parser per PTY. The latest hints survive viewer changes.
 pub struct SignalParser {
     state: ParserState,
     buf: Vec<u8>,
     signals: TerminalSignals,
     notif_seq: u64,
+    resume_order: resume::Ordering,
     kitty: KittyPending,
 }
 
@@ -48,6 +49,7 @@ impl SignalParser {
             buf: Vec::with_capacity(256),
             signals: TerminalSignals::default(),
             notif_seq: 0,
+            resume_order: resume::Ordering::default(),
             kitty: KittyPending::default(),
         }
     }
@@ -67,6 +69,16 @@ impl SignalParser {
 
     /// Feed one byte in O(1) time (bounded by `MAX_OSC_BYTES`).
     pub fn feed_byte(&mut self, b: u8) -> bool {
+        self.process(b, None)
+    }
+
+    /// Feed bytes from an opted-in PTY. Use the same policy and token on
+    /// every call. Time is sampled in Unix seconds by the host.
+    pub fn feed_byte_with_resume(&mut self, b: u8, now_unix: u64, ctx: &ResumeContext<'_>) -> bool {
+        self.process(b, Some((now_unix, ctx)))
+    }
+
+    fn process(&mut self, b: u8, resume: Option<(u64, &ResumeContext<'_>)>) -> bool {
         match self.state {
             ParserState::Ground => {
                 if b == 0x1b {
@@ -88,7 +100,7 @@ impl SignalParser {
             ParserState::Osc => {
                 if b == 0x07 {
                     self.state = ParserState::Ground;
-                    return self.finish_osc();
+                    return self.finish_osc(resume);
                 } else if b == 0x1b {
                     self.state = ParserState::OscEsc;
                 } else if self.buf.len() < MAX_OSC_BYTES {
@@ -102,7 +114,7 @@ impl SignalParser {
             ParserState::OscEsc => {
                 if b == b'\\' {
                     self.state = ParserState::Ground;
-                    return self.finish_osc();
+                    return self.finish_osc(resume);
                 } else if b == b']' {
                     self.buf.clear();
                     self.state = ParserState::Osc;
@@ -153,7 +165,7 @@ impl SignalParser {
         true
     }
 
-    fn finish_osc(&mut self) -> bool {
+    fn finish_osc(&mut self, resume: Option<(u64, &ResumeContext<'_>)>) -> bool {
         let raw = core::mem::take(&mut self.buf);
         let Ok(text) = core::str::from_utf8(&raw) else {
             return false;
@@ -167,6 +179,19 @@ impl SignalParser {
             "777" => self.handle_osc777(payload),
             "133" => self.handle_osc133(payload),
             "7501" => self.handle_osc7501(payload),
+            "7577" => {
+                let Some((now, ctx)) = resume else {
+                    return false;
+                };
+                if !self
+                    .resume_order
+                    .accept(payload, now, ctx, &mut self.signals.resume)
+                {
+                    return false;
+                }
+                self.bump_rev();
+                true
+            }
             _ => false,
         }
     }
@@ -560,11 +585,22 @@ mod tests {
     }
 
     #[test]
-    fn maximum_status_and_notification_fit_together_even_after_counter_growth() {
+    fn maximum_status_notification_and_resume_fit_even_after_counter_growth() {
         use crate::{MAX_PAYLOAD, Msg, Scope, parse, signals::MAX_ENCODED_SIGNALS};
 
         let mut p = SignalParser::new();
-        p.signals.rev = u64::MAX - 2;
+        p.signals.rev = u64::MAX - 3;
+        let token = "a".repeat(64);
+        let ctx = ResumeContext {
+            token: &token,
+            allow: &|_| true,
+        };
+        let body = format!("time={0}:seq={0}:program={1}", u64::MAX, "A".repeat(MAX_ID));
+        let tag = resume::osc7577_mac_hex(&body, &token);
+        for b in format!("\x1b]7577;{body}:mac={tag}\x07").bytes() {
+            p.feed_byte_with_resume(b, u64::MAX, &ctx);
+        }
+        assert!(p.signals().resume.is_some());
         p.notif_seq = u64::MAX - 2;
         let text = b64(&"x".repeat(MAX_TEXT));
         let full = format!(
@@ -597,7 +633,7 @@ mod tests {
             let mut buf = [0; MAX_ENCODED_SIGNALS];
             let len = postcard::to_slice(signals, &mut buf).unwrap().len();
             if blocked {
-                assert_eq!(len, 796);
+                assert_eq!(len, 882);
             }
             let mut wire = [0; MAX_PAYLOAD];
             let encoded = Msg::Signals(scope, signals.clone())

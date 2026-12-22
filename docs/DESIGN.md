@@ -894,13 +894,17 @@ platform guarantees as separate work.
   Contain parser and PTY failures to the affected session. Treat remote terminal
   content as data on the client. Prefer a bounded, typed screen format and a
   local renderer that emits a small set of terminal controls.
-- Treat [terminal signals](PROTOCOL.md#terminal-signals) as untrusted display
-  hints. Any PTY writer can forge an app name, progress or permission prompt.
-  A token in the shell environment would also be readable by descendants.
-  Neither PTY output nor a claimed PID can authorize an action. Keep OSC
-  7577 disabled. A future program restart would need separate authorization
-  and local policy mapping an opaque identifier to a fixed executable,
-  permitted arguments and a working directory.
+- Treat [terminal signals](PROTOCOL.md#terminal-signals) as untrusted.
+  Any PTY writer can forge an app name, progress or permission prompt.
+  Opt-in OSC 7577 uses a per-PTY token to filter output from sources that
+  lack the token. Descendants can inherit it and forge, clear or suppress
+  hints. A valid report establishes neither a process identity nor the
+  foreground job. A closing PTY may lose the last clear. Discard cached
+  hints when the attachment ends. Never infer that a job needs restarting.
+- Keep restart authority separate from the PTY. A future launcher must
+  require independent approval, resolve the exact profile ID under trusted
+  policy and supply its own fixed executable, arguments and working
+  directory. Never feed a command to an existing shell on reconnect.
 - Keep peer and CA pins in trusted storage. Verify ownership, permissions,
   and file type when reading trust material. Keep keys and trust configuration
   outside the login account's reach when using privilege separation. Load
