@@ -60,6 +60,7 @@
 //!
 //! [spec]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#signed-message
 
+use crate::VERIFY_INTERVAL;
 use crate::jobs::{ObserveGapReceipt, StatusReceipt};
 use alloc::vec::Vec;
 use core::{ops::Range, time::Duration};
@@ -71,7 +72,6 @@ use shellguard_protocol::{
 };
 
 const LOGIN: Duration = Duration::from_secs(15);
-const VERIFY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Read both clocks for each transition. Missing Unix time fails certificate checks.
 #[derive(Clone, Copy)]
@@ -295,6 +295,19 @@ impl<B: Copy + Eq> Login<B> {
         binding: B,
         (packet, msg): (&[u8], Msg<'_>),
     ) -> Option<Action<B>> {
+        self.receive_with_capacity(now, binding, (packet, msg), true)
+    }
+
+    /// Like [Self::receive], sharing a verifier with other peers. If the
+    /// listener is at capacity, allow exact retries and challenge traffic
+    /// but leave pending proofs untouched until the client retransmits.
+    pub fn receive_with_capacity(
+        &mut self,
+        now: Time,
+        binding: B,
+        (packet, msg): (&[u8], Msg<'_>),
+        available: bool,
+    ) -> Option<Action<B>> {
         if !(1..=MAX_PAYLOAD).contains(&packet.len()) {
             return None;
         }
@@ -353,6 +366,9 @@ impl<B: Copy + Eq> Login<B> {
             return (now.elapsed >= self.next_check).then_some(Action::Challenge(offer));
         }
 
+        if !available {
+            return None;
+        }
         // A delayed packet from an earlier handshake must not set even
         // one bit in the current assembly.
         let c = self.pending.as_mut()?;
@@ -539,6 +555,52 @@ mod tests {
             receive(&mut state, NOW, 1, first(ATTEMPT)),
             Some(Action::Retry(ATTEMPT, WELCOME))
         ));
+    }
+
+    #[test]
+    fn peers_share_capacity_but_keep_independent_assemblies_and_receipts() {
+        let mut a = challenge();
+        let mut b = Login::default();
+        // Even a colliding attempt ID must not mix the two signed proofs.
+        let Some(Action::Challenge(offer)) = receive(&mut b, NOW, 2, hello()) else {
+            panic!("expected second challenge");
+        };
+        b.issued(offer, [9; 32], NOW.elapsed);
+        for (state, path) in [(&mut a, 1), (&mut b, 2)] {
+            let first = Msg::ProofPart(ATTEMPT, 1051, 0, &[path; 1024]);
+            assert!(matches!(
+                receive(state, NOW, path, first),
+                Some(Action::Send(Msg::ProofAck(ATTEMPT, 1)))
+            ));
+        }
+        let last = Msg::ProofPart(ATTEMPT, 1051, 1, &[8; 27]);
+        let mut wire = [0; MAX_PAYLOAD];
+        let packet = last.encode(&mut wire).unwrap();
+        let deliver = |state: &mut Login<u8>, path, now, available| {
+            state.receive_with_capacity(now, path, (packet, parse(packet).unwrap()), available)
+        };
+        let Some(Action::Verify(proof)) = deliver(&mut a, 1, NOW, true) else {
+            panic!("expected first proof");
+        };
+        assert_eq!(proof.bytes[..1024], [1; 1024]);
+        assert!(deliver(&mut b, 2, NOW, false).is_none());
+        let decision = a.finish(NOW.elapsed).unwrap();
+        a.record(NOW, decision, WELCOME, Some(10..20));
+
+        let later = Time {
+            elapsed: VERIFY_INTERVAL,
+            ..NOW
+        };
+        let Some(Action::Verify(proof)) = deliver(&mut b, 2, later, true) else {
+            panic!("expected intact second proof");
+        };
+        assert_eq!(proof.bytes[..1024], [2; 1024]);
+        assert_eq!(proof.nonce, [9; 32]);
+        assert!(matches!(
+            deliver(&mut a, 1, later, false),
+            Some(Action::Retry(ATTEMPT, WELCOME))
+        ));
+        assert!(deliver(&mut a, 2, later, false).is_none());
     }
 
     #[test]

@@ -108,12 +108,18 @@ describes how the daemon provisions and supervises workers.
 
 ## Prototype trust model
 
-One `sgd` instance pairs one pinned WireGuard client with one preselected,
+One `sgd` instance pairs pinned WireGuard clients with one preselected,
 unprivileged Unix account. It listens on loopback by default. Use disposable
 keys and an isolated account for the prototype. The UDP address routes traffic.
 WireGuard authenticates the configured peer key. SSH certificate and signature
 verification establish the signing identity and the request it approved.
 The server decides whether that identity may perform the request.
+
+Ordinary listeners accept up to 16 devices. All pins admit the same
+combinations of issuer, subject, and operation under the account policy.
+There is no discovery-only device role. A separate pin keeps another
+client's handshake from redirecting a live viewer's transport, but grants
+no additional user rights. Privsep retains its one-device enrollment rule.
 
 In the default mode, `sgd` and its jobs share a Unix identity. The shell receives the
 account's file access, groups, process access, and any ambient authority.
@@ -186,6 +192,9 @@ received after the local sending keys have changed.
 A return address and static peer key cannot identify the handshake
 that carried a delayed request. In `sgd`, `ServerLink::recv` returns a
 `ReplyPath` with the packet.
+The path carries the authenticated device slot and handshake hash.
+Each slot owns its login and handover challenges, proof assembly, and
+login and move receipts. A rekey keeps the slot but changes the hash.
 Handlers have no unbound send method. Preserve the path through deferred
 verification, retries, and teardown, and check the actual sending batch
 for every chunk. A mismatch suppresses that response without changing the
@@ -275,15 +284,18 @@ Every session request and response carries `Scope { id, epoch }`. Both
 endpoints also check the actual authenticated receiving batch. The client
 uses `Msg::send_on` and the listener uses `ReplyPath` for every scoped
 send. Preflight alone cannot authorize a later packet. In `iq-sanstun`
-0.2.0, `begin_encapsulate` updates send timers even during preflight.
-It reserves no counter until the batch finishes. A read-only binding
-query would avoid that bookkeeping side effect.
+0.2.1, `begin_encapsulate` updates send timers even during preflight.
+The listener looks up the slot in a bounded history of authenticated
+receive bindings before opening a batch on that tunnel alone. A miss
+on a multi-peer listener suppresses the send without probing any tunnel.
+A preflight reserves no counter. A read-only binding query would avoid
+that bookkeeping side effect.
 
 The client allows 30 seconds for the whole recovery. Losing B before
 confirmation can be recovered on C. A further ambiguous move or timeout
 stops the client. Use a fresh signed list and resume. Never send old input
-to a new attachment. Concurrent paired connections can still disrupt
-routing or displace an outstanding challenge. V0.1 has no negotiation
+to a new attachment. Clients sharing a device key can still disrupt routing
+or displace each other's pending challenges. V0.1 has no negotiation
 or fallback.
 
 ### Job retention and live access
@@ -374,12 +386,10 @@ Owner and observer handovers share the verifier slot while keeping
 independent move-ACK receipts so both survive a lost confirmation on
 the same handshake.
 
-The owner, optional status reader and optional output observer share one
-trusted paired device. One observer can follow a command while the owner
-collects output. A second client can disrupt service by displacing the
-transport path. There is no isolation from a client that can use the
-owner's key or read the owner's process. Supporting separate devices or
-additional observers requires independent peer and attachment routing.
+The signing identities can use distinct paired devices. Clients
+sharing one device key can displace each other's transport path. There
+is no isolation from a client that can use the owner's key or read the
+owner's process.
 
 Inspection neither attaches nor refreshes the job. Attach, Recover and
 Observe issue fresh attachment secrets. Rekey moves an existing attachment
@@ -564,9 +574,12 @@ remain outside this guarantee.
 
 ### Resource and failure boundaries
 
-- Login proofs are limited to 32 KiB. Handover proofs are at most 121
-  bytes. Each path has its own worker slot and at least 100 ms between
-  starts. A move receipt holds one proof and no key or assembly buffer.
+- A device can buffer one login proof of at most 32 KiB (512 KiB
+  across 16 devices). Handover proofs are at most 121 bytes. All devices
+  share one login worker and one handover worker. Each allows at most
+  one verification at a time with at least 100 ms between starts.
+  This bounds work but cannot guarantee fairness under load.
+  A move receipt holds one proof and no key or assembly buffer.
   The listener applies a completed grant. The verifier cannot allocate a PTY.
 - The server checks its 2 ms drain budget after each byte, retaining unread
   bytes in a per-PTY buffer. A single terminal operation can exceed the budget.
@@ -709,7 +722,8 @@ a shortest failing trace. It stops with an error if the state budget is
 exhausted. [Directed tests](../sgd/examples/authorization/tests.rs) also cover
 longer traces, expiry boundaries, read-only access and the second rekey.
 Recovery assumes a stable channel and timely delivery before expiry. A
-competing device can still disrupt traffic or displace a pending challenge.
+competing client using the same pin can still disrupt traffic or displace
+a pending challenge.
 
 Keys and proofs are symbolic. The checker assumes authenticated batches,
 fresh challenges and honest enforcement. It models whole input records and
@@ -922,6 +936,12 @@ platform guarantees as separate work.
   trust changes atomically and log identity, operation, and policy decisions
   with stable identifiers. Keep secrets, input, and screen contents out of
   authorization logs.
+- On multi-peer `sgd` listeners (`--extra-peer`), keep one independent
+  `sanstun::Tunnel` and learned endpoint per pinned peer static public key.
+  Route replies strictly by matching the outbound batch's handshake hash,
+  never by UDP address alone. Refuse unconstrained sends when more than one
+  peer is configured, and never let a second peer's handshake disturb an
+  active attachment's binding or endpoint.
 
 ## Future work on privilege separation
 

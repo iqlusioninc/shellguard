@@ -848,8 +848,8 @@ pub fn serve(
     user: &str,
     mut sessions: Sessions,
 ) -> Result<()> {
-    let mut handshake = Handshake::default();
-    let mut moves = Handover::default();
+    let mut handshake = Handshake::new(&link);
+    let mut moves = Handover::new(&link);
     let mut started = false;
     let decode = if sessions.jobs.is_some() {
         shellguard_protocol::parse_jobs

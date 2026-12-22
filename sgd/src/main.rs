@@ -8,7 +8,7 @@
 //!
 //! # Follow the first keystroke
 //!
-//! 1. [Startup](fn@main) selects one Unix account, a paired device, and a
+//! 1. [Startup](fn@main) selects one Unix account, paired devices, and a
 //!    trusted user CA. In [the event loop](server::serve), a successful
 //!    ping demonstrates a working transport. Opening a shell takes a
 //!    [separate, signed request](handshake).
@@ -49,6 +49,7 @@ mod server;
 #[cfg(target_os = "linux")]
 mod slot;
 mod terminal;
+mod verifier;
 mod worker;
 
 use std::{
@@ -102,6 +103,10 @@ struct Cli {
     /// Bounded FIFO retention per output stream for the observer (960..=1048576).
     #[arg(long, requires = "output_observer", default_value_t = 65536, value_parser = clap::value_parser!(u32).range(960..=1_048_576))]
     observe_bytes: u32,
+    /// Additional pinned peer WireGuard public key files (up to 15 extra peers).
+    /// All devices share the same account and login policy. Unavailable with privsep.
+    #[arg(long = "extra-peer", value_name = "PATH")]
+    extra_peer: Vec<PathBuf>,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
     #[arg(long, default_value = "127.0.0.1:51821")]
     listen: SocketAddr,
@@ -311,6 +316,21 @@ impl Cli {
             observer,
         })
     }
+
+    fn validate_extra_peer(&self) -> Result<()> {
+        if !self.extra_peer.is_empty() {
+            ensure!(
+                self.command.is_none(),
+                "--extra-peer requires an ordinary listener"
+            );
+            ensure!(
+                self.extra_peer.len() < shellguard_protocol::MAX_PEERS,
+                "too many --extra-peer entries (max {})",
+                shellguard_protocol::MAX_PEERS - 1
+            );
+        }
+        Ok(())
+    }
 }
 
 /// Establish the process role before opening the listener's key files.
@@ -321,6 +341,7 @@ impl Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let policy = cli.job_policy()?;
+    cli.validate_extra_peer()?;
 
     // Apply the local execution policy even when a helper was invoked
     // directly. In privsep the listener and monitor keep their restriction
@@ -430,13 +451,22 @@ fn main() -> Result<()> {
     let authority = Authority::load(&cli.user_ca.unwrap_or_else(|| dir.join("user_ca.pub")))?;
     let socket = UdpSocket::bind(cli.listen).with_context(|| format!("bind {}", cli.listen))?;
     let bound = socket.local_addr()?;
-    let link = Link::new_with_protocol(
-        socket,
-        None,
-        keys::secret(&dir)?,
-        keys::peer(&dir)?,
-        protocol,
-    )?;
+    let secret = keys::secret(&dir)?;
+    let mut peers = vec![keys::peer(&dir)?];
+    for path in &cli.extra_peer {
+        let key = keys::peer_file(path)?;
+        ensure!(
+            !peers.contains(&key),
+            "duplicate peer key in {}",
+            path.display()
+        );
+        peers.push(key);
+    }
+    let link = if peers.len() == 1 {
+        Link::new_with_protocol(socket, None, secret, peers[0], protocol)?
+    } else {
+        Link::new_server_with_peers(socket, secret, &peers, protocol)?
+    };
 
     #[cfg(target_os = "linux")]
     eprintln!(
@@ -462,6 +492,25 @@ fn handshake_selection() {
     );
     #[cfg(not(feature = "ml-kem"))]
     assert!(hybrid.is_err());
+}
+
+#[test]
+fn extra_peer_is_repeatable() {
+    let cli = Cli::try_parse_from([
+        "sgd",
+        "--extra-peer",
+        "/etc/shellguard/peer-b.pub",
+        "--extra-peer",
+        "/etc/shellguard/peer-c.pub",
+    ])
+    .unwrap();
+    assert_eq!(
+        cli.extra_peer,
+        vec![
+            PathBuf::from("/etc/shellguard/peer-b.pub"),
+            PathBuf::from("/etc/shellguard/peer-c.pub"),
+        ]
+    );
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -651,5 +700,63 @@ mod tests {
                 .unwrap()
                 .no_new_privs
         );
+    }
+
+    #[test]
+    fn extra_peer_rejected_on_privsep_and_helpers() {
+        let subject = Owner::Sha256([1; 32]).to_string();
+
+        // Permitted on ordinary listener
+        let ordinary = Cli::try_parse_from(["sgd", "--extra-peer", "/etc/sg/b.pub"]).unwrap();
+        assert!(ordinary.validate_extra_peer().is_ok());
+
+        // Privsep enrollment authorizes a single device.
+        let privsep = Cli::try_parse_from([
+            "sgd",
+            "--extra-peer",
+            "/etc/sg/b.pub",
+            "privsep",
+            "--login",
+            "alice",
+            "--subject",
+            &subject,
+            "--tty-gid",
+            "42",
+            "--monitor",
+            "watcher",
+        ])
+        .unwrap();
+        assert!(privsep.validate_extra_peer().is_err());
+
+        // Rejected on all non-listener subcommands
+        let helpers: &[&[&str]] = &[
+            &["init"],
+            &["slot-worker", "--listener", "guard", "--tty-gid", "42"],
+            &["slot-monitor", "--listener", "guard", "--max-seconds", "60"],
+            &[
+                "pty-worker",
+                "--interactive",
+                "--valid-after",
+                "1",
+                "--valid-before",
+                "2",
+            ],
+            &["pipe-worker"],
+            &["pipe-exec"],
+        ];
+        for sub in helpers {
+            let cli = Cli::try_parse_from(
+                ["sgd", "--extra-peer", "/etc/sg/b.pub"]
+                    .into_iter()
+                    .chain(sub.iter().copied()),
+            )
+            .unwrap();
+            let err = cli.validate_extra_peer().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("--extra-peer requires an ordinary listener"),
+                "unexpected error for {sub:?}: {err}"
+            );
+        }
     }
 }

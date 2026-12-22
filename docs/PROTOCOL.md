@@ -47,8 +47,8 @@ a monotonic clock. Certificate times use Unix seconds.
 The client initiates a [WireGuard](https://www.wireguard.com/protocol/)
 handshake over UDP, by default to port 51821. Each endpoint pins the
 other's static public key. The reference implementation configures no
-preshared key. A server pairs one client device with one local account.
-The device can probe the server. Every job operation also requires user
+preshared key. A server pairs one or more client devices with one local account.
+Each device can probe the server. Every job operation also requires user
 authorization.
 
 Each application datagram occupies one inner IPv6 packet. The first four
@@ -77,6 +77,26 @@ state changes in that case. A new handshake can use the same static keys
 and address while having a different binding. An implementation that knows
 only the latest handshake cannot determine which binding carried a delayed
 packet.
+
+### Multi-peer listeners
+
+An ordinary `sgd` listener may accept up to `MAX_PEERS` (16) distinct pinned peer
+static public keys on one `sanstun::Interface` and UDP socket via repeatable
+`--extra-peer <PATH>` flags. Each peer owns an independent `Tunnel` and
+learned endpoint. Initiations route strictly by `peer_static_public()` and
+responses, cookies, and transport data route strictly by `tunnel_id()`.
+Outbound replies with `expected = Some(binding)` encrypt and emit solely on
+the matching peer slot's tunnel and endpoint. Unconstrained sends
+(`expected = None`) are refused when more than one peer is configured.
+
+The authenticated device slot is local to the listener and stable across
+roaming and rekey. Keep login and handover challenges, proof assemblies,
+and their receipts separate by slot. Each exchange still requires its
+exact binding and attempt. Route lookups MUST NOT start batches on unrelated tunnels.
+Check the actual outgoing batch even after a successful lookup. All slots
+share a single login verifier and a single handover verifier, each with at
+least 100 ms between starts. Neither a slot nor its UDP address grants
+access to an attachment.
 
 ## Wire format
 
@@ -169,7 +189,7 @@ time. A repeat of the same pending attempt MUST match the binding,
 dimensions, and request to receive the same nonce. Retries leave the
 original deadline and any assembled proof bytes intact. The server allows
 15 seconds from challenge issue through verification. A different attempt
-can displace a pending challenge.
+can displace a pending challenge only on the same device slot.
 
 ### Signed message
 
@@ -311,8 +331,8 @@ the same attempt, same binding, and byte-for-byte identical application
 datagram that completed the proof. For fragmented proofs only the part
 that filled the last gap matches, regardless of its index. The server
 compares the original datagram bytes and keeps the unconfirmed welcome
-separate from its latest other decision. It MUST NOT repeat the operation
-or generate a different key on retry.
+separate from its latest other decision for that device. It MUST NOT
+repeat the operation or generate a different key on retry.
 
 To repeat a welcome, the original attachment MUST still be live,
 unconfirmed, and at epoch zero on that binding with the same ID and slot.
@@ -366,7 +386,8 @@ own transport to the pinned server.
 1. Send `MoveHello` with a fresh attempt ID on `T`. The server returns
    `MoveChallenge` on `T` with a fresh 32-byte nonce, even if there is no
    active job. A repeated pending attempt on the same target gets the same
-   nonce and deadline. The challenge reveals no predecessor state.
+   nonce and deadline. Another device cannot replace this offer. The
+   challenge reveals no predecessor state.
 2. The client sends one `MovePart` on `T` with index zero and `total`
    equal to the full proof length. Retry identical proof bytes if needed.
 3. The server verifies the proof, commits one change of binding and epoch,
@@ -1111,9 +1132,9 @@ the requested `JobRef` and exactly one of the following single-byte tags.
 | 4 | `Retired` | Job record remains after work and results became unavailable. |
 
 Keep one separate, bounded [receipt](#lost-login-replies) for the latest
-reader decision. A retry can repeat that snapshot only while the original
-grant and certificate remain live. Revocation is permanent for this
-listener. It has no effect on execution or on owner access.
+reader decision per device. A retry can repeat that snapshot only while the
+original grant and certificate remain live. Revocation is permanent for
+this listener. It has no effect on execution or on owner access.
 
 ### Staging and dispatch
 

@@ -21,7 +21,7 @@ or [browse the documentation by topic](docs/README.md).
 
 ## Before you try it
 
-ShellGuard pairs one WireGuard peer with one unprivileged Unix account.
+By default, ShellGuard pairs one WireGuard peer with one unprivileged Unix account.
 **Only use disposable keys, a dedicated test CA, and an isolated test account.**
 By default the shell shares the daemon's UID and can read its keys. Certificate
 expiry ends live access. The job can survive for a fresh login. The default
@@ -259,8 +259,16 @@ Prefer `init` or `genkey --output` for key files. Redirection opens or
 truncates a file before `sg` runs. The client refuses to print private keys
 to a terminal or a regular file with group or other permissions.
 
-When loading `private.key`, `peer.pub`, and the CA pin, both the file and
-the directories traversed must belong to root or the effective user.
+An ordinary listener can pair up to 15 additional devices. Repeat
+`sgd --extra-peer PATH` once per additional WireGuard public key file.
+Each device needs a distinct key. All devices share the **same account,
+CA, and user authorization policy**. A device used for discovery can also
+request any other operation with the appropriate user credentials. Only
+enroll devices trusted for that policy. Linux `sgd privsep` rejects
+`--extra-peer` and retains its single device pin.
+
+For `private.key`, `peer.pub`, additional pins, and the CA pin, the file
+and all directories traversed must belong to root or the effective user.
 They must have no group or other write bits. A root-owned sticky directory
 such as `/tmp` can occur above the containing directory. Use regular files,
 physical paths without symlinks or `..`, and owner-only private keys.
@@ -478,11 +486,11 @@ Remove `--status-reader` and `--status-seconds` before restarting to
 prevent a grant on a future job. Keep `--job-owner` or `privsep --subject`
 to preserve the owner pin.
 
-This experiment uses separate SSH keys on **one trusted paired device**.
-Use them in sequence. Do not copy the device private key to another user
-or put the owner's credentials in the reader's reach. A second client
-can disrupt transport to an active driver. Status access does not grant access
-to output. The listener still uses a single paired transport peer.
+Use separate SSH keys. Keep the owner's credentials out of the reader's
+reach. On a single paired device, use the clients in sequence because they
+can displace each other's transport. For separate devices, use distinct
+device pins and remember that both devices share the listener's login policy.
+Status access does not grant access to output.
 
 ### Grant output observation
 
@@ -574,8 +582,8 @@ See the [security limits](docs/DESIGN.md#one-operation-per-listener) and
 
 ## Detach, resume, and expiry
 
-An ordinary listener keeps up to four shells for its Unix account and
-paired peer. A privsep listener can retain just one.
+An ordinary listener keeps up to four shells across all paired devices for
+its Unix account. A privsep listener can retain just one.
 The client prints a shell number on each login. Press Ctrl-] by itself to
 detach when input is acknowledged. The client retries a lost detach receipt.
 If detach is unconfirmed, run `sg sessions HOST` to check whether the job

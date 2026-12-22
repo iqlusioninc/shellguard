@@ -208,6 +208,13 @@ pub fn peer(dir: &Path) -> Result<[u8; 32]> {
     Ok(*read_peer(dir)?)
 }
 
+/// Load a pinned remote device public key from an explicit file path,
+/// applying the same symlink, ownership, permission, and length checks
+/// as [`peer`].
+pub fn peer_file(path: &Path) -> Result<[u8; 32]> {
+    Ok(*decode(Handle::open(path).context("open peer pin file")?)?)
+}
+
 fn public(key: Secret) -> String {
     Base64::encode_string(PublicKey::from(&StaticSecret::from(key)).as_bytes())
 }
