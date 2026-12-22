@@ -1,0 +1,9 @@
+; One authenticated, well-formed OSC 7577 report on an opted-in PTY.
+; flag:0 = clear, flag:1 = exact profile ID enrolled
+; word:0 = report time, word:1 = current Unix second, word:2 = previous time
+; word:3 = previous sequence, word:4 = report sequence
+; Both actions share one history. Age 60 is still fresh.
+(and (or flag:0 flag:1)
+  (and (lt const:0 word:0)
+    (and (within word:0 const:61 word:1)
+      (and (le word:2 word:0) (lt word:3 word:4)))))

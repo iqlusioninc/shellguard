@@ -37,7 +37,10 @@ fn valid_token(input: &str) -> bool {
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn positive(input: &str) -> Option<u64> {
+fn decimal(input: &str) -> Option<u64> {
+    if input == "0" {
+        return Some(0);
+    }
     if !matches!(input.as_bytes().first(), Some(b'1'..=b'9')) {
         return None;
     }
@@ -78,47 +81,66 @@ impl Ordering {
         let Some(time) = fields
             .next()
             .and_then(|f| f.strip_prefix("time="))
-            .and_then(positive)
+            .and_then(decimal)
         else {
             return false;
         };
         let Some(seq) = fields
             .next()
             .and_then(|f| f.strip_prefix("seq="))
-            .and_then(positive)
+            .and_then(decimal)
         else {
             return false;
         };
-        if time > now || now - time > MAX_AGE || time < self.time || seq <= self.seq {
-            return false;
-        }
         let Some(action) = fields.next() else {
             return false;
         };
         if fields.next().is_some() {
             return false;
         }
-        let next = if action == "clear=1" {
+        let program = if action == "clear=1" {
             None
-        } else if let Some(program) = action.strip_prefix("program=")
-            && valid_program_id(program)
-            && (ctx.allow)(program)
+        } else if let Some(id) = action.strip_prefix("program=")
+            && valid_program_id(id)
         {
-            Some(ResumeDescriptor {
-                program: program.into(),
-                time,
-                seq,
-            })
+            Some(id)
         } else {
             return false;
         };
-        // Commit only after every check, even when clearing an empty slot.
-        self.time = time;
-        self.seq = seq;
-        *current = next;
+        if !self.advance(now, time, seq, program, ctx.allow) {
+            return false;
+        }
+        *current = program.map(|id| ResumeDescriptor {
+            program: id.into(),
+            time,
+            seq,
+        });
+        true
+    }
+
+    /// Only a verified report reaches this step. An explicit clear has no
+    /// profile to enroll, but it must advance the same history as a set.
+    fn advance(
+        &mut self,
+        now: u64,
+        time: u64,
+        seq: u64,
+        program: Option<&str>,
+        allow: &dyn Fn(&str) -> bool,
+    ) -> bool {
+        if time == 0 || time > now || now - time > MAX_AGE || time < self.time || seq <= self.seq {
+            return false;
+        }
+        if program.is_some_and(|id| !allow(id)) {
+            return false;
+        }
+        *self = Self { time, seq };
         true
     }
 }
+
+#[cfg(kani)]
+mod proofs;
 
 #[cfg(test)]
 mod tests {

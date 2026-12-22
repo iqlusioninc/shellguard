@@ -1230,6 +1230,7 @@ dependencies = [
  "rand",
  "serde",
  "sha2",
+ "shikaku",
  "ssh-encoding",
  "ssh-key",
  "zeroize",
