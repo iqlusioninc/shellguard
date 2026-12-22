@@ -39,6 +39,8 @@ verify libraries '{
     "jobs::proofs::shell_retry_cannot_reopen_a_claim_even_after_retirement": 2,
     "jobs::proofs::start_consumes_only_the_exact_live_plan_once": 3,
     "jobs::proofs::status_requires_a_live_reader_at_query_and_delivery": 4,
+    "jobs::proofs::status_retry_preserves_the_snapshot_but_rechecks_the_grant": 5,
+    "login::proofs::status_does_not_change_owner_recovery": 7,
     "login::proofs::welcome_requires_current_certificate_when_recorded": 2,
     "login::proofs::welcome_retry_requires_the_original_live_exchange": 2
 }' cargo kani --lib --no-default-features \

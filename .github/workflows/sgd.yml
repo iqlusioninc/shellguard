@@ -45,3 +45,4 @@ jobs:
         with:
           toolchain: stable
       - run: cargo test -p sgd --all-features --locked --release
+      - run: bash sgd/tests/authority.sh

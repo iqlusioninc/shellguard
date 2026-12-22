@@ -4,13 +4,13 @@
 use anyhow::{Result, bail};
 use shellguard_client::jobs::Upload;
 use shellguard_protocol::{
-    Delivery, Hash, Id, LoginReply, MAX_INPUT, Msg,
+    Delivery, Hash, Id, LoginReply, MAX_INPUT, MAX_PAYLOAD, Msg, SessionRequest,
     jobs::{JobRef, OperationId, Reply, Request, State, Summary},
     pipe::{Command, Exit, MAX_ARGS, Output},
 };
 use shellguard_server::{
     jobs::{Decision, Plan, Stop as StopAction, Window},
-    login::Time,
+    login::{Action, Admission, Login, Time},
     pipe::{Job, Process, Transfer},
 };
 use std::{collections::VecDeque, time::Duration};
@@ -130,6 +130,13 @@ fn status_is_scoped_to_the_claim_and_rechecked_on_delivery() -> Result<()> {
     assert!(w.resolve_status(complete, end).is_none());
     w.revoke_status();
     assert!(w.resolve_status(receipt, last).is_none());
+    // Even a nested diagnostic must not bypass the live disclosure check.
+    assert_eq!(format!("{receipt:?}"), "StatusReceipt { .. }");
+    assert_eq!(format!("{complete:#?}"), "StatusReceipt { .. }");
+    assert_eq!(
+        format!("{:?}", Admission::Status(receipt)),
+        format!("{:?}", Admission::Status(complete))
+    );
     assert!(w.status(&READER, JOB, last, || unreachable!()).is_none());
     assert!(w.authorize(&READER).is_none());
     assert_eq!(
@@ -165,6 +172,115 @@ fn status_never_polls_the_worker_for_a_shell_or_cancelled_reservation() -> Resul
 
 fn stage(spec: Command) -> Request {
     Request::Stage(JOB, 0, spec.length, spec.digest)
+}
+
+#[test]
+fn reader_replies_hide_upload_progress_and_survive_owner_start() -> Result<()> {
+    const READER: u8 = 8;
+    const ATTEMPT: Id = [9; 16];
+    const READER_PATH: Hash = [13; 32];
+    const NOW: Time = Time {
+        elapsed: ZERO,
+        unix: Some(1),
+    };
+
+    // Hold the reader exchange and clock fixed. Only the owner changes
+    // the argument bytes, the ready token, and when the upload finishes.
+    fn trace(arg: &[u8], token: Id, ready_before_query: bool) -> Result<[Vec<u8>; 2]> {
+        let mut w = Window::with_status_reader(OWNER, OP.window, ZERO, READER, DEADLINE).unwrap();
+        let (spec, bytes) = Command::encode_bytes("demo".parse().unwrap(), &[arg], 90)?;
+        let mut owner = w.authorize(&OWNER).unwrap();
+        assert!(matches!(
+            owner.claim(OP, JOB, Plan::Command(spec), ZERO, Some(DEADLINE)),
+            Decision::Proceed(())
+        ));
+        owner
+            .stage(ZERO, stage(spec), UPLOAD, PATH, 0..100)
+            .unwrap();
+        let upload = |w: &mut Window<u8, Hash>| {
+            assert_eq!(
+                w.part(NOW, PATH, JOB, UPLOAD, (0, &bytes), || Some(token)),
+                Some(spec.length)
+            );
+        };
+        let state = if ready_before_query {
+            upload(&mut w);
+            State::Ready(token, 90_000)
+        } else {
+            State::Reserved(1, 90_000)
+        };
+        assert_eq!(
+            w.authorize(&OWNER).unwrap().inspect(JOB, ZERO, None),
+            Reply::Status(JOB, state)
+        );
+
+        // Use the production cache with synthetic proof bytes. Compare the
+        // entire encoded login response, including its marker and length.
+        let mut cache = Login::default();
+        let mut packet = [0; MAX_PAYLOAD];
+        let query = SessionRequest::Jobs(Request::Status(JOB));
+        let hello = Msg::Hello(ATTEMPT, 0, 0, query);
+        let Some(Action::Challenge(offer)) =
+            cache.receive(NOW, READER_PATH, (hello.encode(&mut packet)?, hello))
+        else {
+            bail!("missing challenge");
+        };
+        cache.issued(offer, [10; 32], ZERO);
+        let proof = || Msg::Proof(ATTEMPT, b"proof");
+        let exact = proof().encode(&mut packet)?;
+        assert!(matches!(
+            cache.receive(NOW, READER_PATH, (exact, proof())),
+            Some(Action::Verify(_))
+        ));
+        let decision = cache.finish(ZERO).unwrap();
+        let pending = w.status(&READER, JOB, ZERO, || unreachable!()).unwrap();
+        let first = cache.record(NOW, decision, Admission::Status(pending), Some(0..100));
+        let encode = |w: &Window<u8, Hash>, admission| -> Result<Vec<u8>> {
+            let Admission::Status(receipt) = admission else {
+                bail!("missing status receipt");
+            };
+            let reply = w.resolve_status(receipt, ZERO).unwrap();
+            assert_eq!(reply, Reply::Summary(JOB, Summary::Pending));
+            let msg = Msg::Login(ATTEMPT, LoginReply::Jobs(reply));
+            Ok(msg.encode(&mut [0; MAX_PAYLOAD])?.to_vec())
+        };
+        let lost = encode(&w, first)?;
+
+        // The owner can still dispatch the exact signed arguments. A
+        // fresh query can now distinguish dispatch from staging, but a
+        // retry of the lost response must preserve the earlier snapshot.
+        if !ready_before_query {
+            upload(&mut w);
+        }
+        let Decision::Proceed(argv) = w.authorize(&OWNER).unwrap().start(ZERO, JOB, token) else {
+            bail!("reader changed dispatch");
+        };
+        assert_eq!(argv.as_slice(), bytes.as_slice());
+        let fresh = w.status(&READER, JOB, ZERO, || false).unwrap();
+        assert_eq!(
+            w.resolve_status(fresh, ZERO),
+            Some(Reply::Summary(JOB, Summary::DispatchPossible))
+        );
+        let Some(Action::Retry(ATTEMPT, retry)) = cache.receive(NOW, READER_PATH, (exact, proof()))
+        else {
+            bail!("lost the original reader decision");
+        };
+        let recovered = encode(&w, retry)?;
+        assert_eq!(lost, recovered);
+        assert_eq!(
+            w.authorize(&OWNER).unwrap().dispatched(JOB),
+            Some(Plan::Command(spec))
+        );
+        Ok([lost, recovered])
+    }
+
+    let reserved = trace(b"true", READY, false)?;
+    for arg in [b"true".as_slice(), b"false"] {
+        for token in [READY, [11; 16]] {
+            assert_eq!(trace(arg, token, true)?, reserved);
+        }
+    }
+    Ok(())
 }
 
 #[test]

@@ -9,6 +9,11 @@
 //! The listener can continue draining PTYs while a large signature is
 //! being checked.
 
+mod credential;
+
+use credential::{Access, Verified};
+pub(crate) use credential::{OwnerGrant, StatusAnswer, StatusQuery};
+
 use crate::{
     reply::{ReplyPath, ServerLink},
     server::Sessions,
@@ -17,7 +22,6 @@ use anyhow::Result;
 use shellguard_protocol::{
     Delivery, Id, LoginReply, Msg, SessionRequest,
     auth::{Authority, Owner},
-    jobs::Request,
     keys::random,
 };
 pub(crate) use shellguard_server::login::Admission;
@@ -28,11 +32,12 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-/// A verified subject and request, plus the exchange's local context.
+/// Data extracted inside owner admission. Constructing these fields
+/// cannot replace the single-use [`OwnerGrant`] required for entry.
 /// The signed request and challenge belong to `binding`. The terminal
 /// size comes from the hello. The listener must still validate the
 /// dimensions and decide whether this user may operate on this job.
-pub struct Grant {
+pub(crate) struct OwnerRequest {
     pub owner: Owner,
     pub size: (u16, u16),
     pub request: SessionRequest,
@@ -56,19 +61,13 @@ impl Validity {
     }
 }
 
-// The certificate clock can cross a boundary while signature checks run
-// or while the listener waits to apply the worker's result.
-impl Grant {
-    fn apply(
-        self,
-        now: SystemTime,
-        login: impl FnOnce(Grant) -> Result<Admission>,
-    ) -> Result<Admission> {
-        if self.validity.contains(now) {
-            login(self)
-        } else {
-            Ok(Admission::Reply(LoginReply::Denied))
-        }
+/// Only the handshake can pair a checked decision with its original exchange.
+/// A copied status receipt alone cannot ask the listener to disclose a reply.
+pub(crate) struct LoginDelivery(ReplyPath, Id, Admission);
+
+impl LoginDelivery {
+    pub(crate) fn into_parts(self) -> (ReplyPath, Id, Admission) {
+        (self.0, self.1, self.2)
     }
 }
 
@@ -77,7 +76,7 @@ impl Grant {
 pub struct Handshake {
     origin: Instant,
     login: Login<ReplyPath>,
-    verifying: Option<JoinHandle<Option<Grant>>>,
+    verifying: Option<JoinHandle<Option<Verified>>>,
 }
 
 impl Default for Handshake {
@@ -121,7 +120,7 @@ impl Handshake {
         // The proof may be valid even though the attempt has timed out
         // or the transport has switched its sending keys. Resolve both
         // before a decision can have local effects such as opening a PTY.
-        let grant = task.join().ok().flatten();
+        let verified = task.join().ok().flatten();
         let Some(decision) = self.login.finish(self.origin.elapsed()) else {
             return Ok(());
         };
@@ -131,23 +130,29 @@ impl Handshake {
             return Ok(());
         }
 
-        // Verification established the user and request. Recheck the
-        // certificate on the listener thread before consulting the live
-        // inventory and spending any worker slot.
-        let validity = grant.as_ref().map(|g| g.validity.0.clone());
-        let reply = match grant {
-            Some(grant) => grant.apply(SystemTime::now(), |grant| sessions.login(grant))?,
-            None => Admission::Reply(LoginReply::Denied),
+        // The dispatcher owns the inventory. Pass only a one-shot status
+        // reader to the query path. Neither the owner nor the reader can
+        // choose which certificate interval the cache will enforce.
+        let denied = Admission::Reply(LoginReply::Denied);
+        let (reply, validity) = match verified
+            .and_then(|v| v.open(attempt, binding, SystemTime::now()))
+        {
+            Some((Access::Owner(grant), validity)) => (sessions.login(grant)?, Some(validity.0)),
+            Some((Access::Status(query), validity)) => {
+                let reply = sessions
+                    .status_reader()
+                    .and_then(|reader| reader.query(query))
+                    .map_or(denied, |answer| Admission::Status(answer.0));
+                (reply, Some(validity.0))
+            }
+            None => (denied, None),
         };
 
         // Sample both clocks again after the synchronous launch. Record
         // the outcome before sending it. Losing a Welcome must never
         // repeat the launch that made that Welcome possible.
         let reply = self.login.record(self.now(), decision, reply, validity);
-        if let Some(msg) = sessions.login_message(binding, attempt, reply) {
-            binding.send(link, msg)?;
-        }
-        Ok(())
+        sessions.send_login(link, LoginDelivery(binding, attempt, reply))
     }
 
     /// Turn a packet into at most one action. Only a complete proof
@@ -176,9 +181,7 @@ impl Handshake {
             Some(Action::Retry(attempt, reply)) => {
                 // Resolve a receipt against the live attachment or
                 // reader policy again. The cache has no handover key.
-                if let Some(msg) = sessions.login_message(binding, attempt, reply) {
-                    binding.send(link, msg)?;
-                }
+                sessions.send_login(link, LoginDelivery(binding, attempt, reply))?;
             }
             Some(Action::Verify(proof)) => {
                 // The proof carries the original path through the worker.
@@ -186,31 +189,10 @@ impl Handshake {
                 // proof cannot stand in for an owner's operation.
                 let authority = authority.clone();
                 let user = user.to_owned();
-                let task =
-                    thread::Builder::new()
-                        .name("sgd-verify".into())
-                        .spawn(move || {
-                            let binding = &proof.binding.hash();
-                            match proof.request {
-                                SessionRequest::Jobs(Request::Status(job)) => authority
-                                    .verify_status(binding, &proof.nonce, &user, &proof.bytes, job),
-                                request => authority.verify_with_validity(
-                                    binding,
-                                    &proof.nonce,
-                                    &user,
-                                    &proof.bytes,
-                                    request,
-                                ),
-                            }
-                            .ok()
-                            .map(|(owner, validity)| Grant {
-                                owner,
-                                size: proof.size,
-                                request: proof.request,
-                                binding: proof.binding,
-                                validity: Validity(validity),
-                            })
-                        });
+                let attempt = proof.attempt;
+                let task = thread::Builder::new()
+                    .name("sgd-verify".into())
+                    .spawn(move || Verified::check(&authority, &user, proof));
 
                 // Starting the thread itself can fail. Release the pending
                 // verifier in that case so the next login can proceed.
@@ -218,45 +200,11 @@ impl Handshake {
                     Ok(task) => self.verifying = Some(task),
                     Err(_) => {
                         self.login.finish(self.origin.elapsed());
-                        binding.send(link, Msg::Login(proof.attempt, LoginReply::Denied))?;
+                        binding.send(link, Msg::Login(attempt, LoginReply::Denied))?;
                     }
                 }
             }
             None => {}
-        }
-        Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::time::Duration;
-
-    #[test]
-    fn admission_rechecks_both_certificate_bounds_after_verification() -> Result<()> {
-        let second = Duration::from_secs(1);
-        for (now, allowed) in [
-            (UNIX_EPOCH - second, false),
-            (UNIX_EPOCH + 9 * second, false),
-            (UNIX_EPOCH + 10 * second, true),
-            (UNIX_EPOCH + 20 * second - Duration::from_nanos(1), true),
-            (UNIX_EPOCH + 20 * second, false),
-        ] {
-            let verified = Grant {
-                owner: Owner::Sha256([1; 32]),
-                size: (80, 24),
-                request: SessionRequest::New(None),
-                binding: ReplyPath::fixture(2),
-                validity: Validity(10..20),
-            };
-            let mut called = false;
-            let reply = verified.apply(now, |_| {
-                called = true;
-                Ok(Admission::Welcome([3; 16], 1))
-            })?;
-            assert_eq!(called, allowed);
-            assert_eq!(reply == Admission::Reply(LoginReply::Denied), !allowed);
         }
         Ok(())
     }

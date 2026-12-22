@@ -19,11 +19,12 @@
 //! separate record of whether a single operation may have been dispatched.
 
 mod jobs;
+pub(crate) use jobs::ReaderPolicy;
 
 use crate::{
     exec::Job,
     handover::{Active, Handover},
-    handshake::{Admission, Grant, Handshake, Validity},
+    handshake::{Admission, Handshake, LoginDelivery, OwnerGrant, OwnerRequest, Validity},
     reply::{ReplyPath, ServerLink},
     terminal::Terminal,
     worker::Reaper,
@@ -289,15 +290,20 @@ impl Sessions {
         list
     }
 
+    /// Resolve and send in one place. The dispatcher supplies a delivery
+    /// from the cache, never an independent destination or attempt.
+    pub(crate) fn send_login(&self, link: &mut ServerLink, delivery: LoginDelivery) -> Result<()> {
+        let (path, attempt, reply) = delivery.into_parts();
+        if let Some(msg) = self.login_message(path, attempt, reply) {
+            path.send(link, msg)?;
+        }
+        Ok(())
+    }
+
     /// Produce the first response and every retry from the same live grant.
     /// The login cache owns metadata only. A completed or superseded grant
     /// can never supply key bytes, even while its receipt awaits collection.
-    pub(crate) fn login_message(
-        &self,
-        binding: ReplyPath,
-        attempt: Id,
-        reply: Admission,
-    ) -> Option<Msg<'_>> {
+    fn login_message(&self, binding: ReplyPath, attempt: Id, reply: Admission) -> Option<Msg<'_>> {
         let (id, number) = match reply {
             Admission::Status(receipt) => {
                 return Some(Msg::Login(attempt, self.status_reply(receipt)));
@@ -338,13 +344,8 @@ impl Sessions {
 
     /// Apply a verified request to the inventory the listener has *now*.
     /// The verifier had no view of pending writes or workers already in use.
-    pub(crate) fn login(&mut self, grant: Grant) -> Result<Admission> {
-        // A separately enrolled status reader may ask exactly this question.
-        // It must never enter owner selection or see the shell inventory.
-        if let SessionRequest::Jobs(shellguard_protocol::jobs::Request::Status(job)) = grant.request
-        {
-            return Ok(self.status_login(&grant, job));
-        }
+    pub(crate) fn login(&mut self, permit: OwnerGrant) -> Result<Admission> {
+        let grant = permit.into_request();
         self.expire(SystemTime::now());
 
         // A paired WireGuard key alone cannot list or resume a shell.
@@ -363,7 +364,7 @@ impl Sessions {
         // Choose the protocol at listener startup. A request cannot switch
         // modes to avoid a prior decision about dispatching the operation.
         match (self.jobs.is_some(), grant.request) {
-            (true, SessionRequest::Jobs(request)) => self.jobs_login(grant, request),
+            (true, SessionRequest::Jobs(_)) => self.jobs_login(grant),
             (true, _) | (false, SessionRequest::Jobs(_)) => {
                 Ok(Admission::Reply(LoginReply::Denied))
             }
@@ -373,7 +374,7 @@ impl Sessions {
 
     /// Select a shell before changing any resources. A name collision,
     /// ambiguous resume, or listing can be answered without a new viewer.
-    fn ordinary_login(&mut self, grant: Grant) -> Result<Admission> {
+    fn ordinary_login(&mut self, grant: OwnerRequest) -> Result<Admission> {
         if matches!(
             grant.request,
             SessionRequest::New(_) | SessionRequest::Exec(_)
@@ -388,7 +389,7 @@ impl Sessions {
             return self.login_job(grant);
         }
 
-        let Grant {
+        let OwnerRequest {
             owner,
             binding,
             size: (cols, rows),
@@ -469,8 +470,8 @@ impl Sessions {
     /// For an ordinary `Exec`, welcome reserves a command. The worker
     /// starts later, once the input stream supplies the signed argument
     /// vector. Recovery reopens retained output with stdin closed.
-    fn login_job(&mut self, grant: Grant) -> Result<Admission> {
-        let Grant {
+    fn login_job(&mut self, grant: OwnerRequest) -> Result<Admission> {
+        let OwnerRequest {
             owner,
             binding,
             request,
@@ -1021,12 +1022,14 @@ mod tests {
         let owner = Owner::Sha256([1; 32]);
         let name = "test".parse().unwrap();
         let (spec, _) = Command::encode(name, &["true".into()], 5)?;
-        let grant = |owner, request| Grant {
-            owner,
-            binding: a,
-            size: (0, 0),
-            request,
-            validity: Validity(0..u64::MAX),
+        let grant = |owner, request| {
+            OwnerGrant::fixture(OwnerRequest {
+                owner,
+                binding: a,
+                size: (0, 0),
+                request,
+                validity: Validity(0..u64::MAX),
+            })
         };
         let exec = SessionRequest::Exec(spec);
         sessions.receive(&mut link, a, Msg::Pipe(INITIAL, Message::Cancel))?;
@@ -1091,12 +1094,14 @@ mod tests {
         let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
         let owner = Owner::Sha256([1; 32]);
         let name = "retained".parse().unwrap();
-        let grant = |owner, binding, request| Grant {
-            owner,
-            binding,
-            size: (0, 0),
-            request,
-            validity: Validity(0..u64::MAX),
+        let grant = |owner, binding, request| {
+            OwnerGrant::fixture(OwnerRequest {
+                owner,
+                binding,
+                size: (0, 0),
+                request,
+                validity: Validity(0..u64::MAX),
+            })
         };
         let (spec, argv) = Command::encode(name, &["/bin/cat".into()], 30)?;
         let Admission::Welcome(id, 0) =
@@ -1302,13 +1307,13 @@ mod tests {
         assert_eq!(sessions.shells.len(), 2);
         assert!(sessions.shells[1].session.pending().is_none());
         assert_eq!(sessions.shells[1].session.accepted(), 0);
-        let resume = Grant {
+        let resume = OwnerGrant::fixture(OwnerRequest {
             owner: Owner::Sha256([1; 32]),
             binding: b,
             size: (80, 24),
             request: SessionRequest::Resume(Some("2".parse().unwrap())),
             validity: Validity(0..u64::MAX),
-        };
+        });
         let Admission::Welcome(id, 2) = sessions.login(resume)? else {
             panic!("resume failed");
         };

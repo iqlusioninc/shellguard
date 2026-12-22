@@ -285,7 +285,7 @@ pub(super) mod tests {
     #[test]
     fn impossible_exec_does_not_reserve_a_job_or_spend_the_slot() -> Result<()> {
         use crate::{
-            handshake::{Admission, Grant, Validity},
+            handshake::{Admission, OwnerGrant, OwnerRequest, Validity},
             reply::ReplyPath,
             server::Sessions,
         };
@@ -296,16 +296,16 @@ pub(super) mod tests {
         let (slot, worker, clock) = provision(now()? + remaining)?;
         let owner = Owner::Sha256([1; 32]);
         let mut sessions = Sessions::split(owner, slot);
-        let grant = |owner, seconds| -> Result<Grant> {
+        let grant = |owner, seconds| -> Result<OwnerGrant> {
             let (spec, _) =
                 pipe::Command::encode("build".parse().unwrap(), &["true".into()], seconds)?;
-            Ok(Grant {
+            Ok(OwnerGrant::fixture(OwnerRequest {
                 owner,
                 request: SessionRequest::Exec(spec),
                 binding: ReplyPath::fixture(1),
                 size: (0, 0),
                 validity: Validity(0..u64::MAX),
-            })
+            }))
         };
         // Only the enrolled subject learns whether a reservation fits.
         assert_eq!(

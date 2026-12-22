@@ -336,10 +336,13 @@ An administrator can [enroll a reader](../README.md#grant-status-access).
 Pin the owner **before the first window** so even a full login certificate
 issued to the reader key cannot claim an empty listener. Require a
 separate, single-purpose certificate and a signed [Status request](PROTOCOL.md#restricted-status-query).
-The reader's only method takes an immutable window. It cannot obtain the
-owner guard. A dedicated summary type excludes the ready challenge,
-stream cursors, attachment state and exit details. A job reference is a
-selector and grants nothing by itself.
+The [status reader](AUTHORITY.md#the-status-reader-as-a-caretaker)
+consumes a verified query and can return only a sealed answer. Its
+handler has a live policy and a completion predicate. The handshake
+module alone can extract the receipt for caching. The reader never
+receives the inventory or owner guard. A dedicated summary type excludes the
+ready challenge, stream cursors, attachment state, and exit details.
+A job reference is a selector and grants nothing by itself.
 
 The first claim starts the reader's lease on the command budget clock.
 The login cache retains an opaque receipt for the original observation.

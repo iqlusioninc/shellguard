@@ -11,10 +11,10 @@ on the author remembering which of those powers to ignore.
 **Make each protected effect require the narrowest authority that can
 cause it. Check the resulting state changes and disclosures separately.**
 
-This proposal starts with a boundary in `sgd` between owner logins and
-status queries. A separate prototype implements that split without
-changing the wire protocol or adding credentials. The observer,
-terminal metadata, and multi-peer examples remain proposals.
+The first application is the restricted status reader in the experimental
+`--jobs` protocol. It uses the existing credentials and messages. Ordinary
+ShellGuard Protocol V0.1 has no such reader. Output observers, terminal
+metadata, and multi-peer examples below remain proposals.
 
 ## What went wrong in review
 
@@ -39,15 +39,16 @@ evidence about a request. A local policy decides which effect a particular
 caller may cause on a particular object. Keep those steps distinct even
 when they happen on one thread.
 
-In the prototype, the verifier checks each request under one explicit
-credential profile. The listener checks the exchange and
-certificate clock when taking the verifier result. It then consumes one
-of two opaque Rust values.
+The [verifier](../sgd/src/handshake/credential.rs) checks each request
+under one explicit credential profile. A new request variant requires a
+choice at compile time. The worker returns evidence. When the listener
+takes the result, it matches the original attempt and binding, checks
+the certificate clock, and obtains one of two opaque Rust values.
 
 | Value | Listener entry point | Remaining conditions |
 | --- | --- | --- |
 | `OwnerGrant` | `Sessions::login(&mut self, …)` | The local subject pin, inventory, operation state, worker and deadline still apply |
-| `StatusQuery` | `Sessions::status_login(&self, …) -> Option<StatusReceipt>` | The signed job and subject must still match the live reader policy. Resolve the receipt again at delivery |
+| `StatusQuery` | `StatusReader::query(self, query) -> Option<StatusAnswer>` | The signed job and subject must still match the live reader policy. Resolve the receipt again at delivery |
 
 The cache cannot undo an earlier worker launch. Separate these paths
 **before** consulting mutable owner state. The query carries its target
@@ -67,6 +68,44 @@ method on a value without `Copy` or `Clone` lets a caller spend it at most
 once. It can still be dropped. Two successful verifications can create
 two values, so the operation ledger must enforce at-most-once dispatch
 across retries. Never depend on a destructor to spend a slot.
+
+### The status reader as a caretaker
+
+A shared borrow of `Sessions` would let a new reader handler call other
+inspection methods. Instead the trusted [dispatcher](../sgd/src/handshake.rs)
+asks the inventory for a [one-shot reader](../sgd/src/server/jobs.rs).
+It holds a live policy and a closure that answers only whether this
+command completed. The query supplies the signed subject and job. The
+caller cannot substitute a different target, completion function, or
+clock. The window checks enrollment and the lease before consulting
+the closure. A successful read yields a sealed `StatusAnswer`.
+
+Only the handshake module can open the answer and place its
+`StatusReceipt` in the login cache. This distinction matters because
+the [portable server](../shellguard-server/src/jobs.rs) trusts its host
+to allocate unique window and job IDs. A caller with a raw receipt
+could construct a second window with the same IDs and resolve the
+snapshot under a different policy. The daemon keeps that interface
+inside the trusted code.
+
+Suppose a reply saying `Pending` is lost and the owner starts the job.
+An exact retry may recover only the old snapshot. Observing the change
+to `DispatchPossible` requires a fresh signed query. Revocation or expiry blocks
+disclosure of either snapshot.
+
+The [login cache](../shellguard-server/src/login.rs) checks the original
+attempt, completing packet, path, retry deadline and certificate on a
+retry. Only the handshake module can pair a checked first decision or
+retry with its exchange in a single-use `LoginDelivery`. The
+[listener](../sgd/src/server.rs) consumes it to resolve and send the
+reply on that path. Callers cannot submit a bare receipt and choose
+another destination. Debug formatting also hides the receipt contents.
+
+On every release the listener checks the window, job and lease. It
+samples the revocation flag before and after looking up the snapshot.
+A signal observed during the lookup suppresses the reply. A signal
+after the final check can race the send. The transport still checks the
+actual sending binding before encryption.
 
 The verifier, the listener's policy and inventory code, and the effect
 adapters remain trusted. The owner path still unpacks ordinary request
@@ -175,25 +214,36 @@ requires the [verification toolchain](KANI.md).
 
 ```sh
 cargo test --locked -p sgd --all-features
+bash sgd/tests/authority.sh
 cargo test --locked -p shellguard-server --test jobs
 cargo test --locked -p shellguard --all-features --test loopback status_reader
 bash scripts/kani.sh
 ```
 
-The prototype adds compiler checks in `sgd/tests/authority.sh`. They
-build a valid caller and then require specific diagnostics from invalid
-callers using the non-test daemon. Its Kani proof checks a symbolic
-target and four candidate response classes against a pending owner
-Welcome. The existing [loopback test](../shellguard/tests/loopback/jobs.rs)
-uses real certificates, loses a status reply, revokes the reader and
-checks owner recovery. Run it as a non-root user with OpenSSH installed.
+The [compiler checks](../sgd/tests/authority.sh) use Bash and jq. They
+first compile a valid caller against the non-test daemon, then require
+the expected Rust error on each [prohibited call](../sgd/tests/authority/invalid.rs).
+These include retargeting a query, reusing a reader, resolving a sealed
+answer on another window and delivering a copied receipt on a
+caller-selected path.
 
-The job tests in `shellguard-server/tests/jobs.rs` already enumerate
+Kani checks that a reader decision preserves both owner cache entries
+and that the original snapshot survives changes to the job only while
+its grant remains live. A [daemon test](../sgd/src/server/jobs.rs)
+sets the revocation flag during lookup. The
+[loopback test](../shellguard/tests/loopback/jobs.rs) loses a status
+reply, rekeys, signs a fresh query, and loses its answer too. It requires
+a successful cached retry, revokes the reader, and expects denial on the
+next identical retry. The owner recovers both streams and the exit status.
+A file records how many times the command ran. Run this test as a
+non-root user with OpenSSH installed.
+
+The [job tests](../shellguard-server/tests/jobs.rs) enumerate
 32,768 five-step schedules against the production window and job. A
-separate test in the prototype runs three histories with the same public job
-and different arguments, upload states, and ready tokens. The owner can
-tell those histories apart. The reader must see identical encoded replies.
-The test also checks that the owner can still start the exact ready plan.
+separate test compares five histories with the same public job and
+different arguments, upload states, and ready tokens. The reader must
+see identical encoded replies, including after an intervening owner
+start. A fresh query then observes the new public state.
 
 Next, extend the [existing explorer][explorer] with an independent table
 and a driver for production transitions. Start with two devices, one

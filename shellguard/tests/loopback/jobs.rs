@@ -328,8 +328,9 @@ fn recover_after_losing_reservation_final_upload_ack_and_start_reply() -> Result
     Ok(())
 }
 
-// Cross a rekey with a fresh proof. Lose the new response too and revoke
-// before the exact proof retry, without another login or owner operation.
+// Cross a rekey with a fresh proof. On the new binding, lose the answer,
+// require a successful cached retry, then lose that answer and revoke.
+// The next identical retry must return a denial without a new challenge.
 fn revoke_after_lost_status(p: &Pair, addr: &str, daemon: &Process, job: JobRef) -> Result<()> {
     use nix::{
         sys::signal::{Signal, kill},
@@ -350,31 +351,59 @@ fn revoke_after_lost_status(p: &Pair, addr: &str, daemon: &Process, job: JobRef)
         SessionRequest::Jobs(Request::Status(job)),
         Duration::ZERO,
     )?;
-    let lost = Arc::new(AtomicBool::new(false));
-    let seen = lost.clone();
+    let revoked = Arc::new(AtomicBool::new(false));
+    let signaled = revoked.clone();
     let mut first = None;
-    let mut revoked = None;
+    let mut proof = None;
+    let mut awaiting = false;
+    let mut cached = false;
     link.test_filter(move |outbound, path, msg| {
-        if let Some(current) = revoked {
-            assert_eq!(current, path);
+        if cached {
             assert!(!matches!(msg, Msg::Hello(..) | Msg::Challenge(..)));
         }
-        let Msg::Login(id, LoginReply::Jobs(Reply::Summary(j, Summary::Complete))) = msg else {
+        // The Ed25519 fixture fits in a single datagram. Compare in
+        // memory without printing the proof on an assertion failure.
+        if let Msg::Proof(id, bytes) = msg
+            && *id != attempt
+        {
+            assert!(outbound);
+            let (query, binding, original) =
+                proof.get_or_insert_with(|| (*id, path, zeroize::Zeroizing::new(bytes.to_vec())));
+            assert!(*query == *id && *binding == path && original.as_slice() == *bytes);
+            // Keep at most one response in flight even on a slow runner.
+            if std::mem::replace(&mut awaiting, true) {
+                return TestAction::Drop;
+            }
+        }
+        let Msg::Login(id, reply) = msg else {
             return TestAction::Pass;
         };
         assert!(!outbound);
-        assert_eq!(*j, job);
+        if *id != attempt {
+            assert!(std::mem::take(&mut awaiting));
+            assert!(
+                proof
+                    .as_ref()
+                    .is_some_and(|(q, b, _)| q == id && *b == path)
+            );
+            if signaled.load(Ordering::SeqCst) {
+                assert!(matches!(reply, LoginReply::Denied));
+                return TestAction::Pass;
+            }
+        }
+        assert!(
+            matches!(reply, LoginReply::Jobs(Reply::Summary(j, Summary::Complete)) if *j == job)
+        );
         if *id == attempt {
             first = Some(path);
             return TestAction::DropAndRekey;
         }
         assert_ne!(first.expect("first response"), path);
-        assert!(
-            !seen.swap(true, Ordering::SeqCst),
-            "cached status survived revocation"
-        );
-        revoked = Some(path);
-        kill(pid, Signal::SIGUSR1).unwrap();
+        if cached {
+            kill(pid, Signal::SIGUSR1).unwrap();
+            signaled.store(true, Ordering::SeqCst);
+        }
+        cached = true;
         TestAction::Drop
     });
     let result = exchange(
@@ -384,7 +413,10 @@ fn revoke_after_lost_status(p: &Pair, addr: &str, daemon: &Process, job: JobRef)
         &account()?,
         &AtomicBool::new(false),
     )?;
-    ensure!(lost.load(Ordering::SeqCst), "no status response");
+    ensure!(
+        revoked.load(Ordering::SeqCst),
+        "no live cached status response"
+    );
     ensure!(
         matches!(result, Some(Admission::Reply(LoginReply::Denied))),
         "retry was not denied"
@@ -459,7 +491,7 @@ fn status_reader_cannot_claim_or_collect_and_revocation_preserves_the_result() -
         p.reject(&addr, key, &["status", &wrong, "--json"], "denied")?;
     }
     let op = p.jobs(&addr, &["prepare"])?;
-    let cmd = "printf retained; exit 23";
+    let cmd = "printf x >> witness; printf retained; printf diagnostic >&2; exit 23";
     let job = p.jobs(
         &addr,
         &[
@@ -518,10 +550,12 @@ fn status_reader_cannot_claim_or_collect_and_revocation_preserves_the_result() -
     p.reject(&addr, "full", &["inspect", &job], "denied")?;
     let out = p
         .jobs_client(&addr, p.key)
-        .args(["recover", &job])
+        .args(["recover", &job, "--log-file", "owner.log"])
         .output()?;
     assert_eq!(out.status.code(), Some(23), "{out:?}");
     assert_eq!(out.stdout, b"retained");
+    assert_eq!(out.stderr, b"diagnostic");
+    assert_eq!(fs::read(p.server.join("witness"))?, b"x");
 
     // Removing the reader for future jobs can keep the owner pin in place.
     drop(daemon);
