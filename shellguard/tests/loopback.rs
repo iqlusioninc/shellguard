@@ -6,6 +6,8 @@
 mod commands;
 #[path = "support/interactive.rs"]
 mod interactive;
+#[path = "loopback/multi_peer.rs"]
+mod multi_peer;
 mod support;
 
 use anyhow::{Context, Result, ensure};

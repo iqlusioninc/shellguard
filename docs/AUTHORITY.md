@@ -13,8 +13,8 @@ cause it. Check the resulting state changes and disclosures separately.**
 
 The first application is the restricted status reader in the experimental
 `--jobs` protocol. It uses the existing credentials and messages. Ordinary
-ShellGuard Protocol V0.1 has no such reader. Output observers, terminal
-metadata, and multi-peer examples below remain proposals.
+ShellGuard Protocol V0.1 has no such reader. The examples below record
+findings from review. See the [protocol](PROTOCOL.md) for current behavior.
 
 ## What went wrong in review
 

@@ -5,6 +5,9 @@
 //! From its lean directory: lake env lean --run Main.lean compile ../examples/status.shikaku status.shk
 //! Compare with lean/Shikaku/Status.lean (program, cost, decision_iff).
 
+#[path = "shikaku/peer_slots.rs"]
+mod peer_slots;
+
 use shellguard_protocol::{
     Id, LoginReply, MAX_PAYLOAD, Msg, SessionRequest,
     jobs::{JobRef, OperationId, Reply, Request, State, Summary},
