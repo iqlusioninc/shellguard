@@ -19,9 +19,9 @@ bash scripts/kani.sh
 
 [CI](../.github/workflows/kani.yml) pins the Linux bundle and verifies its
 digest. The [script](../scripts/kani.sh) runs the launch policy directly,
-then the protocol and server proofs with default features disabled. A
-separate run enables `terminal` in the client and server and selects their
-`input_proofs` modules. Ordinary builds need no Kani dependency.
+then the protocol and server proofs with default features disabled.
+Separate runs enable `terminal` for the input, session, and detach proofs.
+Ordinary builds need no Kani dependency.
 
 Every harness includes `kani::cover!` checks. For example, the status
 proof must reach a successful delivery, revocation while time remains,
@@ -62,16 +62,79 @@ accepting the whole record, the receipt can recover a lost ACK.
   send `pwd` at any nonzero sequence and immediately retry it after a
   confirmed move from epoch zero to one. They vary both bindings, the
   attachment ID, epoch and reply number. A stale reply leaves the bytes
-  due for retry. An ACK must never tell `sg` to exit. A matching ACK
+  due for retry. An ACK never returns `Event::Closed`. A matching ACK
   advances once or reports sequence exhaustion. On the current path and
   scope, only an exact `Closed` receipt reports a successful exit with
   input pending. A different final sequence or `Unavailable` reports an error.
 
 The host supplies the confirmed move and preserves the server session.
-These are separate endpoint checks. They do not exercise the adapter
-that routes packets, the actual PTY, or every record length up to 960
-bytes. An ACK establishes PTY acceptance. The shell might still be
-waiting to read the bytes.
+These three-byte examples check the exact bytes at each endpoint. They
+exclude the adapter that routes packets and the actual PTY. An ACK
+establishes PTY acceptance. The shell might still be waiting to read
+the bytes.
+
+## Panic freedom for session and detach transitions
+
+Suppose a write stops one byte before the end of a 960-byte record.
+The next write can stall, finish, or report an impossible count. We
+can check all three cases without replaying the writes that got there.
+First prove that construction establishes a state invariant. Then
+check each operation starting from any state satisfying it, and prove
+that the invariant still holds on return. This covers arbitrary
+sequences of the modeled operations by induction.
+
+### Server
+
+The [session proofs](../shellguard-server/src/session/state_proofs.rs)
+check these conditions at the boundary of each `Session` operation.
+
+* An empty queue has a zero cursor.
+* A pending record belongs to a live session with `accepted < u64::MAX`.
+  Its length is in `1..=MAX_INPUT` and the cursor is strictly below it.
+* The public accessors agree with the stored clocks, exit state,
+  sequence, and remaining length.
+
+| Operations | What the harness varies and checks |
+| --- | --- |
+| `new` | Any initial clock establishes an empty, live session at sequence zero. |
+| `contact`, `expired` | Independent clocks and all foreground answers cover abandonment, throttling, and saturation. Neither operation consumes input. |
+| `queue` | An arbitrary byte slice and sequence exercise admission, rejection, and retries. |
+| `written` | Any cursor and any `usize` count must preserve the remaining length on error or advance by exactly the committed prefix. Only completion spends the sequence. |
+| `resize` | Any dimensions and sequence, with success or failure from the host, check when a resize can spend a sequence. |
+| `discard_input`, `poll_exit` | Retirement clears the cursor without advancing the ACK. Repeated polls preserve the first exit time. |
+
+The pinned Kani version supplies `any_slice_ref_unbounded` for the
+incoming slice. This lets the harness check the length guard before
+assuming any protocol limit. Stored records have arbitrary contents
+and every legal length. These checks use an unwind bound of 3.
+
+The harnesses also track one arbitrary byte of the pending suffix.
+Checking every possible index this way rules out a retry overwriting
+unwritten input even when both records have the same length. After a
+short write of `n` bytes, byte `i` must equal the old byte `i + n`.
+Each transition checks the clocks and exit state it must leave alone.
+
+### Client
+
+The [detach proofs](../shellguard-client/src/terminal/detach_proofs.rs)
+start with `Terminal::detach` on an empty viewer. They model an empty
+input slot, a pending key, or a pending resize. Only the empty slot
+can produce a `Detach`, with the approved binding and scope and
+`start == next`.
+
+* `transmit` starts from arbitrary `start <= next`. A retry can move
+  `next` forward but must preserve the original three-second deadline.
+  The host can send on the requested binding, ask for a retry, report
+  a binding change, or fail.
+* `accept` checks arbitrary bindings, attachment IDs, and epochs for
+  `Detached`, `Closed`, `Unavailable`, `Current`, a one-byte `Frame`,
+  `Detach`, and an input ACK. Of these, only a matching `Detached`
+  confirms the request.
+
+The constructor proof checks the ID and binding copies at arbitrary
+byte positions with an unwind bound of 3. The other two proofs use 33
+for the 32-byte binding comparisons. This scope excludes arbitrary
+viewer state and the rest of `Terminal`.
 
 ## Boundaries
 
@@ -90,15 +153,18 @@ It checks permission to dispatch. It cannot establish that a process ran.
 Kani checks the loop bounds, including comparisons of 16-byte IDs and
 32-byte bindings.
 
-The Start and terminal harnesses substitute a portable `black_box`
-observer for `zeroize::optimization_barrier` because Kani cannot execute
-its inline assembly. The writes still run. This proves nothing about
-erasure in compiled code.
+The transition proofs assume successful allocation and non-panicking
+host callbacks. They check errors at the return boundary. `ManuallyDrop`
+keeps the indirect destructor of `anyhow::Error` outside the model.
 
-The terminal harnesses check the returned `Result`, including the client
-event on success. They use `ManuallyDrop` to exclude the destructor of
-`anyhow::Error`, which leads the verifier into recursive error handling.
-Records and sessions still drop normally.
+The full-length proofs also use `ManuallyDrop` for the generated session.
+The write and retirement harnesses replace only `Session::wipe_record`
+with a no-op on the retired buffer. Queue removal and cursor reset run
+before that call. This avoids unrolling a volatile wipe for every byte.
+The three-byte input proofs, detach constructor, and Start proof still
+run the writes with a portable `black_box` observer in place of the
+assembly in `zeroize::optimization_barrier`. Erasure and panic freedom
+inside excluded destructors remain outside these claims.
 
 The launch harness uses an opaque slot ID and either result of the
 monitor deadline check. The [two-account VM](../sgd/tests/privsep.md)
@@ -106,15 +172,6 @@ exercises the surrounding IPC, credentials, timers and process cleanup.
 Keep the VM and live rekey tests alongside these bounded checks.
 
 ## Extending the panic checks
-
-Kani checks for panics along the modeled paths. To cover an arbitrary
-number of retries, write down the invariant at each public boundary.
-For example, an empty PTY queue has a zero cursor. A pending record has
-a cursor strictly below its length and a sequence that can still be
-acknowledged. Check that construction establishes these conditions,
-then start each transition from any state satisfying them. Check the
-resulting state on success, backpressure, and recoverable errors. Model
-terminal errors separately when the caller must discard the state.
 
 For pipes, check the two directions separately. The server can write
 part of a stdin frame while reporting only complete frames to the

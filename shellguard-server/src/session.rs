@@ -250,8 +250,15 @@ impl Session {
 
     /// On retirement, forget any unwritten suffix and its write cursor.
     pub fn discard_input(&mut self) {
-        self.writing = None;
+        let record = self.writing.take();
         self.written = 0;
+        Self::wipe_record(record);
+    }
+
+    // Keep the ownership transfer separate from the wipe. The full-length
+    // proofs check removal and cursor reset, then stop at this destructor.
+    fn wipe_record(record: Option<Zeroizing<Vec<u8>>>) {
+        drop(record);
     }
 
     /// Apply a resize only if it is next in the shared input sequence.
@@ -278,6 +285,9 @@ impl Session {
 
 #[cfg(kani)]
 mod input_proofs;
+
+#[cfg(kani)]
+mod state_proofs;
 
 #[cfg(test)]
 mod tests {

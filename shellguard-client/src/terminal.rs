@@ -360,6 +360,8 @@ impl Detach {
 }
 
 #[cfg(kani)]
+mod detach_proofs;
+#[cfg(kani)]
 mod input_proofs;
 
 #[cfg(test)]

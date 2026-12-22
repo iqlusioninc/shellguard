@@ -50,3 +50,20 @@ verify terminal '{
     "terminal::input_proofs::only_an_exact_final_receipt_confirms_pending_input": 5
 }' cargo kani --lib --no-default-features --features terminal \
     -p shellguard-client -p shellguard-server --harness input_proofs -Z stubbing
+
+verify session '{
+    "session::state_proofs::construction_starts_empty": 1,
+    "session::state_proofs::contact_and_expiry_preserve_input": 5,
+    "session::state_proofs::queue_admits_only_a_live_successor": 5,
+    "session::state_proofs::write_preserves_the_cursor_or_completes_the_record": 5,
+    "session::state_proofs::only_an_applied_resize_spends_a_sequence": 4,
+    "session::state_proofs::discard_and_exit_retire_the_cursor": 4
+}' cargo kani --lib --no-default-features --features terminal \
+    -p shellguard-server --harness session::state_proofs -Z stubbing
+
+verify detach '{
+    "terminal::detach_proofs::detach_requires_an_empty_input_slot": 3,
+    "terminal::detach_proofs::detach_retries_preserve_the_original_deadline": 6,
+    "terminal::detach_proofs::only_a_matching_detached_receipt_confirms_detach": 9
+}' cargo kani --lib --no-default-features --features terminal \
+    -p shellguard-client --harness terminal::detach_proofs -Z stubbing
