@@ -85,7 +85,7 @@ shellguard-client = { version = "0.1.0-pre", default-features = false }
 
 Use `shellguard-server` for the other end. The
 [in-memory test](shellguard-server/tests/streams.rs) drives both ends
-through packet loss and short writes. The Unix daemon keeps `vt100` for
+through packet loss and short writes. The Unix daemon uses `iq-vt100` for
 interactive shells. Neither portable endpoint depends on a PTY or emulator.
 
 ## Installation
@@ -108,9 +108,9 @@ cargo install --locked --path shellguard
 cargo install --locked --path sgd
 ```
 
-The checkout pins a [vt100 wrapping fix](https://github.com/doy/vt100-rust/pull/56)
-for emoji at the bottom-right corner. Cargo strips Git pins when packaging.
-The registry build uses `vt100` 0.18.1, which lacks that fix.
+Both source and registry builds use [iq-vt100](https://crates.io/crates/iq-vt100).
+It includes the [wrapping fix](https://github.com/doy/vt100-rust/pull/56)
+for emoji that widen at the bottom-right corner of the screen.
 
 ## Try it
 

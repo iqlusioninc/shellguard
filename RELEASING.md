@@ -57,6 +57,6 @@ The following sequence uses `0.1.0-pre`.
 5. Push `shellguard/v0.1.0-pre` and `sgd/v0.1.0-pre` from that commit.
    These two can run in parallel.
 
-Check the daemon archive's `Cargo.lock` when reviewing terminal changes.
-Cargo uses the registry version of `vt100` in the archive even when the
-source checkout tracks a Git revision.
+Check the daemon archive's manifest and lockfile when reviewing terminal
+changes. The `vt100` dependency names the `iq-vt100` package on crates.io.
+Run the server's Unicode repaint test before switching back to upstream.

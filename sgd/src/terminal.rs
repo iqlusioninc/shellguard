@@ -375,7 +375,7 @@ mod tests {
     #[test]
     fn unicode_width_changes_survive_scroll_and_repaint() -> Result<()> {
         // A variation selector can make an already displayed glyph two
-        // cells wide. Exercise the pinned vt100 fix through the same byte
+        // cells wide. Exercise the wrapping fix through the same byte
         // drain and snapshot operations that drive a real ShellGuard PTY.
         for (cols, rows) in [(1, 2), (80, 24)] {
             let (cols, rows) = dimensions(cols, rows)?;
@@ -387,8 +387,30 @@ mod tests {
             let data = format!("{}{}\r\nz", "\r\n".repeat(usize::from(rows.get())), line);
             let mut reader = BufReader::with_capacity(3, data.as_bytes());
             emulator.with(|parser| drain(parser, &mut reader, || false))??;
-            let snapshot = emulator.with(|parser| render(parser.screen()))?;
-            assert!(snapshot.contains(&b'z'));
+
+            // Replaying a misplaced glyph can wrap it again. Check both
+            // grids so a correct-looking repaint cannot hide a lost cell.
+            let server = emulator.with(|parser| parser.screen().clone())?;
+            let mut viewer = vt100::Parser::new(rows, cols, 0);
+            viewer.process(&render(&server));
+            for screen in [&server, viewer.screen()] {
+                let bottom = rows.get() - 1;
+                assert_eq!(screen.cell(bottom, 0).unwrap().contents(), "z");
+                let heart = screen.cell(bottom - 1, 0).unwrap();
+                if cols.get() == 1 {
+                    // A two-column glyph cannot fit anywhere in this viewport.
+                    assert_eq!(heart.contents(), "");
+                    assert!(!heart.is_wide());
+                } else {
+                    assert_eq!(heart.contents(), "\u{2764}\u{fe0f}");
+                    assert!(heart.is_wide());
+                    assert!(screen.cell(bottom - 1, 1).unwrap().is_wide_continuation());
+                    assert_eq!(
+                        screen.cell(bottom - 2, cols.get() - 1).unwrap().contents(),
+                        ""
+                    );
+                }
+            }
         }
         Ok(())
     }
