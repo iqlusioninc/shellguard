@@ -38,9 +38,8 @@ sgd --help
 ```
 
 Use a matching client and daemon. For prereleases, pass the same `--version`
-to both install commands. The source checkout pins a
-[terminal wrapping fix](https://github.com/doy/vt100-rust/pull/56)
-that the crates.io release of `vt100` 0.18.1 lacks.
+to both install commands. The daemon uses [iq-vt100](https://crates.io/crates/iq-vt100)
+to preserve [wide emoji during a scrolling wrap](https://github.com/doy/vt100-rust/pull/56).
 
 ## Run on loopback
 

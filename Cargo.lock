@@ -598,6 +598,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "iq-vt100"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc5df2a75de49eba8631aa358ac9303a2c914a3fd41a443ac3340908b9e7906a"
+dependencies = [
+ "itoa",
+ "unicode-width",
+ "vte",
+]
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1113,6 +1124,7 @@ version = "0.1.0-pre"
 dependencies = [
  "anyhow",
  "clap",
+ "iq-vt100",
  "nix",
  "postcard",
  "rustix",
@@ -1120,7 +1132,6 @@ dependencies = [
  "shellguard-protocol",
  "shellguard-server",
  "signal-hook",
- "vt100",
  "zeroize",
 ]
 
@@ -1484,16 +1495,6 @@ name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
-
-[[package]]
-name = "vt100"
-version = "0.18.1"
-source = "git+https://github.com/doy/vt100-rust.git?rev=0f5c1da682a353255a25576e63a4721f5985e543#0f5c1da682a353255a25576e63a4721f5985e543"
-dependencies = [
- "itoa",
- "unicode-width",
- "vte",
-]
 
 [[package]]
 name = "vte"
