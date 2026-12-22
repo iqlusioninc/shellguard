@@ -1239,8 +1239,15 @@ dependencies = [
  "anyhow",
  "shellguard-client",
  "shellguard-protocol",
+ "shikaku",
  "zeroize",
 ]
+
+[[package]]
+name = "shikaku"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c364a6c14538724e904dd7f2ed5c1327a47c28af8b28f5a693be4cbc76d84960"
 
 [[package]]
 name = "signal-hook"

@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod shikaku;
+
 const ATTEMPT: Id = [1; 16];
 const ATTACHMENT: Id = [2; 16];
 const PATH: u8 = 3;

@@ -44,6 +44,68 @@ each. Update that list alongside new or renamed proofs.
 | [Status retry](../shellguard-server/src/jobs/proofs.rs) | A receipt can disclose a snapshot only for its original window and job. After retirement, a fresh query sees the change and a retry retains the earlier answer. Expiry and revocation disable both receipts. |
 | [Status cache](../shellguard-server/src/login/proofs.rs) | Recording a status decision preserves the pending owner Welcome and ordinary reply. Only a receipt for the signed job can survive as a successful reader decision. The reader and owner have independent retry deadlines and certificate intervals. |
 
+## Comparing status decisions with Shikaku
+
+Run the [three comparisons](../shellguard-server/src/login/proofs/shikaku.rs)
+with the following command.
+
+```sh
+cargo kani --lib --no-default-features -p shellguard-server -Z stubbing --harness shikaku
+```
+
+The question is whether ShellGuard can disclose a snapshot that the
+[policy](../shellguard-server/tests/shikaku/status.shikaku) forbids, or
+withhold one the policy permits. Prove the comparison in two parts.
+First check the Rust interpreter against a small predicate called
+`allowed` for every input. Then check the server against **that same
+function**. This lets Kani unroll the interpreter in just one harness.
+All three proofs must pass together.
+
+* **Interpreter.** Validate the checked-in [72 bytes](../shellguard-server/tests/shikaku/status.shk)
+  and require evaluation to return `Ok(allowed(...))`. Both flags, all
+  nine 64-bit words and all four 16-byte IDs are independently symbolic.
+  There are no input assumptions. The unwind bound of 35 covers 34
+  instructions and the final loop test on each pass. The predicate
+  transcribes Lean's `ShellGuard.allowed` and adds in 128 bits so an
+  endpoint above `u64::MAX` is representable.
+* **Query, first release and immediate retry.** Vary the same tables.
+  Enroll a reader and claim a shell at the window's opening tick.
+  Check the query against the original window with the host's certificate
+  and binding checks satisfied. Retire the shell after the snapshot.
+  Revocation can precede the query or follow it. At a later or equal
+  tick, check the certificate again when recording the decision and
+  resolve the receipt against the live grant. A retry at this instant
+  can change the path or select a different window with the same job ID.
+  Only the original snapshot may be released. A failed query cannot
+  become a successful delivery just because the clock advanced.
+* **One retry step.** Start from a successful query at any whole second
+  within a grant starting at zero. The reader cache can be empty after
+  eviction or contain the original receipt. Establish that invariant
+  with `Login::default` and `Login::record`. Call `expire` and `receive`
+  with independently sampled clocks, including missing Unix time.
+  Check silence, a cache hit denied by the window, and successful delivery
+  separately. Check every retained field again, including the original
+  timestamp, certificate interval, exchange, packet and snapshot.
+  This gives an induction step for repeated proof packets in this
+  isolated cache. Housekeeping evicts expired entries permanently.
+  Packet processing checks eligibility again without refreshing the entry.
+
+The server comparisons use 64-bit subject labels and whole-second policy
+ticks. The retry step admits arbitrary nondecreasing Rust durations for
+the two samples. Rounding down preserves both comparisons because their
+deadlines fall on whole seconds. The unwind bound of 17 covers identifier
+comparisons. The successful exchange uses a byte-sized binding and an
+opaque two-byte completing packet. Other logins, owner traffic, concurrent
+signals, credential verification, wire parsing and network sends are
+outside these harnesses. The [ordinary tests](../shellguard-server/tests/shikaku.rs)
+also exercise staged commands, nanosecond leases and encoded retries.
+
+The [fixture notes](../shellguard-server/tests/shikaku/README.md) describe
+the separate Lean proof. Review the transcription and the mapping from
+events to facts. No machine-checked translation connects Lean with Rust.
+Shikaku is a verification dependency. Production authorization stays
+in the server.
+
 ## Terminal input across handover
 
 Suppose the PTY accepted `pw` from `pwd` before a handover. The client
