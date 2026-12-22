@@ -22,6 +22,8 @@ shellguard-protocol.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+proptest = { version = "1", default-features = false, features = ["std"] }
+shikaku = "0.1.0"
 shellguard-client.workspace = true
 
 [lints]

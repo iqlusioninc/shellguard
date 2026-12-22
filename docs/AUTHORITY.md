@@ -245,6 +245,23 @@ different arguments, upload states, and ready tokens. The reader must
 see identical encoded replies, including after an intervening owner
 start. A fresh query then observes the new public state.
 
+The [status comparison](../shellguard-server/tests/shikaku.rs) runs an
+independent [Shikaku predicate](../shellguard-server/tests/shikaku/status.shikaku)
+against the portable window and login cache. A lost reply can still say
+`Pending` after the reservation expires. A new query sees `Cancelled`.
+Revoking the reader prevents either disclosure. The test derives the
+exchange binding from input events, never from whether Rust accepted a
+retry. The driver separately distinguishes a denial from no reply and
+checks the owner's reservation after every step.
+
+Run `cargo test --locked -p shellguard-server --test shikaku`. This covers
+all five-step sequences over eight fixed retry events from one admitted
+state, plus randomized histories of up to eight attempts. The harness
+assumes a verified query and supplies synthetic proof bytes. It does not
+check the daemon's private types, concurrent signals, or actual sends.
+The [fixture notes](../shellguard-server/tests/shikaku/README.md) describe
+the proof boundary and how to regenerate the bytecode.
+
 Next, extend the [existing explorer][explorer] with an independent table
 and a driver for production transitions. Start with two devices, one
 owner, one reader, two jobs, adjacent epochs and a fresh or expired grant.
