@@ -558,7 +558,7 @@ mod tests {
             Msg::Observe(scope, ObserveMessage::Leave),
         ] {
             let encoded = msg.encode(&mut buf)?;
-            assert_eq!(&encoded[..3], b"SGK");
+            assert_eq!(&encoded[..4], b"SGK\x1b");
             assert!(parse(encoded).is_none());
             assert!(matches!(parse_jobs(encoded), Some(Msg::Observe(s, _)) if s == scope));
         }

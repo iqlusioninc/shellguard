@@ -316,7 +316,8 @@ Closing one job no longer blocks the event loop for repeated sends.
 ### One operation per listener
 
 The opt-in [jobs experiment](../README.md#recover-one-operation) implements
-recovery and a restricted status grant from [JOBS.md](JOBS.md). The
+recovery, a restricted status grant and a read-only output observer
+from [JOBS.md](JOBS.md). The
 [guard](../shellguard-server/src/jobs.rs) owns admission and dispatch.
 The [daemon adapter](../sgd/src/server/jobs.rs) maps its decisions onto the
 existing PTY and pipe workers. A single event loop serializes claims.
@@ -360,11 +361,15 @@ extensions. The observer receives its own independent attachment scope
 bounded FIFO retention buffer. The server's observer receive and send
 methods take an immutable reference to the command state, so an observer
 cannot modify stdin, child state, exit reporting, or the primary
-consumer's acknowledgments. When `--observe-live` is set, the first
-authorized join latches a byte floor that forbids earlier offsets even
-after rekey. A slow observer overtaken by retention receives an explicit
-gap report with the first available offsets; cached `ObserveGap`
-replies are rechecked against the live grant and `SIGUSR1` on retry.
+consumer's acknowledgments. With `--observe-live`, the listener commits
+the collected end of each stream as its minimum offset only when it
+installs the first attachment. Refused offsets leave both minima unset.
+Data waiting in kernel pipes can become visible after admission.
+A slow observer overtaken by retention receives an explicit gap report
+with the first available offsets. Before each status or output frame,
+even within one burst, the listener rechecks the certificate, the job's
+observer lease and the `SIGUSR1` flag. Cached `ObserveGap` replies also
+require a live grant on retry.
 Owner and observer handovers share the verifier slot while keeping
 independent move-ACK receipts so both survive a lost confirmation on
 the same handshake.

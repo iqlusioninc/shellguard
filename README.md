@@ -502,8 +502,12 @@ It must differ from the owner's fingerprint.
 
 Start the jobs listener with `--job-owner "$owner"`, `--output-observer "$observer"`,
 and `--observe-seconds 300`. Add `--observe-live` to latch a floor at the
-observer's first join so earlier bytes stay inaccessible even if retained
-and even after rekey. Set `--observe-bytes` (default `65536`, range
+observer's first successful admission. Only bytes collected by the
+listener after that cutoff are available, even after rekey. Data already
+written by the child can still be waiting in an OS pipe when the owner
+window is full. This policy cannot enforce a cutoff by child write time.
+
+Set `--observe-bytes` (default `65536`, range
 `960..=1048576`) to bound the per-stream FIFO buffer retained for the
 observer without applying backpressure to the child process or the owner.
 

@@ -877,12 +877,7 @@ fn stop_freezes_the_prefix_and_only_discard_relinquishes_unread_results() -> Res
     Ok(())
 }
 
-#[test]
-fn output_observer_is_scoped_independent_and_revocable() -> Result<()> {
-    if Uid::effective().is_root() || Command::new("ssh-keygen").arg("-?").output().is_err() {
-        return Ok(());
-    }
-    let p = Pair::with_identity(&Identity::Ed25519)?;
+fn observer_pins(p: &Pair) -> Result<(String, String)> {
     let keygen = |args: &[&str]| run(&p.client, "ssh-keygen", args);
     let pin = |file: &str| -> Result<String> {
         Ok(keygen(&["-E", "sha256", "-lf", file])?
@@ -892,6 +887,7 @@ fn output_observer_is_scoped_independent_and_revocable() -> Result<()> {
             .to_owned())
     };
     let user = account()?;
+    let owner_fp = pin(&format!("{}.pub", p.key))?;
     keygen(&["-q", "-t", "ed25519", "-N", "", "-f", "observer"])?;
     keygen(&[
         "-q",
@@ -907,6 +903,19 @@ fn output_observer_is_scoped_independent_and_revocable() -> Result<()> {
         "-1m:+5m",
         "observer.pub",
     ])?;
+    let observer_fp = pin("observer.pub")?;
+    Ok((owner_fp, observer_fp))
+}
+
+#[test]
+fn output_observer_is_scoped_independent_and_revocable() -> Result<()> {
+    if Uid::effective().is_root() || Command::new("ssh-keygen").arg("-?").output().is_err() {
+        return Ok(());
+    }
+    let p = Pair::with_identity(&Identity::Ed25519)?;
+    let keygen = |args: &[&str]| run(&p.client, "ssh-keygen", args);
+    let user = account()?;
+    let (owner_fp, observer_fp) = observer_pins(&p)?;
     for suffix in ["", ".pub"] {
         fs::copy(
             p.client.join(format!("observer{suffix}")),
@@ -945,9 +954,9 @@ fn output_observer_is_scoped_independent_and_revocable() -> Result<()> {
     daemon.args([
         "--jobs",
         "--job-owner",
-        &pin(&format!("{}.pub", p.key))?,
+        &owner_fp,
         "--output-observer",
-        &pin("observer.pub")?,
+        &observer_fp,
         "--observe-seconds",
         "300",
     ]);
@@ -1035,32 +1044,8 @@ fn output_observer_enforces_live_floor_rekey_and_retention_gaps() -> Result<()> 
         return Ok(());
     }
     let p = Pair::with_identity(&Identity::Ed25519)?;
-    let keygen = |args: &[&str]| run(&p.client, "ssh-keygen", args);
-    let pin = |file: &str| -> Result<String> {
-        Ok(keygen(&["-E", "sha256", "-lf", file])?
-            .split_whitespace()
-            .nth(1)
-            .context("fingerprint")?
-            .to_owned())
-    };
+    let (owner_fp, observer_fp) = observer_pins(&p)?;
     let user = account()?;
-    let owner_fp = pin(&format!("{}.pub", p.key))?;
-    keygen(&["-q", "-t", "ed25519", "-N", "", "-f", "observer"])?;
-    keygen(&[
-        "-q",
-        "-s",
-        "../server/user_ca",
-        "-I",
-        "obs",
-        "-n",
-        &format!("shellguard-observe:{user}"),
-        "-O",
-        "clear",
-        "-V",
-        "-1m:+5m",
-        "observer.pub",
-    ])?;
-    let observer_fp = pin("observer.pub")?;
 
     // Part A: bounded FIFO retention (960 B) without --observe-live.
     let mut daemon_a = Command::new(support::server());
@@ -1331,5 +1316,66 @@ fn output_observer_enforces_live_floor_rekey_and_retention_gaps() -> Result<()> 
     let mut expected = vec![b'A'; 50];
     expected.extend([b'B'; 50]);
     assert_eq!(full_b.stdout, expected);
+    Ok(())
+}
+
+#[test]
+fn refused_observer_join_preserves_the_first_live_cutoff() -> Result<()> {
+    if Uid::effective().is_root() || Command::new("ssh-keygen").arg("-?").output().is_err() {
+        return Ok(());
+    }
+    let p = Pair::with_identity(&Identity::Ed25519)?;
+    let (owner_fp, observer_fp) = observer_pins(&p)?;
+    // Reject an offset on one stream after both have collected data.
+    let mut daemon = Command::new(support::server());
+    daemon.args([
+        "--jobs",
+        "--job-owner",
+        &owner_fp,
+        "--output-observer",
+        &observer_fp,
+        "--observe-seconds",
+        "300",
+        "--observe-live",
+    ]);
+    let (_daemon, addr) = p.start_with(daemon)?;
+    let op = p.jobs(&addr, &["prepare"])?;
+    let job = p.jobs(
+        &addr,
+        &[
+            "submit",
+            &op,
+            "--job",
+            "live-demo",
+            "--",
+            "sh",
+            "-c",
+            "printf first; printf err >&2; while [ ! -f gate ]; do sleep 0.02; done; printf second; printf more >&2",
+        ],
+    )?;
+    assert_eq!(p.jobs(&addr, &["start", &job])?, job);
+    p.inspect_until(&addr, &job, |s| {
+        s["stdout"]["end"] == 5 && s["stderr"]["end"] == 3
+    })?;
+    p.reject(
+        &addr,
+        "observer",
+        &["observe", &job, "--stderr-offset", "0"],
+        "observer login refused",
+    )?;
+    // Neither stream can be read back at the first successful admission.
+    fs::write(p.server.join("gate"), b"")?;
+    p.inspect_until(&addr, &job, |s| {
+        s["stdout"]["eof"] == 11 && s["stderr"]["eof"] == 7
+    })?;
+    let actual = p
+        .jobs_client(&addr, "observer")
+        .args(["observe", &job, "--log-file", "observer.log"])
+        .output()?;
+    ensure!(actual.status.success(), "{actual:?}");
+    assert!(
+        actual.stdout.is_empty() && actual.stderr.is_empty(),
+        "{actual:?}"
+    );
     Ok(())
 }

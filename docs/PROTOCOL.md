@@ -1247,6 +1247,22 @@ MUST carry exactly one principal, `shellguard-observe:<account>`, and no
 extensions or critical options. Its welcome uses reserved slot `255`
 (`OBSERVE_SLOT`), disjoint from command slot `0` and PTY slots `1..=4`.
 
+Require the pinned observer subject for the exact dispatched command.
+The observer grant begins at claim and ends at its configured monotonic
+deadline or revocation. Recheck the certificate, grant and revocation
+before each status and output datagram, including retries and every
+frame within a burst. Apply the same checks to `Leave` acknowledgments
+and their cached retries. Revocation cannot recall a released datagram.
+
+With live-only observation, take the listener's collected stdout and
+stderr ends as tentative minimum offsets. Validate both requested offsets
+before committing these minima with the first successful attachment.
+A failed request MUST NOT change either minimum. Keep both across a lost
+welcome, reconnect and handover. Bytes still in OS pipes at admission
+can appear later. For example, if a refused request sees collected ends
+`[5, 3]` and the first admission sees `[11, 7]`, an observer omitting
+both offsets starts at `[11, 7]`, subject to subsequent eviction.
+
 `ObserveMessage` tags are `0` `Poll(Pair<u64>)`, `1`
 `Output(Output, u64, Bytes)`, `2` `Status(ObserveStatus)`, and `3`
 `Leave`. `ObserveStatus` encodes `(base: Pair<u64>, eof: Pair<u64?>,

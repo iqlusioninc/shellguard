@@ -615,7 +615,7 @@ fn output_observer_cursors_floor_gaps_and_revocation_are_independent() -> Result
         })),
     ));
     job.poll(|| Ok(ZERO), || true, |_, _, _| unreachable!());
-    // Primary sends 10 bytes and acks only 6; observer joins live at byte 6.
+    // The primary ACK and the observer's admission offset are independent.
     let mut primary_out = Vec::new();
     job.send(ZERO, |m| {
         if let shellguard_protocol::pipe::Message::Output(Output::Stdout, _, b) = m {
@@ -628,9 +628,8 @@ fn output_observer_cursors_floor_gaps_and_revocation_are_independent() -> Result
     assert_eq!(job.status().base, [6, 0]);
 
     let floor = w
-        .authorize_observe(&OBSERVER, JOB, ZERO, || job.observe_ends())
+        .observer_floor(&OBSERVER, JOB, ZERO, || job.observe_ends())
         .unwrap();
-    // Live-only latches [10, 0] on first join.
     assert_eq!(floor, [10, 0]);
     assert!(matches!(
         job.observe_open(floor, [Some(0), None]),
@@ -647,7 +646,11 @@ fn output_observer_cursors_floor_gaps_and_revocation_are_independent() -> Result
     let ObserveOpen::Ready(mut obs) = job.observe_open(floor, [None, None]) else {
         panic!("expected ready observer");
     };
-    // Push 6 more bytes so retention evicts [0, 6) and advances base to 6.
+    assert_eq!(
+        w.authorize_observe(&OBSERVER, JOB, ZERO, || job.observe_ends()),
+        Some(floor)
+    );
+    // Push 6 more bytes so retention evicts the first two frames.
     job.process_mut()
         .unwrap()
         .chunks
@@ -672,6 +675,11 @@ fn output_observer_cursors_floor_gaps_and_revocation_are_independent() -> Result
             gap: [None, None],
             truncated: false,
         })
+    );
+    // Renewing the attachment after losing a welcome must keep the first cutoff.
+    assert_eq!(
+        w.authorize_observe(&OBSERVER, JOB, ZERO, || job.observe_ends()),
+        Some(floor)
     );
     // Out-of-range ACKs (below floor or above sent) are ignored.
     assert_eq!(
@@ -821,5 +829,68 @@ fn dual_attachment_handover_recovers_both_lost_acks() -> Result<()> {
     assert!(
         matches!((r2, ack2), (Some(Action::Retry(Msg::Moved(a, n, 1))), Msg::Moved(b, m, 1)) if (a, n) == (b, m))
     );
+    Ok(())
+}
+
+#[test]
+fn live_observer_cutoff_uses_collected_offsets_even_with_a_pipe_backlog() -> Result<()> {
+    use shellguard_protocol::{
+        jobs::ObserveMessage,
+        pipe::{Message, WINDOW},
+    };
+    use shellguard_server::pipe::ObserveOpen;
+
+    // Every byte is already pending when the observer joins. Model the
+    // process returning one byte per read and no later writes.
+    struct Backlog(VecDeque<u8>);
+    impl Process for Backlog {
+        fn write(&mut self, _: &[u8]) -> Result<Transfer> {
+            Ok(Transfer::Closed)
+        }
+        fn close_input(&mut self) {}
+        fn read(&mut self, stream: Output, buf: &mut [u8]) -> Result<Transfer> {
+            if stream == Output::Stdout
+                && let Some(b) = self.0.pop_front()
+            {
+                buf[0] = b;
+                return Ok(Transfer::Progress(1));
+            }
+            Ok(Transfer::Closed)
+        }
+        fn try_wait(&mut self) -> Result<Option<Exit>> {
+            Ok(None)
+        }
+    }
+
+    let (spec, argv) = Command::encode_bytes("backlog".parse().unwrap(), &[b"demo"], 90)?;
+    let mut job = Job::staged_with_observer_log(spec, ZERO, 960)?;
+    let mut preloaded = VecDeque::from(vec![b'X'; WINDOW]);
+    preloaded.push_back(b'Y');
+    assert!(job.start_staged(
+        &argv,
+        || Ok(ZERO),
+        || true,
+        |_, _, _| Ok(Some(Backlog(preloaded)))
+    ));
+    job.poll(|| Ok(ZERO), || true, |_, _, _| unreachable!());
+    let floor = job.observe_ends();
+    assert_eq!(floor, [WINDOW as u64, 0]);
+    let ObserveOpen::Ready(mut observer) = job.observe_open(floor, [None, None]) else {
+        bail!("observer did not open")
+    };
+    // An owner acknowledgement frees one frame. No additional write.
+    job.send(ZERO, |_| Ok(true))?;
+    let _ = job.receive(Message::Poll([1, 0], None));
+    job.poll(|| Ok(ZERO), || true, |_, _, _| unreachable!());
+    let mut seen = Vec::<u8>::new();
+    job.observe_send(&mut observer, ZERO, |msg| {
+        if let ObserveMessage::Output(Output::Stdout, _, bytes) = msg {
+            seen.extend_from_slice(bytes);
+        }
+        Ok(true)
+    })?;
+    // The listener cannot know when this byte entered the pipe. The
+    // cutoff protects the collected prefix, which consists of X bytes.
+    assert_eq!(seen, b"Y");
     Ok(())
 }

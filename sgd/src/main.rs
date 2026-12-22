@@ -96,7 +96,7 @@ struct Cli {
     /// Output observer grant lifetime from job claim, in seconds (1..=86400).
     #[arg(long, requires = "output_observer", value_parser = clap::value_parser!(u32).range(1..=86400))]
     observe_seconds: Option<u32>,
-    /// Restrict the output observer to bytes produced after its first join.
+    /// Only expose output collected by the listener after the first successful join.
     #[arg(long, requires = "output_observer")]
     observe_live: bool,
     /// Bounded FIFO retention per output stream for the observer (960..=1048576).
