@@ -17,6 +17,7 @@ pub(crate) use credential::{OwnerGrant, StatusAnswer, StatusQuery};
 use crate::{
     reply::{ReplyPath, ServerLink},
     server::Sessions,
+    verifier::Verifier,
 };
 use anyhow::Result;
 use shellguard_protocol::{
@@ -28,7 +29,7 @@ pub(crate) use shellguard_server::login::Admission;
 use shellguard_server::login::{Action, Login, Time};
 use std::{
     ops::Range,
-    thread::{self, JoinHandle},
+    thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -75,21 +76,19 @@ impl LoginDelivery {
 /// terminal, or authority to launch a child. The listener applies the result.
 pub struct Handshake {
     origin: Instant,
-    login: Login<ReplyPath>,
-    verifying: Option<JoinHandle<Option<Verified>>>,
-}
-
-impl Default for Handshake {
-    fn default() -> Self {
-        Self {
-            origin: Instant::now(),
-            login: Login::default(),
-            verifying: None,
-        }
-    }
+    logins: Vec<Login<ReplyPath>>,
+    verifier: Verifier<Verified>,
 }
 
 impl Handshake {
+    pub fn new(link: &ServerLink) -> Self {
+        Self {
+            origin: Instant::now(),
+            logins: link.peer_states(),
+            verifier: Verifier::default(),
+        }
+    }
+
     /// Measure an attempt's age relative to this listener's origin. A
     /// certificate instead names whole Unix seconds in the half-open
     /// interval `valid_after <= now < valid_before`.
@@ -104,29 +103,28 @@ impl Handshake {
     }
 
     pub fn expire(&mut self, unconfirmed: Option<Id>) {
-        self.login.expire(self.now(), unconfirmed);
+        let now = self.now();
+        for login in &mut self.logins {
+            login.expire(now, unconfirmed);
+        }
     }
 
     /// Poll without waiting for credential verification. A rekey, timeout,
     /// or worker failure cannot turn a pending proof into a new attachment.
     pub fn poll(&mut self, link: &mut ServerLink, sessions: &mut Sessions) -> Result<()> {
-        if !self.verifying.as_ref().is_some_and(JoinHandle::is_finished) {
-            return Ok(());
-        }
-        let Some(task) = self.verifying.take() else {
+        let Some((path, verified)) = self.verifier.poll() else {
             return Ok(());
         };
 
         // The proof may be valid even though the attempt has timed out
         // or the transport has switched its sending keys. Resolve both
         // before a decision can have local effects such as opening a PTY.
-        let verified = task.join().ok().flatten();
-        let Some(decision) = self.login.finish(self.origin.elapsed()) else {
+        let Some(decision) = self.logins[path.slot()].finish(self.origin.elapsed()) else {
             return Ok(());
         };
         let binding = decision.binding();
         let attempt = decision.attempt();
-        if !binding.is_current(link) {
+        if binding != path || !binding.is_current(link) {
             return Ok(());
         }
 
@@ -151,7 +149,8 @@ impl Handshake {
         // Sample both clocks again after the synchronous launch. Record
         // the outcome before sending it. Losing a Welcome must never
         // repeat the launch that made that Welcome possible.
-        let reply = self.login.record(self.now(), decision, reply, validity);
+        let now = self.now();
+        let reply = self.logins[path.slot()].record(now, decision, reply, validity);
         sessions.send_login(link, LoginDelivery(binding, attempt, reply))
     }
 
@@ -166,13 +165,20 @@ impl Handshake {
         packet: (&[u8], Msg<'_>),
         sessions: &Sessions,
     ) -> Result<()> {
-        match self.login.receive(self.now(), binding, packet) {
+        let now = self.now();
+        let login = &mut self.logins[binding.slot()];
+        match login.receive_with_capacity(
+            now,
+            binding,
+            packet,
+            self.verifier.available(now.elapsed),
+        ) {
             Some(Action::Challenge(offer)) => {
                 // Save a challenge only if we sent it on the same
                 // transport that accepted the hello.
                 let nonce = random()?;
                 if let Delivery::Sent(_) = binding.send(link, offer.message(nonce))? {
-                    self.login.issued(offer, nonce, self.origin.elapsed());
+                    login.issued(offer, nonce, self.origin.elapsed());
                 }
             }
             Some(Action::Send(msg)) => {
@@ -196,12 +202,9 @@ impl Handshake {
 
                 // Starting the thread itself can fail. Release the pending
                 // verifier in that case so the next login can proceed.
-                match task {
-                    Ok(task) => self.verifying = Some(task),
-                    Err(_) => {
-                        self.login.finish(self.origin.elapsed());
-                        binding.send(link, Msg::Login(attempt, LoginReply::Denied))?;
-                    }
+                if self.verifier.start(now.elapsed, binding, task).is_err() {
+                    login.finish(self.origin.elapsed());
+                    binding.send(link, Msg::Login(attempt, LoginReply::Denied))?;
                 }
             }
             None => {}

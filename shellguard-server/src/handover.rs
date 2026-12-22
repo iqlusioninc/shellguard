@@ -30,6 +30,7 @@
 //!
 //! [spec]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#uncertain-handover
 
+use crate::VERIFY_INTERVAL;
 use alloc::vec::Vec;
 use anyhow::Result;
 use core::time::Duration;
@@ -39,7 +40,6 @@ use shellguard_protocol::{
 };
 
 const WINDOW: Duration = Duration::from_secs(30);
-const INTERVAL: Duration = Duration::from_millis(100);
 
 /// The current attachment with a live grant. The host retains its key.
 #[derive(Clone, Copy)]
@@ -207,6 +207,19 @@ impl<B: Copy + Eq> Handover<B> {
         msg: Msg<'_>,
         active: Active<B>,
     ) -> Option<Action<B>> {
+        self.proof_with_capacity(now, target, msg, active, true)
+    }
+
+    /// Like [Self::proof], sharing a verifier with other peers. At capacity,
+    /// keep the offer intact and still permit retries of a lost ACK.
+    pub fn proof_with_capacity(
+        &mut self,
+        now: Duration,
+        target: B,
+        msg: Msg<'_>,
+        active: Active<B>,
+        available: bool,
+    ) -> Option<Action<B>> {
         self.expire(now);
         let Msg::MovePart(attempt, total, index, bytes) = msg else {
             return None;
@@ -233,6 +246,7 @@ impl<B: Copy + Eq> Handover<B> {
         let p = self.pending.as_ref()?;
         if p.attempt != attempt
             || p.target != target
+            || !available
             || self.verifying.is_some()
             || now < self.next_check
         {
@@ -242,7 +256,7 @@ impl<B: Copy + Eq> Handover<B> {
         // Consuming an offer on dispatch would reveal a live attachment
         // to a peer repeating MoveHello after an invalid proof.
         self.verifying = Some(*p);
-        self.next_check = now.saturating_add(INTERVAL);
+        self.next_check = now.saturating_add(VERIFY_INTERVAL);
         Some(Action::Verify(Proof(Commit {
             id: active.id,
             from: active.binding,
@@ -325,6 +339,11 @@ mod tests {
     fn repeated_ack_requires_the_live_successor_and_the_complete_same_proof() -> Result<()> {
         let (mut moves, key, mut bytes) = fixture()?;
         assert!(moves.proof(START, 3, part(&bytes), ORIGINAL).is_none());
+        assert!(
+            moves
+                .proof_with_capacity(START, 2, part(&bytes), ORIGINAL, false)
+                .is_none()
+        );
         let Some(Action::Verify(proof)) = moves.proof(START, 2, part(&bytes), ORIGINAL) else {
             panic!("expected proof");
         };
@@ -357,7 +376,7 @@ mod tests {
             assert!(moves.proof(START, 2, msg, MOVED).is_none());
         }
         assert!(matches!(
-            moves.proof(START, 2, part(&bytes), MOVED),
+            moves.proof_with_capacity(START, 2, part(&bytes), MOVED, false),
             Some(Action::Retry(Msg::Moved(ATTEMPT, NONCE, 6)))
         ));
         bytes[88] ^= 1;
@@ -373,12 +392,17 @@ mod tests {
         let Some(Action::Verify(proof)) = moves.proof(START, 2, part(&bytes), ORIGINAL) else {
             panic!("expected proof");
         };
-        assert!(moves.proof(INTERVAL, 2, part(&bytes), ORIGINAL).is_none());
+        assert!(
+            moves
+                .proof(VERIFY_INTERVAL, 2, part(&bytes), ORIGINAL)
+                .is_none()
+        );
         let rejected = proof.verify(&key, |_| [9; 32]).ok();
-        assert!(moves.finish(INTERVAL, rejected).is_none());
-        let reply = moves.challenge(INTERVAL, ATTEMPT, 2, || panic!("lost challenge"))?;
+        assert!(moves.finish(VERIFY_INTERVAL, rejected).is_none());
+        let reply = moves.challenge(VERIFY_INTERVAL, ATTEMPT, 2, || panic!("lost challenge"))?;
         assert!(matches!(reply, Msg::MoveChallenge(ATTEMPT, NONCE)));
-        let Some(Action::Verify(proof)) = moves.proof(INTERVAL, 2, part(&bytes), ORIGINAL) else {
+        let Some(Action::Verify(proof)) = moves.proof(VERIFY_INTERVAL, 2, part(&bytes), ORIGINAL)
+        else {
             panic!("expected proof");
         };
         let verified = proof.verify(&key, |b| [b; 32])?;

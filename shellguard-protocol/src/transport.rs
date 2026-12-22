@@ -1,4 +1,4 @@
-//! One WireGuard peer and a private IPv6 path for shell messages.
+//! Paired WireGuard peers and a private IPv6 path for shell messages.
 //!
 //! A UDP address tells us where to send a packet. A pinned public key tells
 //! us which device we paired. The [Noise handshake hash][noise] tells us
@@ -77,13 +77,26 @@ pub const MAX_DATAGRAM: usize = {
 ///
 /// A welcome can contain an attachment key. This type omits `Debug` and
 /// wipes its buffer on drop. A copy you make has its own lifetime.
-pub struct Packet(Zeroizing<Vec<u8>>);
+pub struct Packet {
+    payload: Zeroizing<Vec<u8>>,
+    peer_slot: usize,
+}
+
+impl Packet {
+    /// Zero-based index of the pinned device that authenticated this packet.
+    /// Slots follow the order of distinct pins and are stable for the lifetime
+    /// of this transport, including roaming and rekey. Use them to partition
+    /// pending work. A slot does not authorize a user or identify a handshake.
+    pub fn peer_slot(&self) -> usize {
+        self.peer_slot
+    }
+}
 
 impl core::ops::Deref for Packet {
     type Target = [u8];
 
     fn deref(&self) -> &[u8] {
-        &self.0
+        &self.payload
     }
 }
 
@@ -117,6 +130,21 @@ struct PeerSlot {
     peer: PublicKey,
     tunnel: Tunnel,
     endpoint: Option<SocketAddr>,
+    // Routing hints only. Cover the eight overlapping sessions kept by
+    // iq-sanstun 0.2.1. A delayed packet must not displace the newest hash.
+    bindings: [Option<[u8; 32]>; 8],
+}
+
+impl PeerSlot {
+    fn remember(&mut self, binding: [u8; 32]) {
+        let index = self
+            .bindings
+            .iter()
+            .position(|&b| b == Some(binding))
+            .unwrap_or(self.bindings.len() - 1);
+        self.bindings[..=index].rotate_right(1);
+        self.bindings[0] = Some(binding);
+    }
 }
 
 /// A paired WireGuard transport with caller-supplied datagrams and time.
@@ -313,6 +341,7 @@ impl Peer {
                 peer,
                 tunnel,
                 endpoint: remote,
+                bindings: Default::default(),
             });
         }
         Ok(Self {
@@ -437,6 +466,7 @@ impl Peer {
                         // Keep the interface's handshake replay state across outages.
                         let config = TunnelConfig::default().with_handshake_protocol(protocol);
                         slot.tunnel = self.interface.new_tunnel(slot.peer, config, now)?;
+                        slot.bindings = Default::default();
                         if !client {
                             slot.endpoint = None;
                         } else if let Some(endpoint) = slot.endpoint
@@ -456,17 +486,29 @@ impl Peer {
         Ok(())
     }
 
-    /// Check a delayed authorization decision before allocating a PTY. This
-    /// asks sanstun for its current sending batch and reserves no counters.
-    /// The actual response also checks its own batch before sending.
+    // Looking up a route must not start batches on unrelated tunnels.
+    // A single peer can also originate traffic before receiving any data.
+    fn reply_slot(&self, binding: [u8; 32]) -> Option<usize> {
+        if self.slots.len() == 1 {
+            return Some(0);
+        }
+        self.slots
+            .iter()
+            .position(|slot| slot.bindings.contains(&Some(binding)))
+    }
+
+    /// Check a delayed authorization decision before allocating a PTY.
+    /// Only the selected tunnel's send timers can change. No counters are
+    /// reserved. The actual response checks its own batch before sending.
     pub fn can_reply_on(&mut self, binding: [u8; 32]) -> bool {
-        let now = self.now;
-        self.slots.iter_mut().any(|slot| {
-            slot.tunnel
-                .begin_encapsulate(now)
-                .ok()
-                .is_some_and(|batch| batch.handshake_hash() == binding)
-        })
+        let Some(index) = self.reply_slot(binding) else {
+            return false;
+        };
+        self.slots[index]
+            .tunnel
+            .begin_encapsulate(self.now)
+            .ok()
+            .is_some_and(|batch| batch.handshake_hash() == binding)
     }
 
     /// Inspect the current local channel. Every send must still check its own batch.
@@ -514,54 +556,33 @@ impl Peer {
 
         // A known return address and usable traffic keys are separate
         // prerequisites. Starting a handshake cannot deliver this message.
-        let (endpoint, batch) = match expected {
-            Some(binding) => {
-                let single = self.slots.len() == 1;
-                let mut found = None;
-                let mut no_session = false;
-                for slot in &mut self.slots {
-                    match slot.tunnel.begin_encapsulate(self.now) {
-                        Ok(batch) if batch.handshake_hash() == binding => {
-                            let Some(endpoint) = slot.endpoint else {
-                                return Ok(Delivery::Retry);
-                            };
-                            found = Some((endpoint, batch));
-                            break;
-                        }
-                        Ok(_) => {}
-                        Err(sanstun::Error::NoCurrentSession) => no_session = true,
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                match found {
-                    Some(pair) => pair,
-                    None if single && no_session => {
-                        self.connect(&mut emit)?;
-                        return Ok(Delivery::Retry);
-                    }
-                    None => return Ok(Delivery::BindingChanged),
-                }
+        let single = self.slots.len() == 1;
+        let index = match expected {
+            Some(binding) => match self.reply_slot(binding) {
+                Some(index) => index,
+                None => return Ok(Delivery::BindingChanged),
+            },
+            None if single => 0,
+            None => return Ok(Delivery::Retry),
+        };
+        let slot = &mut self.slots[index];
+        let Some(endpoint) = slot.endpoint else {
+            return Ok(Delivery::Retry);
+        };
+        let batch = match slot.tunnel.begin_encapsulate(self.now) {
+            Ok(batch) => batch,
+            Err(sanstun::Error::NoCurrentSession) if single => {
+                self.connect(&mut emit)?;
+                return Ok(Delivery::Retry);
             }
-            None => {
-                if self.slots.len() != 1 {
-                    return Ok(Delivery::Retry);
-                }
-                let Some(endpoint) = self.slots[0].endpoint else {
-                    return Ok(Delivery::Retry);
-                };
-                let batch = match self.slots[0].tunnel.begin_encapsulate(self.now) {
-                    Ok(batch) => batch,
-                    Err(sanstun::Error::NoCurrentSession) => {
-                        self.connect(&mut emit)?;
-                        return Ok(Delivery::Retry);
-                    }
-                    Err(error) => return Err(error.into()),
-                };
-                (endpoint, batch)
-            }
+            Err(sanstun::Error::NoCurrentSession) => return Ok(Delivery::BindingChanged),
+            Err(error) => return Err(error.into()),
         };
 
         let hash = batch.handshake_hash();
+        if expected.is_some_and(|binding| binding != hash) {
+            return Ok(Delivery::BindingChanged);
+        }
 
         // The length in this header counts the encoded message only.
         // sanstun adds transport padding outside that length. MAX_PAYLOAD
@@ -680,9 +701,12 @@ impl Peer {
                     return Ok(None);
                 }
                 let tid = data.tunnel_id();
-                let Some(slot) = self.slots.iter_mut().find(|slot| slot.tunnel.id() == tid) else {
+                let multi = self.slots.len() > 1;
+                let Some(peer_slot) = self.slots.iter().position(|slot| slot.tunnel.id() == tid)
+                else {
                     return Ok(None);
                 };
+                let slot = &mut self.slots[peer_slot];
 
                 // Select keys from the received packet. During a rekey
                 // they can belong to an earlier handshake than the one
@@ -706,6 +730,9 @@ impl Peer {
                 // Even a keepalive can establish the new return address.
                 // Only data with our exact inner header reaches the codec.
                 slot.endpoint = Some(src);
+                if multi {
+                    slot.remember(hash);
+                }
                 if let Some(Ok(Committed::Data { buffer, len })) = accepted.next()
                     && let Some(payload) = unpack(!self.client, &buffer[..len])
                 {
@@ -713,7 +740,11 @@ impl Peer {
                     if self.discard(false, hash, payload) {
                         return Ok(None);
                     }
-                    return Ok(Some((hash, Packet(Zeroizing::new(payload.to_vec())))));
+                    let packet = Packet {
+                        payload: Zeroizing::new(payload.to_vec()),
+                        peer_slot,
+                    };
+                    return Ok(Some((hash, packet)));
                 }
                 return Ok(None);
             }
@@ -806,6 +837,12 @@ impl Link {
             socket,
             clock,
         })
+    }
+
+    /// Number of distinct pinned devices. Every [`Packet::peer_slot`] from
+    /// this link is less than this count.
+    pub fn peer_count(&self) -> usize {
+        self.peer.slots.len()
     }
 
     #[cfg(feature = "test-driver")]
@@ -1511,34 +1548,36 @@ mod memory {
             }
             assert!(!resp.is_empty(), "expected handshake response");
             client.receive(addr_server, &resp, |_, _| Ok(true))?;
-            client.tick(now, |_, _| Ok(true))?;
+            client.tick(client.now, |_, _| Ok(true))?;
             Ok(())
+        };
+        let ping = |peer: &mut Peer, id| -> Result<_> {
+            let mut packet = Vec::new();
+            let sent = peer.transmit(&Msg::Ping(id), None, |bytes, _| {
+                packet.extend_from_slice(bytes);
+                Ok(true)
+            })?;
+            Ok((sent, packet))
         };
 
         handshake(&mut peer_a, &mut server, addr_a)?;
         let id_a = [0xAA; 16];
-        let mut pkt_a = Vec::new();
-        let sent_a = peer_a.transmit(&Msg::Ping(id_a), None, |bytes, _| {
-            pkt_a.extend_from_slice(bytes);
-            Ok(true)
-        })?;
+        let (sent_a, pkt_a) = ping(&mut peer_a, id_a)?;
         let (binding_a, payload_a) = server
             .receive(addr_a, &pkt_a, |_, _| Ok(true))?
             .expect("peer A ping");
+        assert_eq!(payload_a.peer_slot(), 0);
         assert_eq!(sent_a, Delivery::Sent(binding_a));
         assert!(matches!(parse(&payload_a), Some(Msg::Ping(id)) if id == id_a));
 
         // Peer B completes a handshake on the same server socket.
         handshake(&mut peer_b, &mut server, addr_b)?;
         let id_b = [0xBB; 16];
-        let mut pkt_b = Vec::new();
-        let sent_b = peer_b.transmit(&Msg::Ping(id_b), None, |bytes, _| {
-            pkt_b.extend_from_slice(bytes);
-            Ok(true)
-        })?;
+        let (sent_b, pkt_b) = ping(&mut peer_b, id_b)?;
         let (binding_b, payload_b) = server
             .receive(addr_b, &pkt_b, |_, _| Ok(true))?
             .expect("peer B ping");
+        assert_eq!(payload_b.peer_slot(), 1);
         assert_eq!(sent_b, Delivery::Sent(binding_b));
         assert!(matches!(parse(&payload_b), Some(Msg::Ping(id)) if id == id_b));
         assert_ne!(binding_a, binding_b);
@@ -1585,6 +1624,42 @@ mod memory {
                 panic!("stale binding emitted packet")
             })?,
             Delivery::BindingChanged
+        );
+
+        // Deliver A's earlier packet last, after it rekeys and roams to
+        // B's socket address. Only the actual sending batch can authorize
+        // a reply, even though both hashes select the same tunnel.
+        let (_, delayed) = ping(&mut peer_a, id_a)?;
+        let later = now + core::time::Duration::from_secs(1);
+        peer_a.tick(later, |_, _| Ok(true))?;
+        server.tick(later, |_, _| Ok(true))?;
+        handshake(&mut peer_a, &mut server, addr_b)?;
+        let (_, after_rekey) = ping(&mut peer_a, id_a)?;
+        let (current, packet) = server
+            .receive(addr_b, &after_rekey, |_, _| Ok(true))?
+            .expect("peer A after rekey");
+        assert_eq!(packet.peer_slot(), 0);
+        assert_ne!(current, binding_a);
+        let (previous, packet) = server
+            .receive(addr_b, &delayed, |_, _| Ok(true))?
+            .expect("peer A before rekey");
+        assert_eq!(packet.peer_slot(), 0);
+        assert_eq!(previous, binding_a);
+        assert!(!server.can_reply_on(previous));
+        assert_eq!(
+            server.transmit(&Msg::Pong(id_a), Some(previous), |_, _| {
+                panic!("retired binding emitted a packet")
+            })?,
+            Delivery::BindingChanged
+        );
+        assert!(server.can_reply_on(current));
+        assert!(server.can_reply_on(binding_b));
+        assert_eq!(
+            server.transmit(&Msg::Pong(id_a), Some(current), |_, dst| {
+                assert_eq!(dst, addr_b);
+                Ok(true)
+            })?,
+            Delivery::Sent(current)
         );
         Ok(())
     }

@@ -8,7 +8,7 @@
 //!
 //! # Follow the first keystroke
 //!
-//! 1. [Startup](fn@main) selects one Unix account, a paired device, and a
+//! 1. [Startup](fn@main) selects one Unix account, paired devices, and a
 //!    trusted user CA. In [the event loop](server::serve), a successful
 //!    ping demonstrates a working transport. Opening a shell takes a
 //!    [separate, signed request](handshake).
@@ -49,6 +49,7 @@ mod server;
 #[cfg(target_os = "linux")]
 mod slot;
 mod terminal;
+mod verifier;
 mod worker;
 
 use std::{
@@ -91,7 +92,7 @@ struct Cli {
     #[arg(long, requires = "status_reader", value_parser = clap::value_parser!(u32).range(1..=86400))]
     status_seconds: Option<u32>,
     /// Additional pinned peer WireGuard public key files (up to 15 extra peers).
-    /// Repeat to allow multiple devices on this listener socket.
+    /// All devices share the same account and login policy. Unavailable with privsep.
     #[arg(long = "extra-peer", value_name = "PATH")]
     extra_peer: Vec<PathBuf>,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
@@ -275,13 +276,10 @@ impl Cli {
 
     fn validate_extra_peer(&self) -> Result<()> {
         if !self.extra_peer.is_empty() {
-            let is_listener = match &self.command {
-                None => true,
-                #[cfg(target_os = "linux")]
-                Some(Command::Privsep { .. }) => true,
-                _ => false,
-            };
-            ensure!(is_listener, "--extra-peer requires a listener");
+            ensure!(
+                self.command.is_none(),
+                "--extra-peer requires an ordinary listener"
+            );
             ensure!(
                 self.extra_peer.len() < shellguard_protocol::MAX_PEERS,
                 "too many --extra-peer entries (max {})",
@@ -403,21 +401,14 @@ fn main() -> Result<()> {
     let bound = socket.local_addr()?;
     let secret = keys::secret(&dir)?;
     let mut peers = vec![keys::peer(&dir)?];
-    if !cli.extra_peer.is_empty() {
+    for path in &cli.extra_peer {
+        let key = keys::peer_file(path)?;
         ensure!(
-            cli.extra_peer.len() < shellguard_protocol::MAX_PEERS,
-            "too many --extra-peer entries (max {})",
-            shellguard_protocol::MAX_PEERS - 1
+            !peers.contains(&key),
+            "duplicate peer key in {}",
+            path.display()
         );
-        for path in &cli.extra_peer {
-            let key = keys::peer_file(path)?;
-            ensure!(
-                !peers.contains(&key),
-                "duplicate peer key in {}",
-                path.display()
-            );
-            peers.push(key);
-        }
+        peers.push(key);
     }
     let link = if peers.len() == 1 {
         Link::new_with_protocol(socket, None, secret, peers[0], protocol)?
@@ -604,14 +595,14 @@ mod tests {
     }
 
     #[test]
-    fn extra_peer_allowed_on_privsep_and_rejected_on_helpers() {
+    fn extra_peer_rejected_on_privsep_and_helpers() {
         let subject = Owner::Sha256([1; 32]).to_string();
 
         // Permitted on ordinary listener
         let ordinary = Cli::try_parse_from(["sgd", "--extra-peer", "/etc/sg/b.pub"]).unwrap();
         assert!(ordinary.validate_extra_peer().is_ok());
 
-        // Permitted on Linux privsep listener
+        // Privsep enrollment authorizes a single device.
         let privsep = Cli::try_parse_from([
             "sgd",
             "--extra-peer",
@@ -627,7 +618,7 @@ mod tests {
             "watcher",
         ])
         .unwrap();
-        assert!(privsep.validate_extra_peer().is_ok());
+        assert!(privsep.validate_extra_peer().is_err());
 
         // Rejected on all non-listener subcommands
         let helpers: &[&[&str]] = &[
@@ -654,7 +645,8 @@ mod tests {
             .unwrap();
             let err = cli.validate_extra_peer().unwrap_err();
             assert!(
-                err.to_string().contains("--extra-peer requires a listener"),
+                err.to_string()
+                    .contains("--extra-peer requires an ordinary listener"),
                 "unexpected error for {sub:?}: {err}"
             );
         }

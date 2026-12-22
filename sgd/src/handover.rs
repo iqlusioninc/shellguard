@@ -13,15 +13,14 @@
 //!    live predecessor again and advances the epoch. Only then may
 //!    [`Handover::confirm`] issue the acknowledgment.
 
-use crate::reply::{ReplyPath, ServerLink};
+use crate::{
+    reply::{ReplyPath, ServerLink},
+    verifier::Verifier,
+};
 use anyhow::Result;
 use shellguard_protocol::{Id, Msg, handover::HandoverKey, keys::random};
 use shellguard_server::handover::{self, Action};
-use std::{
-    sync::Arc,
-    thread::{self, JoinHandle},
-    time::Instant,
-};
+use std::{sync::Arc, thread, time::Instant};
 
 /// A short borrow of the current attachment. The listener retains
 /// ownership and can revoke it while verification is in progress.
@@ -39,21 +38,19 @@ type Verified = handover::Verified<ReplyPath>;
 /// acknowledgment retries, all timed from a common monotonic origin.
 pub struct Handover {
     origin: Instant,
-    moves: handover::Handover<ReplyPath>,
-    verifying: Option<JoinHandle<Option<Verified>>>,
-}
-
-impl Default for Handover {
-    fn default() -> Self {
-        Self {
-            origin: Instant::now(),
-            moves: handover::Handover::default(),
-            verifying: None,
-        }
-    }
+    moves: Vec<handover::Handover<ReplyPath>>,
+    verifier: Verifier<Verified>,
 }
 
 impl Handover {
+    pub fn new(link: &ServerLink) -> Self {
+        Self {
+            origin: Instant::now(),
+            moves: link.peer_states(),
+            verifier: Verifier::default(),
+        }
+    }
+
     pub fn receive(
         &mut self,
         link: &mut ServerLink,
@@ -65,8 +62,9 @@ impl Handover {
             return Ok(());
         }
         let now = self.origin.elapsed();
+        let moves = &mut self.moves[binding.slot()];
         if let Msg::MoveHello(attempt) = msg {
-            let reply = self.moves.challenge(now, attempt, binding, random)?;
+            let reply = moves.challenge(now, attempt, binding, random)?;
             binding.send(link, reply)?;
             return Ok(());
         }
@@ -80,7 +78,13 @@ impl Handover {
             binding: active.binding,
             epoch: active.epoch,
         };
-        match self.moves.proof(now, binding, msg, predecessor) {
+        match moves.proof_with_capacity(
+            now,
+            binding,
+            msg,
+            predecessor,
+            self.verifier.available(now),
+        ) {
             Some(Action::Retry(reply)) => {
                 binding.send(link, reply)?;
             }
@@ -94,11 +98,8 @@ impl Handover {
                         let key = key.upgrade()?;
                         proof.verify(&key, ReplyPath::hash).ok()
                     });
-                match task {
-                    Ok(task) => self.verifying = Some(task),
-                    Err(_) => {
-                        self.moves.finish(self.origin.elapsed(), None);
-                    }
+                if self.verifier.start(now, binding, task).is_err() {
+                    moves.finish(self.origin.elapsed(), None);
                 }
             }
             None => {}
@@ -109,12 +110,12 @@ impl Handover {
     /// Return a proposed move. The listener may still reject it if the
     /// original attachment changed while verification was in flight.
     pub fn poll(&mut self, link: &mut ServerLink) -> Option<Commit> {
-        self.moves.expire(self.origin.elapsed());
-        if !self.verifying.as_ref().is_some_and(JoinHandle::is_finished) {
-            return None;
+        let now = self.origin.elapsed();
+        for moves in &mut self.moves {
+            moves.expire(now);
         }
-        let verified = self.verifying.take()?.join().ok().flatten();
-        self.moves
+        let (path, verified) = self.verifier.poll()?;
+        self.moves[path.slot()]
             .finish(self.origin.elapsed(), verified)
             .filter(|mv| mv.to.is_current(link))
     }
@@ -122,7 +123,7 @@ impl Handover {
     /// Record an already committed move and send the ACK on its successor.
     pub fn confirm(&mut self, link: &mut ServerLink, commit: Commit) -> Result<()> {
         let binding = commit.to;
-        if let Some(msg) = self.moves.confirm(self.origin.elapsed(), commit) {
+        if let Some(msg) = self.moves[binding.slot()].confirm(self.origin.elapsed(), commit) {
             binding.send(link, msg)?;
         }
         Ok(())
