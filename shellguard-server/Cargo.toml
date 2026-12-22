@@ -21,8 +21,10 @@ anyhow.workspace = true
 shellguard-protocol.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(kani)'.dependencies]
+shikaku = "0.1.0"
+
 [dev-dependencies]
-proptest = { version = "1", default-features = false, features = ["std"] }
 shikaku = "0.1.0"
 shellguard-client.workspace = true
 

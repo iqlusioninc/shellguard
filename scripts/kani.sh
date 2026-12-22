@@ -40,6 +40,9 @@ verify libraries '{
     "jobs::proofs::start_consumes_only_the_exact_live_plan_once": 3,
     "jobs::proofs::status_requires_a_live_reader_at_query_and_delivery": 4,
     "jobs::proofs::status_retry_preserves_the_snapshot_but_rechecks_the_grant": 5,
+    "login::proofs::shikaku::fixed_status_matches_relation": 3,
+    "login::proofs::shikaku::first_release_and_immediate_retry": 9,
+    "login::proofs::shikaku::retry_step_preserves_the_original_decision": 9,
     "login::proofs::status_does_not_change_owner_recovery": 7,
     "login::proofs::welcome_requires_current_certificate_when_recorded": 2,
     "login::proofs::welcome_retry_requires_the_original_live_exchange": 2

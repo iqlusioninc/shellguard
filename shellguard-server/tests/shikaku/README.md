@@ -11,10 +11,28 @@ observe a summary of this job? The [Lean theorem][proof] relates these
 the independent [authorization relation][relation]. It does not prove
 the Rust interpreter, the test's input mapping, or ShellGuard correct.
 
-The Rust driver checks a successful admission and each delivery. It
-supplies monotonic nanoseconds, Unix seconds, and synthetic identities.
-It models retention and exact retries separately. The program never
-selects the snapshot or decides whether a refusal gets a reply.
+The [Kani comparisons](../../../docs/KANI.md#comparing-status-decisions-with-shikaku)
+check this fixed program with the Rust interpreter on every fact
+table. The same independent Rust predicate is used to check the
+server. Review its correspondence with the Lean relation and the
+entry slots whenever the policy changes.
+
+The ordinary Rust driver checks enrollment, admission, the first reply and retries.
+It supplies monotonic nanoseconds, Unix seconds, and synthetic identities.
+The driver models retention and exact retries separately. The program
+never selects the snapshot or decides whether a refusal gets a reply.
+
+The certificate can expire between taking a snapshot and recording the
+decision. A refused snapshot must stay unavailable even if the wall clock
+moves back. On retry the daemon samples time separately for housekeeping
+and packet processing. An entry that survived housekeeping can still be
+ineligible when the packet arrives. Missing Unix time fails closed in
+the host before the predicate can be evaluated.
+
+The driver also checks the return value of `Window::expire`. The daemon
+uses that event to release the reserved buffers and begin retention.
+Inspection alone can report `Cancelled` from the clock even if the host
+never received the event.
 
 ## Check the fixture
 
@@ -28,17 +46,27 @@ lake env lean --run Main.lean compile ../examples/grant.shikaku ../grant.shk
 lake env lean --run Main.lean compile "$fixture/status.shikaku" ../status.shk
 lake env lean --run Check.lean --binaries ../grant.shk ../status.shk
 cmp ../status.shk "$fixture/status.shk"
+(cd "$fixture" && sha256sum status.shikaku status.shk)
 ```
 
-For an intentional update, review the source, entry slots, proof,
-and instruction budget together before replacing the fixture.
+The [protocol workflow](../../../.github/workflows/shellguard-protocol.yml)
+pins both files to catch drift without installing Lean. For an intentional
+update, review the source, entry slots, proof, and instruction budget
+together. Update the pins only after the comparisons above pass.
 The normal ShellGuard test run needs only Cargo.
 
 To check that the comparison catches a disagreement, use a disposable
 copy. Delete `require !facts.revoked;` from its source, compile that
-copy over its test bytecode, and run the retry test. A valid admission
-followed by revocation and an exact retry must now disagree: ShellGuard
-denies and the altered predicate permits disclosure. Discard the copy.
+copy over its test bytecode, and run `delivery_boundaries`. A valid
+admission followed by revocation and an exact retry must now disagree.
+ShellGuard denies and the altered predicate permits disclosure.
+
+For a control with the same instruction count, change the owner slot
+to the start of the certificate interval in a copy of the bytecode
+(byte offset 15, from 1 to 3). Run `fixed_status_matches_relation`.
+Require a counterexample to the evaluation assertion. A build failure,
+a checksum mismatch or an unreachable cover does not count. Discard
+the changed files.
 
 [source]: https://github.com/shikaku-lang/shikaku/blob/d0ff4f376c352276aa1caa31b7198a6e54f8210221b7cf6471360d10c08bb13e/examples/status.shikaku
 [proof]: https://github.com/shikaku-lang/shikaku/blob/d0ff4f376c352276aa1caa31b7198a6e54f8210221b7cf6471360d10c08bb13e/lean/Shikaku/Status.lean#L94

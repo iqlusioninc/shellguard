@@ -5,7 +5,6 @@
 //! From its lean directory: lake env lean --run Main.lean compile ../examples/status.shikaku status.shk
 //! Compare with lean/Shikaku/Status.lean (program, cost, decision_iff).
 
-use proptest::prelude::*;
 use shellguard_protocol::{
     Id, LoginReply, MAX_PAYLOAD, Msg, SessionRequest,
     jobs::{JobRef, OperationId, Reply, Request, State, Summary},
@@ -17,7 +16,10 @@ use shellguard_server::{
     login::{Action, Admission, Login, Time},
 };
 use shikaku::{Facts, Program};
-use std::time::Duration;
+use std::{sync::LazyLock, time::Duration};
+
+static STATUS: LazyLock<Program<'static>> =
+    LazyLock::new(|| Program::validate(include_bytes!("shikaku/status.shk")).unwrap());
 
 const OWNER: u64 = 1;
 const READER: u64 = 2;
@@ -56,20 +58,17 @@ const FIRST: Sample = Sample {
     unix: FROM,
 };
 
-fn allowed(subject: u64, job: JobRef, lifetime: u64, t: Sample) -> bool {
+fn allowed(owner: u64, subject: u64, job: JobRef, lifetime: u64, t: Sample) -> bool {
     // Follow the entry table in status.shikaku. An error is a broken
     // fixture, never a denial that could make the comparison pass.
     let facts = Facts {
         flags: &[t.bound, t.revoked],
         words: &[
-            READER, OWNER, subject, FROM, t.unix, UNTIL, CLAIM, lifetime, t.elapsed,
+            READER, owner, subject, FROM, t.unix, UNTIL, CLAIM, lifetime, t.elapsed,
         ],
         ids: &[job.0, JOB.0, t.window, WINDOW],
     };
-    Program::validate(include_bytes!("shikaku/status.shk"))
-        .unwrap()
-        .evaluate(facts, 34)
-        .unwrap()
+    STATUS.evaluate(facts, 34).unwrap()
 }
 
 fn claimed(id: Id, lifetime: u64) -> Window<u64, u8> {
@@ -94,6 +93,32 @@ fn claimed(id: Id, lifetime: u64) -> Window<u64, u8> {
 }
 
 #[test]
+fn enrollment_requires_a_distinct_reader_and_nonempty_lease() {
+    // At claim time all other conditions hold. Vary the grant's owner
+    // independently of the subject presenting the request.
+    let at_claim = Sample {
+        elapsed: CLAIM,
+        ..FIRST
+    };
+    for owner in [OWNER, READER] {
+        for lifetime in [0, 1] {
+            let enrolled = Window::<_, u8>::with_status_reader(
+                owner,
+                WINDOW,
+                Duration::ZERO,
+                READER,
+                ns(lifetime),
+            );
+            assert_eq!(
+                enrolled.is_some(),
+                allowed(owner, READER, JOB, lifetime, at_claim),
+                "owner={owner}, lifetime={lifetime}"
+            );
+        }
+    }
+}
+
+#[test]
 fn admission_boundaries() {
     let lifetime = 10 * SEC;
     let end = CLAIM + lifetime;
@@ -113,7 +138,7 @@ fn admission_boundaries() {
                     let receipt = w.status(&subject, job, ns(elapsed), || unreachable!());
                     assert_eq!(
                         receipt.is_some(),
-                        allowed(subject, job, lifetime, t),
+                        allowed(OWNER, subject, job, lifetime, t),
                         "subject={subject}, job={job:?}, sample={t:?}"
                     );
                 }
@@ -122,19 +147,32 @@ fn admission_boundaries() {
     }
 }
 
+fn clock(elapsed: u64, unix: Option<u64>) -> Time {
+    Time {
+        elapsed: ns(elapsed),
+        unix,
+    }
+}
+
 fn receive(login: &mut Login<u8>, now: Time, path: u8, msg: Msg<'_>) -> Option<Action<u8>> {
+    login.expire(now, None);
+    receive_after_expiry_check(login, now, path, msg)
+}
+
+fn receive_after_expiry_check(
+    login: &mut Login<u8>,
+    now: Time,
+    path: u8,
+    msg: Msg<'_>,
+) -> Option<Action<u8>> {
     let mut buf = [0; MAX_PAYLOAD];
     let bytes = msg.encode(&mut buf).unwrap();
-    login.expire(now, None);
     login.receive(now, path, (bytes, parse_jobs(bytes).unwrap()))
 }
 
-fn admit(window: &Window<u64, u8>) -> Login<u8> {
+fn record_at(window: &Window<u64, u8>, recorded: Time) -> (Login<u8>, Admission) {
     let mut login = Login::default();
-    let now = Time {
-        elapsed: ns(ADMIT),
-        unix: Some(FROM),
-    };
+    let now = clock(ADMIT, Some(FROM));
     let query = SessionRequest::Jobs(Request::Status(JOB));
     let hello = Msg::Hello(ATTEMPT, 0, 0, query);
     let Some(Action::Challenge(offer)) = receive(&mut login, now, PATH, hello) else {
@@ -149,9 +187,18 @@ fn admit(window: &Window<u64, u8>) -> Login<u8> {
     let pending = window
         .status(&READER, JOB, now.elapsed, || unreachable!())
         .unwrap();
-    let Admission::Status(first) =
-        login.record(now, decision, Admission::Status(pending), Some(FROM..UNTIL))
-    else {
+    let reply = login.record(
+        recorded,
+        decision,
+        Admission::Status(pending),
+        Some(FROM..UNTIL),
+    );
+    (login, reply)
+}
+
+fn admit(window: &Window<u64, u8>) -> Login<u8> {
+    let now = clock(ADMIT, Some(FROM));
+    let (login, Admission::Status(first)) = record_at(window, now) else {
         panic!("missing receipt");
     };
     assert_eq!(
@@ -159,6 +206,83 @@ fn admit(window: &Window<u64, u8>) -> Login<u8> {
         Some(Reply::Summary(JOB, Summary::Pending))
     );
     login
+}
+
+#[test]
+fn certificate_can_expire_before_the_first_reply() {
+    let lifetime = 20 * SEC;
+    let window = claimed(WINDOW, lifetime);
+    // The query was valid at FIRST. The dispatcher samples both clocks
+    // again at record(), whose return value drives the very first send.
+    let elapsed = ADMIT + 1;
+    let bounds = [
+        Some(FROM - 1),
+        Some(FROM),
+        Some(UNTIL - 1),
+        Some(UNTIL),
+        None,
+    ];
+    for unix in bounds {
+        let recorded = clock(elapsed, unix);
+        let permit = unix.is_some_and(|unix| {
+            let t = Sample {
+                unix,
+                elapsed,
+                ..FIRST
+            };
+            allowed(OWNER, READER, JOB, lifetime, t)
+        });
+        let (mut login, first) = record_at(&window, recorded);
+        if permit {
+            let Admission::Status(receipt) = first else {
+                panic!("lost first reply")
+            };
+            assert_eq!(
+                window.resolve_status(receipt, recorded.elapsed),
+                Some(Reply::Summary(JOB, Summary::Pending))
+            );
+        } else {
+            assert_eq!(first, Admission::Reply(LoginReply::Denied), "unix={unix:?}");
+        }
+
+        // A clock correction must not resurrect a rejected snapshot.
+        let retry = clock(elapsed + 1, Some(FROM));
+        let action = receive(&mut login, retry, PATH, Msg::Proof(ATTEMPT, b"proof"));
+        if permit {
+            assert!(matches!(action, Some(Action::Retry(ATTEMPT, cached)) if cached == first));
+        } else {
+            assert!(action.is_none(), "cached a refused snapshot at {unix:?}");
+        }
+    }
+}
+
+#[test]
+fn retry_rechecks_time_after_housekeeping() {
+    let lifetime = 20 * SEC;
+    let window = claimed(WINDOW, lifetime);
+    for (delay, unix) in [(CACHE - 1, FROM), (CACHE, FROM), (1, UNTIL), (1, FROM - 1)] {
+        let mut login = admit(&window);
+        let elapsed = ADMIT + delay;
+        // sgd calls expire() and receive() with separate clock readings.
+        login.expire(clock(elapsed - 1, Some(FROM)), None);
+        let sample = Sample {
+            elapsed,
+            unix,
+            bound: delay < CACHE,
+            ..FIRST
+        };
+        let now = clock(elapsed, Some(unix));
+        let action =
+            receive_after_expiry_check(&mut login, now, PATH, Msg::Proof(ATTEMPT, b"proof"));
+        if allowed(OWNER, READER, JOB, lifetime, sample) {
+            assert!(matches!(
+                action,
+                Some(Action::Retry(ATTEMPT, Admission::Status(_)))
+            ));
+        } else {
+            assert!(action.is_none(), "stale retry at {sample:?}");
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -185,7 +309,7 @@ fn check(lifetime: u64, steps: &[Step]) {
     // Reuse the job deliberately to isolate the window check.
     let other = claimed([2; 16], lifetime);
     let mut login = admit(&original);
-    assert!(allowed(READER, JOB, lifetime, FIRST));
+    assert!(allowed(OWNER, READER, JOB, lifetime, FIRST));
     let mut elapsed = ADMIT;
     let mut revoked = false;
     let mut retained = true;
@@ -196,12 +320,15 @@ fn check(lifetime: u64, steps: &[Step]) {
         revoke,
     } in steps
     {
+        let previous = elapsed;
         elapsed += delay;
-        let now = Time {
-            elapsed: ns(elapsed),
-            unix: Some(unix),
-        };
-        original.expire(now.elapsed);
+        let now = clock(elapsed, Some(unix));
+        // Both inspection paths can report Cancelled from the clock alone.
+        // The host needs the transition exactly once to release its buffers.
+        assert_eq!(
+            original.expire(now.elapsed),
+            previous < DEADLINE && elapsed >= DEADLINE
+        );
         if revoke {
             original.revoke_status();
         }
@@ -218,7 +345,7 @@ fn check(lifetime: u64, steps: &[Step]) {
             elapsed,
             unix,
         };
-        let disclose = allowed(READER, JOB, lifetime, t);
+        let disclose = allowed(OWNER, READER, JOB, lifetime, t);
         // Expiration discards the entry even if wall time later moves back.
         retained &= elapsed - ADMIT < CACHE && (FROM..UNTIL).contains(&unix);
 
@@ -266,7 +393,8 @@ fn check(lifetime: u64, steps: &[Step]) {
                 .and_then(|r| original.resolve_status(r, now.elapsed));
             assert_eq!(
                 answer,
-                allowed(READER, JOB, lifetime, fresh).then_some(Reply::Summary(JOB, summary)),
+                allowed(OWNER, READER, JOB, lifetime, fresh)
+                    .then_some(Reply::Summary(JOB, summary)),
                 "fresh {fresh:?}"
             );
         }
@@ -357,36 +485,5 @@ fn every_five_retry_schedule() {
             event
         });
         check(6 * SEC, &steps);
-    }
-}
-
-fn step() -> impl Strategy<Value = Step> {
-    let delay = prop_oneof![
-        Just(0),
-        Just(1),
-        Just(2 * SEC),
-        Just(CACHE - 1),
-        Just(CACHE),
-        0..4 * SEC
-    ];
-    let unix = prop_oneof![4 => FROM..UNTIL, 2 => Just(FROM), 1 => Just(FROM-1), 1 => Just(UNTIL)];
-    let change = prop_oneof![6 => Just(Exact), 1 => Just(Path), 1 => Just(Attempt), 1 => Just(Packet), 1 => Just(Window)];
-    (delay, unix, change, prop::bool::weighted(0.125)).prop_map(|(delay, unix, change, revoke)| {
-        Step {
-            delay,
-            unix,
-            change,
-            revoke,
-        }
-    })
-}
-
-proptest! {
-    #[test]
-    fn retry_traces(
-        lifetime in prop_oneof![Just(SEC+1), Just(3*SEC), Just(16*SEC), SEC+1..30*SEC],
-        steps in prop::collection::vec(step(), 1..=8),
-    ) {
-        check(lifetime, &steps);
     }
 }

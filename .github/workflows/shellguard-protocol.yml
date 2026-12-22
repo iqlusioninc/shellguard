@@ -41,6 +41,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # See shellguard-server/tests/shikaku/README.md before changing either pin.
+      - name: Check the reviewed Shikaku source and program
+        working-directory: shellguard-server/tests/shikaku
+        run: |
+          sha256sum --check <<'EOF'
+          400a5287e3cb5c3c92061c60f62e9e6fa08e86b31c129e8d6ca4b2797f671f0c  status.shikaku
+          0faaa63d7339f0b5fc046fabd202492c8d20a4908ad72ff90041edd530a0c845  status.shk
+          EOF
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable

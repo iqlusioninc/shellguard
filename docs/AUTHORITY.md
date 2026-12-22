@@ -256,9 +256,13 @@ checks the owner's reservation after every step.
 
 Run `cargo test --locked -p shellguard-server --test shikaku`. This covers
 all five-step sequences over eight fixed retry events from one admitted
-state, plus randomized histories of up to eight attempts. The harness
-assumes a verified query and supplies synthetic proof bytes. It does not
-check the daemon's private types, concurrent signals, or actual sends.
+state. The [Kani comparisons](KANI.md#comparing-status-decisions-with-shikaku)
+check the fixed interpreter program on every fact table and compare
+server transitions with the same authorization relation. A separate
+retry step checks that the cache preserves the original receipt or
+drops it without replacement. These checks assume a verified query
+and synthetic proof bytes. They exclude the daemon's private types,
+concurrent signals and actual sends.
 The [fixture notes](../shellguard-server/tests/shikaku/README.md) describe
 the proof boundary and how to regenerate the bytecode.
 
