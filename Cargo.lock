@@ -169,6 +169,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cap-async"
+version = "0.1.0-pre"
+dependencies = [
+ "anyhow",
+ "cap-fs-ext",
+ "cap-std",
+ "rand",
+ "rustix",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
+
+[[package]]
 name = "cap-fs-ext"
 version = "4.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1325,6 +1339,7 @@ dependencies = [
  "shellguard-protocol",
  "shellguard-server",
  "signal-hook",
+ "tokio",
  "zeroize",
 ]
 
@@ -1416,9 +1431,11 @@ name = "shellguard-network"
 version = "0.1.0-pre"
 dependencies = [
  "anyhow",
+ "cap-async",
  "cap-fs-ext",
  "cap-std",
  "clap",
+ "jiff",
  "libc",
  "nix",
  "rustix",

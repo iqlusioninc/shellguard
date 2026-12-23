@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "cap-async",
     "shellguard",
     "shellguard-client",
     "shellguard-network",
@@ -9,7 +10,7 @@ members = [
     "sgd",
 ]
 
-# Select the experimental adapter through a binary's network feature.
+# Select the file adapter and private TCP services through the network feature.
 # An explicit --workspace still includes it for CI and packaging.
 default-members = [
     "shellguard",

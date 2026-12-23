@@ -347,6 +347,10 @@ impl Slot {
         self.foreground.contains(&group)
     }
 
+    pub fn awaiting_exit(&self) -> bool {
+        self.exit.is_none()
+    }
+
     pub fn try_wait(&mut self) -> Result<Option<Exit>> {
         if self.exit.is_none() && readable(self, Some(Duration::ZERO))? {
             let mut buf = [0; 64];
@@ -429,18 +433,15 @@ fn run_shell(
             mask.add(signal);
         }
         mask.thread_block()?;
+        let events = worker::ChildEvents::new()?;
         slot.started(child.id())?;
-        loop {
-            if let Some(status) = child.try_wait()? {
-                return slot.finished(match status.code() {
-                    Some(c) => Exit::Code(c as u8),
-                    None => Exit::Signal(status.signal().context("shell signal")? as u8),
-                });
-            }
-            if readable(slot, Some(Duration::from_millis(25)))? {
-                return Ok(());
-            }
+        if let Some(status) = events.shell(slot, &mut child)? {
+            slot.finished(match status.code() {
+                Some(c) => Exit::Code(c as u8),
+                None => Exit::Signal(status.signal().context("shell signal")? as u8),
+            })?;
         }
+        Ok(())
     })();
     if worker::still_running(&mut child)? {
         let _ = child.kill();

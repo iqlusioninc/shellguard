@@ -19,6 +19,7 @@
 
 use crate::{
     handshake::Validity,
+    reactor::{Descriptor, Interests},
     worker::{Reaper, Worker},
 };
 use std::collections::BTreeSet;
@@ -105,7 +106,8 @@ impl ResumeSession {
 /// Both outlive the viewer's network connection.
 pub struct Terminal {
     worker: ShellWorker,
-    reader: BufReader<File>,
+    reader: BufReader<Descriptor>,
+    output: Drain,
     emulator: Emulator,
     signals: SignalParser,
     resume: Option<ResumeSession>,
@@ -160,7 +162,7 @@ impl Terminal {
             let emulator = Emulator::new(rows, cols)?;
             let slot = reaper.take_slot()?;
             let (master, slave) = slot.open_pty()?;
-            Self::prepare(&master, cols, rows)?;
+            let master = Self::prepare(master, cols, rows)?;
             let worker = ShellWorker::Split(slot.shell(slave, grant)?);
             return Ok(Self::new(master, worker, emulator, None));
         }
@@ -188,8 +190,7 @@ impl Terminal {
         for fd in [&pair.master, &pair.slave] {
             rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
         }
-        let master = File::from(pair.master);
-        Self::prepare(&master, cols, rows)?;
+        let master = Self::prepare(pair.master.into(), cols, rows)?;
 
         let resume = ResumeSession::provision(&mut cmd, programs)?;
 
@@ -206,18 +207,19 @@ impl Terminal {
 
     /// Publish the initial size before the shell can query it. Only the
     /// listener's end needs nonblocking I/O to service several PTYs.
-    fn prepare(master: &File, cols: NonZeroU16, rows: NonZeroU16) -> Result<()> {
-        tcsetwinsize(master, size(cols, rows))?;
+    fn prepare(master: File, cols: NonZeroU16, rows: NonZeroU16) -> Result<Descriptor> {
+        tcsetwinsize(&master, size(cols, rows))?;
         let flags = OFlag::from_bits_retain(fcntl(master.as_raw_fd(), FcntlArg::F_GETFL)?);
         fcntl(
             master.as_raw_fd(),
             FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK),
         )?;
-        Ok(())
+        // Check the master before handing the slave to either kind of worker.
+        Ok(Descriptor::new(master)?)
     }
 
     fn new(
-        master: File,
+        master: Descriptor,
         worker: ShellWorker,
         emulator: Emulator,
         resume: Option<ResumeSession>,
@@ -225,6 +227,7 @@ impl Terminal {
         Self {
             worker,
             reader: BufReader::with_capacity(1024, master),
+            output: Drain::Yielded,
             emulator,
             signals: SignalParser::new(),
             resume,
@@ -276,6 +279,35 @@ impl Terminal {
         self.emulator.with(|_| panic!("synthetic terminal failure"))
     }
 
+    /// Request a turn without touching the PTY. Only the session owner
+    /// can retry a write after checking the current grant.
+    pub fn interests(&self, wait: &mut Interests, write_pending: bool) -> io::Result<()> {
+        // The budget can end in a buffered chunk or on its last byte.
+        // In both cases more work may exist without another kernel wake.
+        if self.output == Drain::Yielded {
+            wait.again();
+            return Ok(());
+        }
+
+        // A split worker reports status on a separate channel. Even if
+        // the PTY slave closed first, we still need that notification.
+        #[cfg(target_os = "linux")]
+        if let ShellWorker::Split(slot) = &self.worker {
+            wait.slot(slot)?;
+        }
+
+        // HUP can remain readable until the worker reports exit. The
+        // next maintenance or child wake also checks a reopened slave.
+        if self.output == Drain::Waiting {
+            let master = self.reader.get_ref();
+            wait.readable(master);
+            if write_pending {
+                wait.writable(master);
+            }
+        }
+        Ok(())
+    }
+
     /// Poll even while disconnected. Limit each turn so a continuously
     /// readable PTY cannot monopolize the loop that also delivers Ctrl-C.
     pub fn exited(&mut self) -> Result<bool> {
@@ -296,25 +328,32 @@ impl Terminal {
             let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
             Some((session, now.as_secs()))
         });
-        let drained = self.emulator.with(|parser| {
+        self.output = self.emulator.with(|parser| {
             drain(parser, &mut self.signals, resume, &mut self.reader, || {
                 start.elapsed() >= DRAIN_BUDGET
             })
         })??;
-        Ok(exited && drained)
+        Ok(exited && self.output != Drain::Yielded)
     }
 }
 
-/// Return true after draining the output currently available. A single byte
-/// can finish a costly terminal command, so check elapsed time after each
-/// byte. One parser operation can still overrun this cooperative budget.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Drain {
+    Yielded,
+    Waiting,
+    HungUp,
+}
+
+/// A single byte can finish a costly terminal command, so check elapsed
+/// time after each byte. One parser operation can still overrun this
+/// cooperative budget.
 fn drain(
     parser: &mut vt100::Parser,
     signals: &mut SignalParser,
     resume: Option<(&ResumeSession, u64)>,
     reader: &mut impl BufRead,
     mut should_yield: impl FnMut() -> bool,
-) -> io::Result<bool> {
+) -> io::Result<Drain> {
     let allow = |id: &str| resume.is_some_and(|(session, _)| session.programs.contains(id));
     let context = resume.map(|(session, now)| {
         (
@@ -327,12 +366,12 @@ fn drain(
     });
     loop {
         let bytes = match reader.fill_buf() {
-            Ok([]) => return Ok(true),
+            Ok([]) => return Ok(Drain::HungUp),
             Ok(bytes) => bytes,
             // Linux reports a closed slave as EIO on the master.
-            Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => return Ok(true),
-            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(true),
-            Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(false),
+            Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => return Ok(Drain::HungUp),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Drain::Waiting),
+            Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(Drain::Yielded),
             Err(e) => return Err(e),
         };
         let len = bytes.len();
@@ -346,7 +385,7 @@ fn drain(
             if should_yield() {
                 // Leave the exact unread suffix buffered for the next turn.
                 reader.consume(index + 1);
-                return Ok(false);
+                return Ok(Drain::Yielded);
             }
         }
         reader.consume(len);
@@ -532,21 +571,21 @@ mod tests {
         let mut reader = BufReader::with_capacity(7, data);
         let mut signals = SignalParser::new();
         for _ in data {
-            assert!(!drain(
+            assert_eq!(
+                drain(&mut actual, &mut signals, None, &mut reader, || true)?,
+                Drain::Yielded
+            );
+        }
+        assert_eq!(
+            drain(
                 &mut actual,
                 &mut signals,
                 None,
                 &mut reader,
-                || true
-            )?);
-        }
-        assert!(drain(
-            &mut actual,
-            &mut signals,
-            None,
-            &mut reader,
-            || unreachable!()
-        )?);
+                || unreachable!()
+            )?,
+            Drain::HungUp
+        );
         assert_eq!(
             actual.screen().state_formatted(),
             expected.screen().state_formatted()
@@ -605,6 +644,46 @@ mod tests {
         Ok(())
     }
 
+    #[tokio::test]
+    async fn pty_wakes_for_output_and_quiets_after_hangup() -> Result<()> {
+        async fn ready(term: &Terminal, write: bool) -> io::Result<()> {
+            let mut wait = Interests::default();
+            term.interests(&mut wait, write)?;
+            wait.wait(std::future::pending()).await
+        }
+        let mut term = test_terminal("/bin/sh", &[])?;
+        while term.output == Drain::Yielded {
+            tokio::time::timeout(Duration::from_secs(5), ready(&term, false)).await??;
+            assert!(!term.exited()?);
+        }
+        // Clear the echoed command and write a marker that is absent
+        // from the echo. No client packet or maintenance wake drives us.
+        let cmd = b"printf '\\033[2J\\033[H\\141\\142\\143'; exec /bin/cat\r";
+        assert_eq!(term.input(cmd)?, cmd.len());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                ready(&term, false).await?;
+                ensure!(!term.exited()?, "shell exited before repaint");
+                if term.emulator.with(|parser| parser.screen().contents())? == "abc" {
+                    return Ok::<(), anyhow::Error>(());
+                }
+            }
+        })
+        .await??;
+
+        // Simulate EOF before the worker reports exit. A persistent HUP
+        // must not schedule a busy loop, even with unwritten input.
+        term.output = Drain::HungUp;
+        for write in [false, true] {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(10), ready(&term, write))
+                    .await
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn ctrl_c_interrupts_a_continuously_writing_pty() -> Result<()> {
         let mut term = test_terminal("yes", &[])?;
@@ -651,13 +730,14 @@ mod tests {
             let mac = osc7577_mac_hex(body, &signer.token);
             let bytes = format!("\x1b]7577;{body}:mac={mac}\x07");
             let mut reader = BufReader::with_capacity(3, bytes.as_bytes());
-            while !drain(
+            while drain(
                 &mut parser,
                 &mut signals,
                 Some((&session, now)),
                 &mut reader,
                 || true,
-            )? {}
+            )? == Drain::Yielded
+            {}
             Ok(signals.signals().rev)
         };
         let set = "time=100:seq=1:program=demo";

@@ -154,6 +154,19 @@ impl<B> Default for Handover<B> {
 }
 
 impl<B: Copy + Eq> Handover<B> {
+    /// Earliest offer or receipt expiry on the clock used by [Self::expire].
+    /// An in-flight proof retains its own offer snapshot until [Self::finish].
+    /// Only the current pending offer schedules a challenge timeout.
+    pub fn deadline(&self) -> Option<Duration> {
+        self.last
+            .iter()
+            .flatten()
+            .map(|(at, _)| *at)
+            .chain(self.pending.iter().map(|p| p.issued))
+            .min()?
+            .checked_add(WINDOW)
+    }
+
     /// Retire timed-out offers and receipts even on an idle transport.
     pub fn expire(&mut self, now: Duration) {
         if self
@@ -358,6 +371,41 @@ mod tests {
 
     fn part(bytes: &[u8]) -> Msg<'_> {
         Msg::MovePart(ATTEMPT, 89, 0, bytes)
+    }
+
+    #[test]
+    fn deadline_tracks_both_receipts_and_only_the_current_offer() -> Result<()> {
+        let (mut moves, _, bytes) = fixture()?;
+        assert!(matches!(
+            moves.proof(START, 2, part(&bytes), ORIGINAL),
+            Some(Action::Verify(_))
+        ));
+        assert_eq!(moves.deadline(), Some(WINDOW));
+        moves.challenge(INTERVAL, [7; 16], 3, || Ok([8; 32]))?;
+        assert_eq!(moves.deadline(), Some(WINDOW + INTERVAL));
+        moves.expire(WINDOW + INTERVAL);
+        assert_eq!(moves.deadline(), None);
+        assert!(moves.finish(WINDOW + INTERVAL, None).is_none());
+
+        let mut moves = Handover::default();
+        for (id, at) in [(ORIGINAL.id, START), ([7; 16], INTERVAL)] {
+            let commit = Commit {
+                id,
+                from: ORIGINAL.binding,
+                epoch: ORIGINAL.epoch,
+                to: MOVED.binding,
+                attempt: ATTEMPT,
+                nonce: NONCE,
+                proof: bytes.clone(),
+            };
+            assert!(moves.confirm(at, commit).is_some());
+        }
+        assert_eq!(moves.deadline(), Some(WINDOW));
+        moves.expire(WINDOW);
+        assert_eq!(moves.deadline(), Some(WINDOW + INTERVAL));
+        moves.expire(WINDOW + INTERVAL);
+        assert_eq!(moves.deadline(), None);
+        Ok(())
     }
 
     #[test]

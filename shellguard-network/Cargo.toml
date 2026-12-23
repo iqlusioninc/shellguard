@@ -10,7 +10,7 @@ repository = "https://github.com/iqlusioninc/shellguard"
 [features]
 default = ["services"]
 services = [
-    "dep:cap-fs-ext", "dep:cap-std", "dep:clap", "dep:nix", "dep:rustix",
+    "dep:cap-async", "dep:cap-fs-ext", "dep:cap-std", "dep:clap", "dep:nix", "dep:rustix",
     "dep:shellguard-client", "dep:shellguard-server", "dep:signal-hook",
     "dep:smoltcp", "dep:zeroize", "shellguard-protocol/network", "shellguard-protocol/std",
     "tokio/sync",
@@ -18,6 +18,8 @@ services = [
 
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
+cap-async = { version = "0.1.0-pre", path = "../cap-async", optional = true }
 cap-fs-ext = { version = "4.0.3", optional = true }
 cap-std = { version = "4.0.3", optional = true }
 clap = { workspace = true, optional = true }

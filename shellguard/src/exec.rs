@@ -328,13 +328,18 @@ pub async fn observe(
         }
         _ => bail!("observer login refused"),
     };
-    match observer.run(&mut Pipes::new(remote_stderr, true)).await? {
+    let (end, [stdout, stderr]) = observer
+        .run_with_offsets(&mut Pipes::new(remote_stderr, true))
+        .await?;
+    match end {
         End::Complete => Ok(0),
         End::Incomplete => bail!("observed output may be incomplete (job stopped or failed)"),
         End::Gap(gap) => {
             let out = gap[0].map_or_else(|| "none".into(), |n| n.to_string());
             let err = gap[1].map_or_else(|| "none".into(), |n| n.to_string());
-            bail!("observer fell behind retention (first available: stdout={out} stderr={err})")
+            bail!(
+                "observer fell behind retention (first available stdout={out} stderr={err}, committed stdout={stdout} stderr={stderr})"
+            )
         }
     }
 }

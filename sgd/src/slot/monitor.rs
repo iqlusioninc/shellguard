@@ -14,13 +14,7 @@ use nix::{
     poll::{PollFd, PollFlags, poll},
     unistd::{Gid, User, getgroups},
 };
-use rustix::{
-    net::{Shutdown, shutdown},
-    time::{
-        Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create,
-        timerfd_settime,
-    },
-};
+use rustix::net::{Shutdown, shutdown};
 use std::{
     env,
     fs::File,
@@ -152,19 +146,7 @@ fn timer(end: Duration, ceiling: Duration) -> Result<OwnedFd> {
         now()? < end && end <= ceiling,
         "deadline outside site limit"
     );
-    let fd = timerfd_create(
-        TimerfdClockId::Boottime,
-        TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
-    )?;
-    timerfd_settime(
-        &fd,
-        TimerfdTimerFlags::ABSTIME,
-        &Itimerspec {
-            it_value: end.try_into()?,
-            it_interval: Duration::ZERO.try_into()?,
-        },
-    )?;
-    Ok(fd)
+    crate::pipe_worker::timer(end)
 }
 
 // Send watchdog heartbeats only while this very loop makes progress.
@@ -225,7 +207,10 @@ pub(crate) fn run(listener: &str, seconds: u32) -> Result<()> {
             PollFd::new(alarm.as_fd(), PollFlags::POLLIN),
             PollFd::new(channel.as_fd(), PollFlags::POLLIN),
         ];
-        poll(&mut fds, 250u16)?;
+        // This timeout schedules the next manager heartbeat. The
+        // independent timer and control socket both wake us earlier.
+        const HEARTBEAT_MS: u16 = 250;
+        poll(&mut fds, HEARTBEAT_MS)?;
         let timer_event = fds[0].revents().context("invalid timer events")?;
         let control = fds[1].revents().context("invalid control events")?;
 

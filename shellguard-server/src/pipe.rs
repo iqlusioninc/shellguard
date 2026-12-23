@@ -419,23 +419,42 @@ impl<P: Process> Job<P> {
         self.child.as_mut()
     }
 
-    /// Should the caller discard this job after `quiet` without contact?
-    /// A timeout before the full argv can never make a reservation recoverable.
+    /// Watch the child's writable end only for contiguous stdin. Pending
+    /// arguments require a poll before there is a child to watch. The host
+    /// must also have a live grant before it can write.
+    pub fn pending_input(&self) -> bool {
+        self.child.is_some() && self.mode == Input::Stream && self.input.front().is_some()
+    }
+
+    /// Watch this pipe for output only while its own window has space.
+    /// Exit alone leaves the child handle available to drain either pipe.
+    pub fn can_read(&self, stream: Output) -> bool {
+        let i = stream as usize;
+        self.child.is_some() && self.eof[i].is_none() && !self.output[i].full()
+    }
+
+    /// Silence allowed before the host discards the job, or `None` while
+    /// a separate reservation deadline controls staging.
     ///
     /// Ordinary commands get 15 seconds while awaiting the argument prefix
     /// and 300 seconds once it is complete. For a staged command, enforce
     /// the reservation deadline separately. After dispatch, `sgd` waits for
     /// completion and measures silence from the later of completion and
     /// the last reader contact.
-    pub fn abandoned(&self, quiet: Duration) -> bool {
-        let limit = if self.mode == Input::Staged {
-            return false;
+    pub fn quiet_limit(&self) -> Option<Duration> {
+        if self.mode == Input::Staged {
+            None
         } else if self.input.offset() < u64::from(self.spec.length) {
-            Duration::from_secs(15)
+            Some(Duration::from_secs(15))
         } else {
-            RETENTION
-        };
-        quiet >= limit
+            Some(RETENTION)
+        }
+    }
+
+    /// Should the caller discard this job after `quiet` without contact?
+    /// A timeout before the full argv can never make a reservation recoverable.
+    pub fn abandoned(&self, quiet: Duration) -> bool {
+        self.quiet_limit().is_some_and(|limit| quiet >= limit)
     }
 
     /// Retire stdin and discard any unwritten suffix without acknowledging it.
@@ -755,6 +774,22 @@ impl<P: Process> Job<P> {
         Ok(())
     }
 
+    /// Earliest status or output retry on the clock used by [Self::send].
+    /// Zero means a changed status or unsent frame. A deferred send can
+    /// stay due until the host has a usable transport again.
+    pub fn send_deadline(&self) -> Duration {
+        let Some((status, at)) = self.last else {
+            return Duration::ZERO;
+        };
+        if status != self.status() {
+            return Duration::ZERO;
+        }
+        self.output
+            .iter()
+            .filter_map(Sender::deadline)
+            .fold(at.saturating_add(HEARTBEAT), Duration::min)
+    }
+
     /// Offer status and eligible frames on a confirmed, live attachment.
     /// Use a monotonic clock for retries. Return true only for actual sends.
     /// Status changes are eligible immediately. An unchanged status becomes
@@ -847,6 +882,54 @@ impl<P: Process> Job<P> {
         }
     }
 
+    fn observer_status(&self, observer: &Observer) -> ObserveStatus {
+        let truncated = self.stop_reason.is_some();
+        let eof = if truncated {
+            self.output.each_ref().map(|s| Some(s.end()))
+        } else {
+            self.eof
+        };
+        let gap = core::array::from_fn(|i| {
+            let stream = &observer.streams[i];
+            let first = self.observer_log[i].base();
+            (first > stream.cursor || stream.gap.is_some()).then_some(first.max(stream.floor))
+        });
+        ObserveStatus {
+            base: observer.streams.each_ref().map(|s| s.cursor),
+            eof,
+            gap,
+            truncated,
+        }
+    }
+
+    /// Earliest eligible observer status or frame on the clock used by
+    /// [Self::observe_send]. Logging, eviction, and a fresh acknowledgment
+    /// can all make work runnable before the next retransmission.
+    pub fn observer_deadline(&self, observer: &Observer) -> Duration {
+        let Some((status, at)) = observer.last else {
+            return Duration::ZERO;
+        };
+        if status != self.observer_status(observer) {
+            return Duration::ZERO;
+        }
+        let mut next = at.saturating_add(HEARTBEAT);
+        for (stream, log) in observer.streams.iter().zip(&self.observer_log) {
+            if stream.gap.is_some() {
+                continue;
+            }
+            if stream.inflight.len() < WINDOW && stream.next < log.end() {
+                return Duration::ZERO;
+            }
+            for (_, _, sent) in &stream.inflight {
+                let Some(sent) = sent else {
+                    return Duration::ZERO;
+                };
+                next = next.min(sent.saturating_add(OBSERVER_RETRY));
+            }
+        }
+        next
+    }
+
     /// Emit status and eligible frames from the bounded observer log.
     /// Takes `&self` so observer backpressure or eviction never affects the job.
     pub fn observe_send(
@@ -855,31 +938,13 @@ impl<P: Process> Job<P> {
         now: Duration,
         mut send: impl FnMut(ObserveMessage<'_>) -> Result<bool>,
     ) -> Result<()> {
-        let truncated = self.stop_reason.is_some();
-        let eof = if truncated {
-            self.output.each_ref().map(|s| Some(s.end()))
-        } else {
-            self.eof
-        };
-        let mut base = [0u64; 2];
-        let mut gap = [None; 2];
-        for i in 0..2 {
-            let log = &self.observer_log[i];
-            let stream = &mut observer.streams[i];
-            let avail = log.base().max(stream.floor);
-            if log.base() > stream.cursor || stream.gap.is_some() {
-                stream.gap = Some(avail);
+        let status = self.observer_status(observer);
+        for (stream, gap) in observer.streams.iter_mut().zip(status.gap) {
+            if gap.is_some() {
+                stream.gap = gap;
                 stream.inflight.clear();
             }
-            base[i] = stream.cursor;
-            gap[i] = stream.gap;
         }
-        let status = ObserveStatus {
-            base,
-            eof,
-            gap,
-            truncated,
-        };
         if observer
             .last
             .is_none_or(|(prev, at)| status != prev || now.saturating_sub(at) >= HEARTBEAT)
@@ -995,10 +1060,100 @@ mod tests {
     }
 
     #[test]
+    fn readiness_tracks_contiguous_input_and_each_output_window() -> Result<()> {
+        let (spec, argv) = Command::encode_bytes("task".parse().unwrap(), &[b"cat"], 10)?;
+        let mut job = Job::new(spec, START)?;
+        let end = u64::from(spec.length);
+        assert_eq!(job.receive(Message::Input(0, &argv)), Receipt::Contact);
+        assert!(!job.pending_input());
+        assert_eq!(OUTPUTS.map(|s| job.can_read(s)), [false; 2]);
+        job.poll(
+            || Ok(START),
+            || true,
+            |_, _, _| {
+                Ok(Some(Child {
+                    frames: [WINDOW, 0],
+                    ..Child::default()
+                }))
+            },
+        );
+        assert_eq!(OUTPUTS.map(|s| job.can_read(s)), [false, true]);
+        job.send(START, |_| Ok(true))?;
+        assert_eq!(job.receive(Message::Poll([4, 0], None)), Receipt::Contact);
+        assert_eq!(OUTPUTS.map(|s| job.can_read(s)), [true; 2]);
+        assert_eq!(job.receive(Message::Input(end + 2, b"c")), Receipt::Contact);
+        assert!(!job.pending_input()); // Missing the first frame.
+        assert_eq!(job.receive(Message::Input(end, b"ab")), Receipt::Contact);
+        assert!(job.pending_input());
+        job.poll(|| Ok(START), || true, no_launch);
+        assert!(job.pending_input()); // Only one byte was written.
+        job.poll(|| Ok(START), || true, no_launch);
+        assert!(!job.pending_input());
+        assert_eq!(job.process_mut().unwrap().stdin, b"abc");
+        job.process_mut().unwrap().eof[1] = true;
+        job.poll(|| Ok(START), || true, no_launch);
+        assert_eq!(OUTPUTS.map(|s| job.can_read(s)), [true, false]);
+        job.request_stop();
+        assert_eq!(OUTPUTS.map(|s| job.can_read(s)), [false; 2]);
+        Ok(())
+    }
+
+    #[test]
+    fn owner_and_observer_wake_independently_for_bursts_retries_and_gaps() -> Result<()> {
+        let (spec, argv) = Command::encode_bytes("task".parse().unwrap(), &[b"cat"], 10)?;
+        let mut job = Job::new_with_observer_log(spec, START, 13 * 4)?;
+        assert_eq!(job.receive(Message::Input(0, &argv)), Receipt::Contact);
+        job.poll(
+            || Ok(START),
+            || true,
+            |_, _, _| {
+                Ok(Some(Child {
+                    frames: [13, 0],
+                    ..Child::default()
+                }))
+            },
+        );
+        let ObserveOpen::Ready(mut reader) = job.observe_open([0; 2], [None; 2]) else {
+            panic!("expected a live observer");
+        };
+        // The first burst leaves one unsent frame in each window.
+        job.send(START, |_| Ok(true))?;
+        job.observe_send(&mut reader, START, |_| Ok(true))?;
+        assert_eq!(job.send_deadline(), Duration::ZERO);
+        assert_eq!(job.observer_deadline(&reader), Duration::ZERO);
+        job.send(START, |_| Ok(true))?;
+        let retry = START + Duration::from_millis(150);
+        assert_eq!(job.send_deadline(), retry);
+        job.observe_send(&mut reader, START, |_| Ok(false))?;
+        assert_eq!(job.observer_deadline(&reader), Duration::ZERO);
+        job.observe_send(&mut reader, START, |_| Ok(true))?;
+        assert_eq!(job.observer_deadline(&reader), START + OBSERVER_RETRY);
+        // Only the owner acknowledges the bytes. The observer can still
+        // retry at its own deadline, without holding up the writer.
+        assert_eq!(job.receive(Message::Poll([52, 0], None)), Receipt::Contact);
+        assert_eq!(job.send_deadline(), Duration::ZERO);
+        job.send(START, |_| Ok(true))?;
+        assert_eq!(job.send_deadline(), START + HEARTBEAT);
+        assert_eq!(job.observer_deadline(&reader), START + OBSERVER_RETRY);
+        // Eviction makes a gap immediately reportable. Asking for its
+        // deadline cannot itself commit that change to the reader.
+        job.process_mut().unwrap().frames[0] = 1;
+        job.poll(|| Ok(START), || true, no_launch);
+        assert_eq!(job.observer_deadline(&reader), Duration::ZERO);
+        assert!(!reader.has_gap());
+        job.observe_send(&mut reader, START, |_| Ok(true))?;
+        assert!(reader.has_gap());
+        assert_eq!(job.observer_deadline(&reader), START + HEARTBEAT);
+        assert_eq!(job.send_deadline(), Duration::ZERO);
+        Ok(())
+    }
+
+    #[test]
     fn staged_start_is_explicit_and_has_no_stdin() -> Result<()> {
         let name = "staged".parse().unwrap();
         let (spec, argv) = Command::encode_bytes(name, &[b"cat"], 10)?;
         let mut job = Job::staged(spec, START)?;
+        assert_eq!(job.quiet_limit(), None);
         // Neither the V0.1 input prefix nor any later input may launch
         // or feed a job reserved for the separate Start operation.
         for (at, bytes) in [(0, argv.as_slice()), (u64::from(spec.length), b"bad")] {
@@ -1178,6 +1333,7 @@ mod tests {
         job.poll(|| Ok(START + Duration::from_secs(1)), || false, no_launch);
         assert_eq!(job.status().exit, Some(Exit::TimedOut));
         assert!(!job.recover(name, [None; 2]));
+        assert_eq!(job.quiet_limit(), Some(Duration::from_secs(15)));
         assert!(!job.abandoned(Duration::from_secs(14)));
         assert!(job.abandoned(Duration::from_secs(15)));
         Ok(())
@@ -1241,6 +1397,7 @@ mod tests {
         assert_eq!(job.receive(Message::Finish([4, 3])), Receipt::Ignored);
         assert_eq!(job.receive(Message::Finish([4, 4])), Receipt::Close);
         assert!(!job.abandoned(Duration::from_secs(15)));
+        assert_eq!(job.quiet_limit(), Some(RETENTION));
         assert!(job.abandoned(RETENTION));
         Ok(())
     }

@@ -44,24 +44,22 @@ mod exec;
 mod handover;
 mod handshake;
 mod pipe_worker;
+mod reactor;
 mod reply;
 mod server;
 #[cfg(target_os = "linux")]
 mod slot;
 mod terminal;
+mod verification;
 mod worker;
 
-use std::{
-    net::{SocketAddr, UdpSocket},
-    path::PathBuf,
-    time::Duration,
-};
+use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use nix::unistd::Uid;
 use shellguard_protocol::{
-    Link, account,
+    Peer, Timestamp, account,
     auth::{Authority, Owner},
     config_dir, keys,
 };
@@ -464,24 +462,38 @@ fn main() -> Result<()> {
     // transport. Leave the UDP return address unset until the transport
     // learns where it can reach that peer.
     let authority = Authority::load(&cli.user_ca.unwrap_or_else(|| dir.join("user_ca.pub")))?;
-    let socket = UdpSocket::bind(cli.listen).with_context(|| format!("bind {}", cli.listen))?;
-    let bound = socket.local_addr()?;
-    let link = Link::new_with_protocol(
-        socket,
+    let peer = Peer::new_with_protocol(
         None,
         keys::secret(&dir)?,
         keys::peer(&dir)?,
+        keys::random::<32>()?.into(),
+        Timestamp::now(),
         protocol,
     )?;
 
-    #[cfg(target_os = "linux")]
-    eprintln!(
-        "Listening on {bound} for {user} (mode={mode}, job no_new_privs={})",
-        cli.no_new_privs
-    );
-    #[cfg(not(target_os = "linux"))]
-    eprintln!("Listening on {bound} for {user}");
-    server::serve(link.into(), authority, &user, sessions)
+    // Only an enrolled listener needs a reactor. Worker and monitor
+    // entry points have returned before any runtime threads can start.
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .max_blocking_threads(1)
+        .build()?
+        .block_on(async move {
+            let socket = tokio::net::UdpSocket::bind(cli.listen)
+                .await
+                .with_context(|| format!("bind {}", cli.listen))?;
+            socket.writable().await?;
+            let bound = socket.local_addr()?;
+            let link = reply::ServerLink::new(socket, peer);
+            #[cfg(target_os = "linux")]
+            eprintln!(
+                "Listening on {bound} for {user} (mode={mode}, job no_new_privs={})",
+                cli.no_new_privs
+            );
+            #[cfg(not(target_os = "linux"))]
+            eprintln!("Listening on {bound} for {user}");
+            server::serve(link, authority, &user, sessions).await
+        })
 }
 
 #[test]

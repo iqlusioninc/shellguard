@@ -1,5 +1,5 @@
 //! Exercise the async file interface both alone and under a live grant.
-use super::{Body, Source, Target, drive, driver::Pool};
+use super::{Body, Pool, drive, select};
 use crate::service::{
     Msg,
     tests::{pair, pump_until, rotate},
@@ -8,7 +8,7 @@ use anyhow::Result;
 use std::{
     fs,
     os::unix::fs::{PermissionsExt, symlink},
-    sync::mpsc,
+    sync::{Arc, Mutex, mpsc},
     time::Duration,
 };
 use tempfile::tempdir;
@@ -25,10 +25,10 @@ fn open_handles_survive_replacement_of_their_names() -> Result<()> {
     fs::write(selected.join("in"), b"yes")?;
 
     Builder::new_current_thread().build()?.block_on(async {
-        let pool = Pool::fixture();
-        let source = Source::open(&pool, &selected.join("in"), 3).await?;
+        let pool = Pool::new(|| Ok(()))?;
+        let source = select::source(&pool, &selected.join("in"), 3).await?;
         assert!(source.bytes().is_empty());
-        let target = Target::open(&pool, &selected.join("out"), 3).await?;
+        let target = select::target(&pool, &selected.join("out"), 3).await?;
 
         // Change both names after selection. Neither read nor commit may
         // resolve the original path again.
@@ -38,14 +38,14 @@ fn open_handles_survive_replacement_of_their_names() -> Result<()> {
         fs::rename(moved.join("in"), moved.join("old"))?;
         fs::write(moved.join("in"), b"new")?;
 
-        let source = source.read(&pool).await?;
+        let source = source.read().await?;
         assert_eq!(source.bytes(), b"yes");
-        let mut stage = target.stage(&pool).await?;
+        let mut stage = target.stage().await?;
         stage.block().copy_from_slice(source.bytes());
-        assert!(source.read(&pool).await?.bytes().is_empty());
-        let ready = stage.write(&pool).await?.finish(&pool).await?;
+        assert!(source.read().await?.bytes().is_empty());
+        let ready = stage.write().await?.finish().await?;
         assert!(!moved.join("out").exists());
-        ready.commit()?;
+        ready.commit(|| Ok(()))?;
         assert_eq!(fs::read(moved.join("out"))?, b"yes");
         assert!(!selected.join("out").exists());
         Ok(())
@@ -58,26 +58,26 @@ fn partial_abandoned_and_contended_copies_never_replace_a_name() -> Result<()> {
     let dir = temp.path().canonicalize()?;
     let path = dir.join("out");
     Builder::new_current_thread().build()?.block_on(async {
-        let pool = Pool::fixture();
-        let stage = Target::open(&pool, &path, 1).await?.stage(&pool).await?;
-        assert!(stage.finish(&pool).await.is_err());
-        let ready = Target::open(&pool, &path, 0)
+        let pool = Pool::new(|| Ok(()))?;
+        let stage = select::target(&pool, &path, 1).await?.stage().await?;
+        assert!(stage.finish().await.is_err());
+        let ready = select::target(&pool, &path, 0)
             .await?
-            .stage(&pool)
+            .stage()
             .await?
-            .finish(&pool)
+            .finish()
             .await?;
         drop(ready);
         assert_eq!(fs::read_dir(&dir)?.count(), 0);
 
-        let ready = Target::open(&pool, &path, 0)
+        let ready = select::target(&pool, &path, 0)
             .await?
-            .stage(&pool)
+            .stage()
             .await?
-            .finish(&pool)
+            .finish()
             .await?;
         fs::write(&path, b"keep")?;
-        assert!(ready.commit().is_err());
+        assert!(ready.commit(|| Ok(())).is_err());
         assert_eq!(fs::read(path)?, b"keep");
         assert_eq!(fs::read_dir(&dir)?.count(), 1);
         Ok(())
@@ -93,28 +93,36 @@ fn selection_rejects_symlinks_and_shared_destinations_and_checks_eof() -> Result
     fs::write(&src, b"a")?;
     symlink("in", &alias)?;
     Builder::new_current_thread().build()?.block_on(async {
-        let pool = Pool::fixture();
-        assert!(Source::open(&pool, &alias, 1).await.is_err());
-        assert!(Source::open(&pool, &src, 2).await.is_err());
-        let source = Source::open(&pool, &src, 1).await?;
+        let pool = Pool::new(|| Ok(()))?;
+        assert!(select::source(&pool, &alias, 1).await.is_err());
+        assert!(select::source(&pool, &src, 2).await.is_err());
+        let source = select::source(&pool, &src, 1).await?;
         fs::write(&src, b"ab")?;
-        assert!(source.read(&pool).await?.read(&pool).await.is_err());
-        let source = Source::open(&pool, &src, 2).await?;
+        assert!(source.read().await?.read().await.is_err());
+        let source = select::source(&pool, &src, 2).await?;
         fs::write(&src, b"a")?;
-        assert!(source.read(&pool).await.is_err());
+        assert!(source.read().await.is_err());
         fs::create_dir(dir.join("x"))?;
-        assert!(Target::open(&pool, &dir.join("x/../out"), 0).await.is_err());
-        let selected = Target::open(&pool, &dir.join("out"), 0).await?;
-        let ready = Target::open(&pool, &dir.join("out"), 0)
+        assert!(
+            select::target(&pool, &dir.join("x/../out"), 0)
+                .await
+                .is_err()
+        );
+        let selected = select::target(&pool, &dir.join("out"), 0).await?;
+        let ready = select::target(&pool, &dir.join("out"), 0)
             .await?
-            .stage(&pool)
+            .stage()
             .await?
-            .finish(&pool)
+            .finish()
             .await?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o770))?;
-        assert!(selected.stage(&pool).await.is_err());
-        assert!(ready.check_parent().is_err());
-        assert!(Target::open(&pool, &dir.join("out"), 0).await.is_err());
+        assert!(selected.stage().await.is_err());
+        assert!(
+            ready
+                .commit(|| panic!("invalid parent reached authorization"))
+                .is_err()
+        );
+        assert!(select::target(&pool, &dir.join("out"), 0).await.is_err());
         Ok(())
     })
 }
@@ -165,8 +173,20 @@ async fn cancellation_unlinks_the_file_even_when_the_write_finishes_later() -> R
     let dst = dir.join("out");
     let (_a, mut b) = pair(&["--upload", "in", "--bytes", "1"], false).await?;
     let cancel = b.clock.stop.trigger()?;
-    let pool = Pool::new(&b);
-    let mut stage = Target::open(&pool, &dst, 1).await?.stage(&pool).await?;
+    let check = b.clock.check_on_start();
+    let pause = Arc::new(Mutex::new(
+        None::<(oneshot::Sender<()>, mpsc::Receiver<()>)>,
+    ));
+    let next = pause.clone();
+    let pool = Pool::new(move || {
+        check()?;
+        if let Some((entered, gate)) = next.lock().unwrap().take() {
+            entered.send(()).unwrap();
+            gate.recv_timeout(LIMIT + LIMIT)?;
+        }
+        Ok(())
+    })?;
+    let mut stage = select::target(&pool, &dst, 1).await?.stage().await?;
     stage.block().copy_from_slice(b"x");
     let pending = fs::read_dir(&dir)?.next().unwrap()?.path();
     let mut inode = fs::File::open(pending)?;
@@ -175,15 +195,12 @@ async fn cancellation_unlinks_the_file_even_when_the_write_finishes_later() -> R
     // second descriptor so we can inspect the unlinked inode afterwards.
     let (entered, started) = oneshot::channel();
     let (release, gate) = mpsc::channel();
-    let held = pool.pause(entered, gate, LIMIT + LIMIT);
+    *pause.lock().unwrap() = Some((entered, gate));
     let (result, ()) = timeout(LIMIT, async {
-        tokio::join!(
-            drive(&mut b, Body::Receiving(0), stage.write(&held)),
-            async {
-                started.await.unwrap();
-                cancel();
-            }
-        )
+        tokio::join!(drive(&mut b, Body::Receiving(0), stage.write()), async {
+            started.await.unwrap();
+            cancel();
+        })
     })
     .await?;
     assert!(matches!(result, Err(e) if e.to_string().contains("revoked")));
@@ -222,7 +239,7 @@ async fn a_lost_receipt_keeps_disk_completion_behind_the_handover() -> Result<()
         }
         TestAction::Pass
     });
-    let pool = Pool::new(&b);
+    let pool = Pool::new(b.clock.check_on_start())?;
     let owner = async {
         drive(
             &mut b,
@@ -257,7 +274,7 @@ fn a_queued_worker_rechecks_revocation_even_if_the_owner_keeps_polling() -> Resu
         .build()?;
     runtime.block_on(async {
         let (_a, b) = pair(&["--upload", "in", "--bytes", "1"], false).await?;
-        let pool = Pool::new(&b);
+        let pool = Pool::new(b.clock.check_on_start())?;
         let cancel = b.clock.stop.trigger()?;
         let (release, gate) = mpsc::channel();
         let (started, entered) = oneshot::channel();

@@ -28,6 +28,11 @@ with an unconnected Tokio UDP socket, approved address, device secret,
 peer pin and handshake protocol. Check that local approval still holds,
 then call `link.connect()?`. Construction alone sends nothing.
 
+For a userspace transport implement `shellguard::tokio::Datagram` and use
+`Link::with_datagrams` with a fresh `Peer`. Give it a single reader,
+bounded queues and a nonblocking return route. Treat a wake as a hint.
+The application still approves the destination and signing operation.
+
 Use the same drivers as `sg` on a task owned by the host.
 
 - `link.terminal` consumes the link. On `Decision::Attached(shell)`, call
@@ -39,7 +44,9 @@ Use the same drivers as `sg` on a task owned by the host.
   for stdin and `pipe::OutputHost` for separate stdout and stderr. Accept
   whole frames into bounded queues. Report completed original bytes only
   after the destination writes them. An observer uses `link.observe` and
-  only the output interface. Escape untrusted bytes before terminal display.
+  only the output interface. Use `Observation::run_with_offsets` to keep
+  committed positions distinct from the server's first available offsets
+  on a gap. Escape untrusted bytes before terminal display.
 - `link.control` borrows the link for a session list or a specific job
   request. Match each answer against its permit before disclosing it or
   authorizing a follow-up. Use `link.upload` for an admitted argument upload.

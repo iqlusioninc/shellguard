@@ -23,7 +23,7 @@
 #[cfg(target_os = "linux")]
 pub mod launch;
 
-use crate::{handshake::Validity, terminal, worker};
+use crate::{handshake::Validity, reactor::Descriptor, terminal, worker};
 use anyhow::{Context, Result, ensure};
 use nix::{
     errno::Errno,
@@ -82,6 +82,30 @@ pub(crate) fn now() -> Result<Duration> {
     Ok(clock_gettime_dynamic(clock)?.try_into()?)
 }
 
+/// A one-shot absolute wake in the reservation clock domain. The
+/// listener, worker and independent monitor each arm their own descriptor.
+#[cfg(target_os = "linux")]
+pub(crate) fn timer(end: Duration) -> Result<OwnedFd> {
+    use rustix::time::{
+        Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create,
+        timerfd_settime,
+    };
+    ensure!(!end.is_zero(), "a zero timer would disarm the deadline");
+    let fd = timerfd_create(
+        TimerfdClockId::Boottime,
+        TimerfdFlags::CLOEXEC | TimerfdFlags::NONBLOCK,
+    )?;
+    timerfd_settime(
+        &fd,
+        TimerfdTimerFlags::ABSTIME,
+        &Itimerspec {
+            it_value: end.try_into()?,
+            it_interval: Duration::ZERO.try_into()?,
+        },
+    )?;
+    Ok(fd)
+}
+
 enum Worker {
     Local(worker::Process),
     #[cfg(target_os = "linux")]
@@ -113,18 +137,18 @@ fn pipe_pairs() -> std::io::Result<([OwnedFd; 3], [OwnedFd; 3])> {
 
 /// Keep kernel backpressure local to one stream. A full stdin pipe
 /// must leave the listener free to drain that same command's stdout.
-fn service_end(fd: OwnedFd) -> Result<Option<File>> {
+fn service_end(fd: OwnedFd) -> Result<Option<Descriptor>> {
     fcntl_setfl(&fd, fcntl_getfl(&fd)? | OFlags::NONBLOCK)?;
-    Ok(Some(File::from(fd)))
+    Ok(Some(Descriptor::new(File::from(fd))?))
 }
 
 /// The listener's three independently closable descriptors and the
 /// control connection that supervises the worker.
 pub struct Pipes {
     worker: Worker,
-    pub stdin: Option<File>,
-    pub stdout: Option<File>,
-    pub stderr: Option<File>,
+    pub stdin: Option<Descriptor>,
+    pub stdout: Option<Descriptor>,
+    pub stderr: Option<Descriptor>,
 }
 
 impl Pipes {
@@ -186,6 +210,16 @@ impl Pipes {
         }))
     }
 
+    /// A slot sends its result over IPC. Local worker exit wakes the
+    /// listener via SIGCHLD instead.
+    #[cfg(target_os = "linux")]
+    pub fn watch_slot(&self, wait: &mut crate::reactor::Interests) -> std::io::Result<()> {
+        if let Worker::Slot(slot) = &self.worker {
+            wait.slot(slot)?;
+        }
+        Ok(())
+    }
+
     /// Read the command's result on the control channel. The worker's
     /// own exit code cannot recover it. The pipes may still hold output.
     pub fn try_wait(&mut self) -> Result<Option<Exit>> {
@@ -239,7 +273,7 @@ pub fn run() -> Result<()> {
 
     // The caller may have gone away while we were setting up. Only a
     // live grant with time left may reach the process boundary.
-    ensure!(!cancelled(&control, 0)?, "cancelled command");
+    ensure!(!cancelled(&control)?, "cancelled command");
     ensure!(Validity(validity).live() && now()? < end, "expired command");
     let outcome = run_child(cmd, |child| {
         #[cfg(target_os = "linux")]
@@ -328,7 +362,7 @@ pub fn run_slot(
     postcard::to_slice(&(spec, grant.0.clone(), launch_by), &mut header)?;
     let (mut cmd, launch) = launch::command()?;
     crate::slot::configure_job(&mut cmd, user);
-    ensure!(!cancelled(slot, 0)?, "cancelled command");
+    ensure!(!cancelled(slot)?, "cancelled command");
     ensure!(grant.live() && now()? < launch_by, "expired command");
     let exit = run_child(cmd, |child| {
         if let Startup::Failed = launch::start(launch, slot, &header, argv, fds)? {
@@ -435,38 +469,44 @@ fn send_pipes(control: &impl AsFd, tag: u8, fds: [BorrowedFd<'_>; 3]) -> Result<
     Ok(())
 }
 
-fn cancelled(control: &impl AsFd, millis: u16) -> Result<bool> {
+fn cancelled(control: &impl AsFd) -> Result<bool> {
     let mut fds = [PollFd::new(control.as_fd(), PollFlags::POLLIN)];
     loop {
-        match poll(&mut fds, millis) {
+        match poll(&mut fds, nix::poll::PollTimeout::ZERO) {
             // An interrupted preflight says nothing about cancellation.
-            Err(Errno::EINTR) if millis == 0 => continue,
-            Ok(0) | Err(Errno::EINTR) => return Ok(false),
+            Err(Errno::EINTR) => continue,
+            Ok(0) => return Ok(false),
             Ok(_) => return Ok(true),
             Err(e) => return Err(e.into()),
         }
     }
 }
 
-/// Bound the next poll by the time remaining on the original reservation.
-/// Saturating subtraction makes an overshoot a timeout. Repeated wakeups
-/// can spend time but cannot add time back to the command's budget.
+/// Linux wakes on the absolute reservation timer, including suspend.
+/// Elsewhere round the remaining time up to a poll interval. Always
+/// check the original deadline again after a wake.
 fn supervise(control: &impl AsFd, child: &mut Child, end: Duration) -> Result<Exit> {
+    let events = worker::ChildEvents::new()?;
+    #[cfg(target_os = "linux")]
+    let alarm = timer(end)?;
     loop {
-        let remaining = end.saturating_sub(now()?);
-        if remaining.is_zero() {
+        if now()? >= end {
             return Ok(Exit::TimedOut);
         }
-        if let Some(status) = child.try_wait()? {
+        if let Some(status) = worker::try_wait(child)? {
             return Ok(match status.code() {
                 Some(code) => Exit::Code(code as u8),
                 None => Exit::Signal(status.signal().context("missing signal")? as u8),
             });
         }
         // Any incoming byte or EOF means cancellation, including listener
-        // death. Recompute the absolute deadline after every wakeup.
+        // death. A child notification alone only triggers another check.
+        #[cfg(target_os = "linux")]
+        let (timer, timeout) = (Some(alarm.as_fd()), nix::poll::PollTimeout::NONE);
+        #[cfg(not(target_os = "linux"))]
+        let (timer, timeout) = (None, worker::poll_timeout(end.saturating_sub(now()?)));
         ensure!(
-            !cancelled(control, remaining.as_millis().min(10) as u16)?,
+            !events.wait(Some(control.as_fd()), timer, timeout)?,
             "command cancelled"
         );
     }
@@ -531,9 +571,20 @@ pub(crate) mod tests {
         Ok(pipes)
     }
 
-    pub(crate) fn expect_eof(mut reader: File) -> Result<()> {
+    pub(crate) fn expect_eof(mut reader: impl AsFd + Read) -> Result<()> {
         let mut fds = [PollFd::new(reader.as_fd(), PollFlags::POLLIN)];
-        ensure!(poll(&mut fds, 2_000u16)? > 0, "command outlived its worker");
+        // SIGCHLD can interrupt the wait for the pipe to close. Retrying
+        // must not give an orphan a fresh two seconds each time.
+        let end = Instant::now() + Duration::from_secs(2);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            ensure!(!left.is_zero(), "command outlived its worker");
+            match poll(&mut fds, worker::poll_timeout(left)) {
+                Ok(0) | Err(Errno::EINTR) => continue,
+                Ok(_) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
         assert_eq!(reader.read(&mut [0])?, 0);
         Ok(())
     }

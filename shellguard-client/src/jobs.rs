@@ -100,23 +100,27 @@ impl Observer {
                         "server changed requested observer offset"
                     );
                 }
-                let outputs = self
-                    .outputs
-                    .get_or_insert_with(|| base.map(Destination::starting_at));
+                // An initial gap can carry a different retention floor.
+                // It does not commit a seek on the application's behalf.
+                let outputs = self.outputs.get_or_insert_with(|| {
+                    core::array::from_fn(|i| {
+                        Destination::starting_at(self.requested[i].unwrap_or(base[i]))
+                    })
+                });
                 for ((output, end), missing) in outputs.iter_mut().zip(eof).zip(gap) {
                     output.eof = output.eof.or(end);
-                    if let Some(avail) = missing {
-                        output.gap = Some(avail);
-                    }
+                    // Delayed status must not lower a reported retention floor.
+                    output.gap = output.gap.max(missing);
                 }
                 self.truncated |= truncated;
             }
             ObserveMessage::Output(stream, offset, bytes) => {
-                if let Some(outputs) = &mut self.outputs {
-                    let output = &mut outputs[stream_index(stream)];
-                    if output.gap.is_none() {
-                        output.pending.insert(offset, bytes);
-                    }
+                // A gap ends this subscription. Freeze both prefixes so
+                // an active sibling cannot keep extending the drain.
+                if let Some(outputs) = &mut self.outputs
+                    && outputs.iter().all(|o| o.gap.is_none())
+                {
+                    outputs[stream_index(stream)].pending.insert(offset, bytes);
                 }
             }
             ObserveMessage::Poll(_) | ObserveMessage::Leave => {}
@@ -169,13 +173,20 @@ impl Observer {
         })
     }
 
-    /// Report any retention gap once contiguous pre-gap bytes are flushed.
+    /// Both positions after local writes, independent of server retention
+    /// floors. Before the first status neither position is established.
+    pub fn committed(&self) -> Option<[u64; 2]> {
+        Some(self.outputs.as_ref()?.each_ref().map(|o| o.committed))
+    }
+
+    /// Report a retention gap only after both local destinations have
+    /// flushed their contiguous prefixes. Neither needs a remote EOF.
     pub fn gap(&self) -> Option<[Option<u64>; 2]> {
         let outputs = self.outputs.as_ref()?;
         if !outputs.iter().any(|o| o.gap.is_some()) {
             return None;
         }
-        let all_flushed = outputs.iter().all(|o| o.gap.is_none() || o.flushed());
+        let all_flushed = outputs.iter().all(Destination::flushed);
         all_flushed.then(|| outputs.each_ref().map(|o| o.gap))
     }
 
@@ -193,9 +204,7 @@ impl Observer {
     }
 
     fn acks(&self) -> [u64; 2] {
-        self.outputs
-            .as_ref()
-            .map_or([0; 2], |outputs| outputs.each_ref().map(|o| o.committed))
+        self.committed().unwrap_or([0; 2])
     }
 
     /// Poll immediately after a handover without rewinding local progress.
@@ -486,6 +495,55 @@ mod tests {
                 .is_err()
         );
         assert_eq!(upload.acked, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn one_gap_drains_both_queues_and_preserves_independent_offsets() -> Result<()> {
+        for (lost, healthy) in [
+            (Output::Stdout, Output::Stderr),
+            (Output::Stderr, Output::Stdout),
+        ] {
+            let mut obs = Observer::new([Some(10); 2]);
+            let mut status = ObserveStatus {
+                base: [10; 2],
+                ..ObserveStatus::default()
+            };
+            assert_eq!(obs.committed(), None);
+            obs.receive(ObserveMessage::Status(status))?;
+            obs.receive(ObserveMessage::Output(healthy, 10, b"abc"))?;
+            obs.queue_output(healthy, |_| Ok(true))?;
+            obs.written(healthy, 1)?;
+            status.gap[stream_index(lost)] = Some(40);
+            obs.receive(ObserveMessage::Status(status))?;
+            assert_eq!(obs.gap(), None);
+            obs.receive(ObserveMessage::Output(healthy, 13, b"late"))?;
+            obs.queue_output(healthy, |_| panic!("extended a frozen prefix"))?;
+            obs.resend();
+            let mut offsets = [10; 2];
+            offsets[stream_index(healthy)] = 11;
+            assert_eq!(obs.committed(), Some(offsets));
+            obs.written(healthy, 2)?;
+            offsets[stream_index(healthy)] = 13;
+            assert_eq!(obs.committed(), Some(offsets));
+            assert_eq!(obs.gap(), Some(status.gap));
+            assert_eq!(obs.finished(), None);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_gap_never_seeks_to_the_servers_floor() -> Result<()> {
+        let mut obs = Observer::new([Some(10), None]);
+        for floor in [80, 65] {
+            obs.receive(ObserveMessage::Status(ObserveStatus {
+                base: [floor, 9],
+                gap: [Some(floor), None],
+                ..ObserveStatus::default()
+            }))?;
+            assert_eq!(obs.committed(), Some([10, 9]));
+            assert_eq!(obs.gap(), Some([Some(80), None]));
+        }
         Ok(())
     }
 

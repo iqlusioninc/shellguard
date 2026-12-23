@@ -166,6 +166,22 @@ impl Session {
         !attached || now.saturating_sub(end) >= FINAL_SCREEN
     }
 
+    /// Next scheduled call to [Self::expired] or [Self::poll_exit] in
+    /// this session's clock. A worker exit, loss of the viewer, or final
+    /// screen acknowledgment can still end the session sooner.
+    pub fn deadline(&self) -> Duration {
+        if let Some(end) = self.ended {
+            return end.saturating_add(FINAL_SCREEN);
+        }
+
+        // A foreground probe needs both the idle interval and its own
+        // backoff to elapse. Abandonment overrides either one.
+        self.input
+            .saturating_add(IDLE)
+            .max(self.probe)
+            .min(self.contact.saturating_add(ABANDONED))
+    }
+
     /// After 24 hours idle, poll at most once per second for a return to
     /// the shell prompt. A foreground job or unknown foreground group can
     /// defer expiry until 48 hours without contact.
@@ -305,6 +321,37 @@ mod tests {
         assert!(!shell.poll_exit(IDLE + Duration::from_secs(4), true));
         assert!(shell.poll_exit(IDLE + Duration::from_secs(5), true));
         assert!(Session::new(Duration::ZERO).poll_exit(IDLE, false));
+    }
+
+    #[test]
+    fn deadline_tracks_input_probes_abandonment_and_final_drain() -> Result<()> {
+        let start = Duration::from_secs(5);
+        let mut shell = Session::new(start);
+        let idle = start + IDLE;
+        assert_eq!(shell.deadline(), idle);
+        shell.contact(idle);
+        assert!(shell.queue(1, b"ok"));
+        shell.written(1, idle)?;
+        assert_eq!(shell.deadline(), idle);
+        assert!(!shell.expired(idle, || Some(false)));
+        assert_eq!(shell.deadline(), idle + Duration::from_secs(1));
+        shell.written(1, idle)?;
+        assert_eq!(shell.deadline(), idle + IDLE);
+
+        let end = idle + ABANDONED;
+        let now = end - Duration::from_millis(20);
+        assert!(!shell.expired(now, || None));
+        assert_eq!(shell.deadline(), end);
+        assert!(!shell.poll_exit(now, true));
+        assert_eq!(shell.deadline(), now + FINAL_SCREEN);
+        assert!(!shell.poll_exit(end, true));
+        assert_eq!(shell.deadline(), now + FINAL_SCREEN);
+
+        let mut late = Session::new(Duration::MAX);
+        assert_eq!(late.deadline(), Duration::MAX);
+        assert!(!late.poll_exit(Duration::MAX, true));
+        assert_eq!(late.deadline(), Duration::MAX);
+        Ok(())
     }
 
     #[test]

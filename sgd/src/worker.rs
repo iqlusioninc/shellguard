@@ -29,11 +29,11 @@ use std::{
     io::{self, Read},
     net::Shutdown,
     os::{
-        fd::{AsFd, AsRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd},
         unix::net::UnixStream,
     },
     path::PathBuf,
-    process::{Child, Command},
+    process::{Child, Command, ExitStatus},
     rc::Rc,
     sync::atomic::AtomicBool,
     time::{Duration, Instant},
@@ -43,11 +43,12 @@ use anyhow::{Context, Result, ensure};
 use nix::{
     errno::Errno,
     fcntl::{FcntlArg, FdFlag, fcntl},
-    poll::{PollFd, PollFlags, poll},
+    poll::{PollFd, PollFlags, PollTimeout, poll},
     sys::signal::{SigSet, Signal, kill},
     sys::stat::{SFlag, fstat},
     unistd::Pid,
 };
+use signal_hook::{SigId, low_level};
 
 /// An inherited SIG_IGN for SIGCHLD can let the kernel reap a child
 /// between try_wait and a numeric signal. Install a non-reaping handler
@@ -56,7 +57,99 @@ use nix::{
 pub fn keep_exit_status() -> io::Result<()> {
     static CHANGED: AtomicBool = AtomicBool::new(false);
     signal_hook::flag::register(nix::libc::SIGCHLD, &CHANGED)?;
+    // A service manager can also pass a blocked signal mask. Unblock
+    // only after installing the handler, before spawning any threads.
+    let mut mask = SigSet::empty();
+    mask.add(Signal::SIGCHLD);
+    mask.thread_unblock()?;
     Ok(())
+}
+
+/// Register before checking any child. A child already gone is visible
+/// to try_wait. A later exit wakes poll even in the check-to-sleep gap.
+/// Only the owner of the Child can consume its actual exit status.
+pub(crate) struct ChildEvents {
+    read: UnixStream,
+    registration: SigId,
+}
+
+impl ChildEvents {
+    pub fn new() -> io::Result<Self> {
+        let (read, write) = UnixStream::pair()?;
+        read.set_nonblocking(true)?;
+        write.set_nonblocking(true)?;
+        let registration = low_level::pipe::register(nix::libc::SIGCHLD, write)?;
+        Ok(Self { read, registration })
+    }
+
+    /// True means the control socket became readable or closed. Every
+    /// other wake requires a fresh deadline and child status check.
+    pub fn wait(
+        &self,
+        control: Option<BorrowedFd<'_>>,
+        timer: Option<BorrowedFd<'_>>,
+        timeout: PollTimeout,
+    ) -> Result<bool> {
+        let mut fds = [PollFd::new(self.read.as_fd(), PollFlags::POLLIN); 3];
+        let mut n = 1;
+        for fd in [control, timer].into_iter().flatten() {
+            fds[n] = PollFd::new(fd, PollFlags::POLLIN);
+            n += 1;
+        }
+        match poll(&mut fds[..n], timeout) {
+            Ok(0) | Err(Errno::EINTR) => return Ok(false),
+            Err(e) => return Err(e.into()),
+            Ok(_) => {}
+        }
+        if control.is_some() && fds[1].any() != Some(false) {
+            return Ok(true);
+        }
+        ensure!(
+            fds[..n].iter().all(|fd| fd
+                .revents()
+                .is_some_and(|r| (r - PollFlags::POLLIN).is_empty())),
+            "child notification descriptor failed"
+        );
+        // A stop, continuation or unrelated exit may wake us. Drain a
+        // bounded batch before retrying try_wait so a new exit cannot
+        // disappear between that check and the next poll.
+        if fds[0].any() == Some(true) {
+            match (&self.read).read(&mut [0; 256]) {
+                Ok(0) => anyhow::bail!("child notification socket closed"),
+                Ok(_) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(false)
+    }
+
+    /// Wait for a PTY child or control EOF. Neither a SIGCHLD hint nor
+    /// the shell PID reported at startup is evidence of completion.
+    pub fn shell(&self, control: &impl AsFd, child: &mut Child) -> Result<Option<ExitStatus>> {
+        loop {
+            if let Some(status) = try_wait(child)? {
+                return Ok(Some(status));
+            }
+            if self.wait(Some(control.as_fd()), None, PollTimeout::NONE)? {
+                return Ok(None);
+            }
+        }
+    }
+}
+
+impl Drop for ChildEvents {
+    fn drop(&mut self) {
+        low_level::unregister(self.registration);
+    }
+}
+
+pub(crate) fn poll_timeout(remaining: Duration) -> PollTimeout {
+    PollTimeout::try_from(remaining.as_nanos().div_ceil(1_000_000)).unwrap_or(PollTimeout::MAX)
 }
 
 // Reserve a second set of slots for workers that are still shutting down.
@@ -78,18 +171,28 @@ struct Retired {
 }
 
 impl Retired {
+    fn next_escalation(&self) -> Option<Instant> {
+        self.children.iter().map(|(_, since)| *since + GRACE).min()
+    }
+
     fn poll(&mut self) {
         self.children.retain_mut(|(child, since)| {
-            match child.try_wait() {
+            let escalate = since.elapsed() >= GRACE;
+            match try_wait(child) {
                 Ok(Some(_)) => return false,
                 // Auto-reap or a competing waiter can leave a stale handle.
                 // Nothing else can be collected from it.
                 Err(e) if e.raw_os_error() == Some(nix::libc::ECHILD) => return false,
                 // Escalate only while the child is known to be unreaped.
-                Ok(None) if since.elapsed() >= GRACE => {
+                Ok(None) if escalate => {
                     let _ = child.kill();
                 }
                 _ => {}
+            }
+            // A child in uninterruptible sleep can outlive SIGKILL.
+            // Back off further checks instead of scheduling a past wake.
+            if escalate {
+                *since = Instant::now();
             }
             true
         });
@@ -100,10 +203,30 @@ impl Drop for Retired {
     fn drop(&mut self) {
         // Only the last reference, after all sessions have gone away, can
         // get here. Give workers a bounded chance to reap their children.
-        let start = Instant::now();
-        while !self.children.is_empty() && start.elapsed() < 2 * GRACE {
+        if self.children.is_empty() {
+            return;
+        }
+        let end = Instant::now() + 2 * GRACE;
+        let events = ChildEvents::new().ok();
+        loop {
             self.poll();
-            std::thread::sleep(Duration::from_millis(5));
+            let Some(next) = self.next_escalation() else {
+                break;
+            };
+            let now = Instant::now();
+            if now >= end {
+                break;
+            }
+            let timeout = poll_timeout(next.min(end).saturating_duration_since(now));
+            // Even at the FD limit, wait for the next escalation and
+            // recheck ownership before signaling any remaining worker.
+            if events
+                .as_ref()
+                .is_none_or(|e| e.wait(None, None, timeout).is_err())
+            {
+                let left = next.min(end).saturating_duration_since(Instant::now());
+                let _ = poll(&mut [], poll_timeout(left));
+            }
         }
     }
 }
@@ -146,6 +269,10 @@ impl Reaper {
     #[cfg(not(target_os = "linux"))]
     pub fn spent(&self) -> bool {
         false
+    }
+
+    pub fn next_escalation(&self) -> Option<Instant> {
+        self.0.borrow().next_escalation()
     }
 
     pub fn poll(&self) {
@@ -310,10 +437,14 @@ pub fn control() -> Result<io::Stdin> {
 /// Only a successful wait reporting a live child allows numeric signals.
 /// This requires normal SIGCHLD handling and sole ownership of the wait.
 pub fn still_running(child: &mut Child) -> io::Result<bool> {
+    Ok(try_wait(child)?.is_none())
+}
+
+pub(crate) fn try_wait(child: &mut Child) -> io::Result<Option<ExitStatus>> {
     loop {
         match child.try_wait() {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            result => return result.map(|status| status.is_none()),
+            result => return result,
         }
     }
 }
@@ -358,6 +489,7 @@ fn supervise(control: &io::Stdin, child: &mut Child) -> Result<()> {
         mask.add(signal);
     }
     mask.thread_block()?;
+    let events = ChildEvents::new()?;
 
     // Complete the launch record only once the worker can safely wait
     // through the first Ctrl-C. The listener reads the whole record.
@@ -369,14 +501,7 @@ fn supervise(control: &io::Stdin, child: &mut Child) -> Result<()> {
 
     // The listener sends no data. Closure (including daemon exit) or any
     // unexpected input on this socket ends the worker's sole assignment.
-    let mut fds = [PollFd::new(control.as_fd(), PollFlags::POLLIN)];
-    while child.try_wait()?.is_none() {
-        match poll(&mut fds, 25u16) {
-            Ok(0) | Err(Errno::EINTR) => continue,
-            Ok(_) => break,
-            Err(e) => return Err(e.into()),
-        }
-    }
+    let _ = events.shell(control, child)?;
     Ok(())
 }
 
@@ -426,6 +551,26 @@ pub fn executable() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_hint_neither_consumes_status_nor_cancels_a_live_child() -> Result<()> {
+        let reaper = Reaper::default();
+        let mut process = reaper.start(Command::new("cat"))?;
+        let (listener, control) = UnixStream::pair()?;
+        let events = ChildEvents::new()?;
+        let mut other = Command::new("true").spawn()?;
+        low_level::raise(nix::libc::SIGCHLD)?;
+        assert!(!events.wait(Some(control.as_fd()), None, PollTimeout::ZERO)?);
+        assert!(other.wait()?.success());
+
+        // The listener closing its socket wins over a stale child hint.
+        // The owner still has to clean up the child, blocked on stdin.
+        drop(listener);
+        let child = process.child.as_mut().unwrap();
+        assert!(events.shell(&control, child)?.is_none());
+        assert!(still_running(child)?);
+        Ok(())
+    }
 
     #[test]
     fn a_reaped_child_neither_authorizes_signals_nor_occupies_a_slot() -> Result<()> {

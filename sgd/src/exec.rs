@@ -24,6 +24,7 @@
 use crate::{
     handshake::Validity,
     pipe_worker::{self, Pipes, Startup},
+    reactor::Interests,
     worker::Reaper,
 };
 use anyhow::{Context, Result};
@@ -37,7 +38,7 @@ use shellguard_server::pipe::{
     Job as CommandJob, ObserveOpen, ObserveReceipt, Observer, Process, Receipt, Transfer,
 };
 use std::{
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     time::{Duration, Instant},
 };
 
@@ -100,6 +101,41 @@ impl Job {
         self.state.deadline()
     }
 
+    /// Keep the worker clock domain all the way to the wake source.
+    pub fn running_deadline(&self) -> Option<Duration> {
+        (!self.complete()).then(|| self.deadline())
+    }
+
+    pub fn send_deadline(&self) -> Instant {
+        self.origin + self.state.send_deadline()
+    }
+
+    pub fn observer_deadline(&self, observer: &Observer) -> Instant {
+        self.origin + self.state.observer_deadline(observer)
+    }
+
+    /// A hint only. The next poll checks the grant before accepting input.
+    /// Never watch a full output window or an idle stdin. Either could
+    /// remain ready indefinitely while the peer stops acknowledging data.
+    pub fn interests(&mut self, wait: &mut Interests, allow_input: bool) -> io::Result<()> {
+        let input = allow_input && self.state.pending_input();
+        let outputs = pipe::OUTPUTS.map(|stream| self.state.can_read(stream));
+        let Some(pipes) = self.state.process_mut() else {
+            return Ok(());
+        };
+        #[cfg(target_os = "linux")]
+        pipes.watch_slot(wait)?;
+        if input && let Some(stdin) = &pipes.stdin {
+            wait.writable(stdin);
+        }
+        for (watch, pipe) in outputs.into_iter().zip([&pipes.stdout, &pipes.stderr]) {
+            if watch && let Some(pipe) = pipe {
+                wait.readable(pipe);
+            }
+        }
+        Ok(())
+    }
+
     pub fn inspection(&self) -> State {
         let (status, sent, end, termination) = self.state.inspection();
         State::Command(status, sent, end, termination)
@@ -140,15 +176,19 @@ impl Job {
     }
 
     fn abandoned_at(&self, now: Instant) -> bool {
-        // A staged command may finish without a reader. Give the owner
-        // the full collection interval from completion or the last
-        // contact, whichever was later. Inspection leaves both unchanged.
+        self.abandonment_deadline().is_some_and(|at| now >= at)
+    }
+
+    /// A staged command may finish without a reader. Give the owner
+    /// the full collection interval from completion or the last
+    /// contact, whichever was later. Inspection leaves both unchanged.
+    pub fn abandonment_deadline(&self) -> Option<Instant> {
         let last = match self.retention {
             Retention::Contact => self.contact,
-            Retention::AwaitCompletion => return false,
+            Retention::AwaitCompletion => return None,
             Retention::Completed(at) => self.contact.max(at),
         };
-        self.state.abandoned(now.saturating_duration_since(last))
+        last.checked_add(self.state.quiet_limit()?)
     }
 
     pub fn close_input(&mut self) {
@@ -299,6 +339,7 @@ impl Process for Pipes {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{fs::File, os::fd::AsFd};
 
     #[test]
     fn inspecting_staged_output_neither_starts_nor_extends_retention() -> Result<()> {
@@ -306,10 +347,13 @@ mod tests {
         let mut job =
             Job::staged_with_observer_log(Owner::Sha256([1; 32]), spec, Reaper::default(), 0)?;
         let deadline = job.deadline();
+        assert!(job.running_deadline().is_some());
         let quiet = Duration::from_secs(300);
+        assert_eq!(job.abandonment_deadline(), None);
         assert!(!job.abandoned_at(job.contact + quiet));
         job.start_staged(&argv, &Validity(0..1));
         job.poll(None);
+        assert!(job.running_deadline().is_none());
         let Retention::Completed(completed) = job.retention else {
             panic!("launch refusal must finish both output streams");
         };
@@ -324,8 +368,54 @@ mod tests {
         job.poll(None);
         assert_eq!(job.contact, contact);
         assert_eq!(job.deadline(), deadline);
+        assert_eq!(job.abandonment_deadline(), Some(completed + quiet));
         assert!(!job.abandoned_at(completed + quiet - Duration::from_secs(1)));
         assert!(job.abandoned_at(completed + quiet));
+        job.contact = completed + Duration::from_secs(1);
+        assert!(!job.abandoned_at(completed + quiet));
+        assert!(job.abandoned_at(job.contact + quiet));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writable_stdin_still_requires_authority_and_detached_output_wakes() -> Result<()> {
+        use std::future::pending;
+        use tokio::time::timeout;
+
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(());
+        }
+        crate::worker::executable()?;
+        let (spec, argv) = pipe::Command::encode("echo".parse().unwrap(), &["cat".into()], 20)?;
+        let mut job = Job::new(Owner::Sha256([1; 32]), spec, Reaper::default())?;
+        let grant = Validity(0..u64::MAX);
+        job.receive(Message::Input(0, &argv));
+        job.poll(Some(&grant));
+        let offset = u64::from(spec.length);
+        assert!(job.state.process_mut().is_some());
+        job.receive(Message::Input(offset, b"x"));
+        let limit = Duration::from_secs(5);
+        let mut wait = Interests::default();
+        job.interests(&mut wait, true)?;
+        timeout(limit, wait.wait(pending())).await??;
+        // A wake conveys no permission to keep writing on a stale grant.
+        job.poll(None);
+        assert_eq!(job.state.status().input, offset);
+        job.poll(Some(&grant));
+        assert_eq!(job.state.status().input, offset + 1);
+        // cat may already have replied during the write turn. Otherwise
+        // wait on the pipe, with no UDP traffic or periodic poll.
+        timeout(limit, async {
+            while job.observe_ends()[0] == 0 {
+                let mut wait = Interests::default();
+                job.interests(&mut wait, false)?;
+                wait.wait(pending()).await?;
+                job.poll(None);
+            }
+            Ok::<_, io::Error>(())
+        })
+        .await??;
+        assert_eq!(job.observe_ends(), [1, 0]);
         Ok(())
     }
 
@@ -344,7 +434,14 @@ mod tests {
         job.receive(Message::Input(0, &argv));
         job.poll(Some(&grant));
         let pipes = job.state.process_mut().expect("command started");
-        let mut stdout = pipes.stdout.as_ref().unwrap().try_clone()?;
+        let mut stdout = File::from(
+            pipes
+                .stdout
+                .as_ref()
+                .unwrap()
+                .as_fd()
+                .try_clone_to_owned()?,
+        );
         stop_worker(pipes)?;
 
         // A silent, running command still holds the write end open.

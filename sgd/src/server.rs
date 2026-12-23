@@ -25,6 +25,7 @@ use crate::{
     exec::Job,
     handover::{Active, Handover},
     handshake::{Admission, Handshake, LoginDelivery, OwnerGrant, OwnerRequest, Validity},
+    reactor::{Interests, Signals},
     reply::{ReplyPath, ServerLink},
     terminal::{ResumePrograms, Terminal},
     worker::Reaper,
@@ -41,8 +42,8 @@ use shellguard_protocol::{
 };
 use shellguard_server::session::{Decision, Session, select};
 use std::{
+    future::poll_fn,
     sync::Arc,
-    thread,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -51,7 +52,61 @@ use std::{
 const QUIET: Duration = Duration::from_secs(15);
 // Keep only the latest final ACK. One second covers several 180 ms retries.
 const CLOSE_WINDOW: Duration = Duration::from_secs(1);
-const TURN: Duration = Duration::from_millis(3);
+/// Convert other clocks only into wake hints. The next turn resamples
+/// wall and worker time before using a grant or advancing a command.
+#[derive(Default)]
+struct Deadlines {
+    host: Option<Instant>,
+    worker: Option<Duration>,
+}
+
+impl Deadlines {
+    fn add(&mut self, at: Instant) {
+        self.host = Some(self.host.map_or(at, |old| old.min(at)));
+    }
+
+    fn include(&mut self, at: Option<Instant>) {
+        if let Some(at) = at {
+            self.add(at);
+        }
+    }
+
+    fn certificate(&mut self, validity: &Validity) {
+        let now = Instant::now();
+        let wall = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default();
+        self.include(now.checked_add(Duration::from_secs(validity.0.end).saturating_sub(wall)));
+    }
+
+    fn worker(&mut self, end: Duration) {
+        self.worker = Some(self.worker.map_or(end, |old| old.min(end)));
+    }
+
+    fn arm(&mut self, wait: &mut Interests) -> Result<Option<Instant>> {
+        if let Some(end) = self.worker {
+            // Check for zero as well. An all-zero Linux timer disarms.
+            #[cfg(not(target_os = "linux"))]
+            let now = Instant::now();
+            let clock = crate::pipe_worker::now()?;
+            if end <= clock {
+                wait.again();
+            } else {
+                // Linux charges suspend time to the command. A Tokio
+                // Instant alone could sleep through the original budget.
+                #[cfg(target_os = "linux")]
+                wait.worker_timer(end)?;
+                #[cfg(not(target_os = "linux"))]
+                self.add(now + (end - clock));
+            }
+        }
+        Ok(self.host)
+    }
+
+    fn output(&mut self, deadline: Instant, link: &ServerLink) {
+        self.add(link.next_attempt(deadline));
+    }
+}
 
 /// The [`Terminal`] owns the OS resources. The portable [`Session`] holds
 /// ordering and idle state and can be reset on resume. All of its time
@@ -611,6 +666,52 @@ impl Sessions {
         Ok(())
     }
 
+    /// Snapshot interests after this turn. Never schedule a write for
+    /// detached input. The next turn checks each grant again at the effect.
+    fn interests(&mut self, deadlines: &mut Deadlines, link: &ServerLink) -> Result<Interests> {
+        let mut wait = Interests::default();
+        if let Some(at) = self.reaper.next_escalation() {
+            deadlines.add(at);
+        }
+        if let Some(d) = &self.detached {
+            deadlines.add(d.at + QUIET);
+            deadlines.certificate(&d.validity);
+        }
+        if let Some(c) = &self.closed {
+            deadlines.add(c.at + CLOSE_WINDOW);
+            deadlines.certificate(&c.validity);
+        }
+        if let Some(a) = &self.active {
+            deadlines.certificate(&a.validity);
+        }
+        for (i, shell) in self.shells.iter().enumerate() {
+            deadlines.include(shell.started.checked_add(shell.session.deadline()));
+            if !shell.session.ended() {
+                let write = self.job.is_none()
+                    && i + 1 == self.shells.len()
+                    && self.active.as_ref().is_some_and(|a| a.validity.live())
+                    && shell.session.pending().is_some();
+                shell.terminal.interests(&mut wait, write)?;
+            }
+        }
+        if let Some(job) = &mut self.job {
+            let live = self
+                .active
+                .as_ref()
+                .is_some_and(|a| a.confirmed && a.validity.live());
+            job.interests(&mut wait, live)?;
+            if let Some(end) = job.running_deadline() {
+                deadlines.worker(end);
+            }
+            deadlines.include(job.abandonment_deadline());
+            if live && job.contact.elapsed() < QUIET {
+                deadlines.output(job.send_deadline(), link);
+            }
+        }
+        self.jobs_deadlines(deadlines, link);
+        Ok(wait)
+    }
+
     fn discard(&mut self, index: usize) {
         if self.job.is_none() && index + 1 == self.shells.len() {
             self.active = None;
@@ -877,10 +978,11 @@ impl Sessions {
 /// still drains when the network is idle. A busy peer still gives the
 /// daemon a chance to observe certificate expiry between batches.
 ///
-/// [`TURN`] is the sleep between passes. Parsing a screen, starting a
-/// worker, and other synchronous operations also cost time. Command
-/// workers therefore enforce their own deadlines.
-pub fn serve(
+/// Only the wait for the next turn is asynchronous. Commit, dispatch
+/// and disclosure stay on this owner. A wake carries no authority.
+/// Synchronous launch and parsing still cost time, so workers enforce
+/// their own deadlines independently of reactor progress.
+pub async fn serve(
     mut link: ServerLink,
     authority: Authority,
     user: &str,
@@ -889,6 +991,7 @@ pub fn serve(
     let mut handshake = Handshake::default();
     let mut moves = Handover::default();
     let mut started = false;
+    let signals = Signals::new(sessions.revocable())?;
     let decode = if sessions.jobs.is_some() {
         shellguard_protocol::parse_jobs
     } else {
@@ -918,22 +1021,23 @@ pub fn serve(
 
         // Once the last job closes, service final ACK retries for the
         // remaining receipt lifetime. Never commit another grant while draining.
-        if sessions.draining(started) {
-            if sessions.closed.is_none() {
-                return Ok(());
-            }
-        } else {
+        if !sessions.draining(started) {
             handshake.poll(&mut link, &mut sessions)?;
             // A failed first launch may have consumed our only worker.
             started |= !sessions.empty() || sessions.reaper.spent();
         }
+        if sessions.draining(started) && sessions.closed.is_none() {
+            return Ok(());
+        }
 
         // Bound both the packet batch and each PTY read turn. A busy peer
         // cannot starve a quiet detached job of output processing or expiry.
+        let mut received = false;
         for _ in 0..64 {
             let Some((binding, packet)) = link.recv()? else {
                 break;
             };
+            received = true;
             let Some(msg) = decode(&packet) else { continue };
 
             // Keep the path returned with this plaintext. Later receives
@@ -968,7 +1072,28 @@ pub fn serve(
                 _ => sessions.receive(&mut link, binding, msg)?,
             }
         }
-        thread::sleep(TURN);
+        if received {
+            // Input, EOF, close and ACKs can enable work without another
+            // descriptor wake. Always give Tokio a turn under a UDP flood.
+            tokio::task::yield_now().await;
+            continue;
+        }
+        let mut deadlines = Deadlines::default();
+        deadlines.include(handshake.deadline());
+        deadlines.include(moves.deadline());
+        let mut interests = sessions.interests(&mut deadlines, &link)?;
+        let until = deadlines.arm(&mut interests)?;
+        let draining = sessions.draining(started);
+        interests
+            .wait(async {
+                tokio::select! {
+                    result = link.wait(until) => result,
+                    result = signals.wait() => result,
+                    () = poll_fn(|cx| handshake.poll_ready(cx)), if !draining => Ok(()),
+                    () = poll_fn(|cx| moves.poll_ready(cx)) => Ok(()),
+                }
+            })
+            .await?;
     }
 }
 
@@ -1016,14 +1141,51 @@ mod tests {
     }
 
     pub(super) fn test_link() -> Result<ServerLink> {
-        // A fresh, unconnected loopback listener cannot emit shell traffic.
-        shellguard_protocol::Link::new(
-            std::net::UdpSocket::bind("127.0.0.1:0")?,
+        use shellguard_protocol::{Peer, Timestamp};
+        use std::{
+            io,
+            net::SocketAddr,
+            task::{Context, Poll},
+        };
+
+        struct Disconnected;
+        impl shellguard_network::udp::Datagram for Disconnected {
+            fn try_recv_from(&self, _: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
+            fn try_send_to(&self, _: &[u8], _: SocketAddr) -> io::Result<usize> {
+                panic!("an unpaired listener cannot emit a reply");
+            }
+            fn poll_recv_ready(&self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Pending
+            }
+        }
+        let peer = Peer::new(
             None,
             random()?.into(),
             [42; 32],
-        )
-        .map(Into::into)
+            random()?.into(),
+            Timestamp::now(),
+        )?;
+        Ok(ServerLink::new(Disconnected, peer))
+    }
+
+    #[tokio::test]
+    async fn idle_listener_has_no_periodic_deadline() -> Result<()> {
+        let mut link = test_link()?;
+        link.tick()?;
+        let mut deadlines = Deadlines::default();
+        deadlines.include(Handshake::default().deadline());
+        deadlines.include(Handover::default().deadline());
+        let mut wait = Sessions::default().interests(&mut deadlines, &link)?;
+        let until = deadlines.arm(&mut wait)?;
+        assert!(until.is_none());
+        tokio::select! {
+            biased;
+            result = wait.wait(link.wait(until)) => panic!("idle wake: {result:?}"),
+            () = std::future::ready(()) => {}
+        }
+        Ok(())
     }
 
     #[test]
@@ -1414,7 +1576,7 @@ mod tests {
                     start.elapsed() < Duration::from_secs(5) && !terminal.exited()?,
                     "shell did not get the PTY"
                 );
-                thread::sleep(TURN);
+                std::thread::sleep(Duration::from_millis(3));
             }
             let mut shell = Shell {
                 number: 1,

@@ -3,6 +3,7 @@ name: Publish to crates.io
 on:
   push:
     tags:
+      - 'cap-async/v*'
       - 'shellguard-protocol/v*'
       - 'shellguard-client/v*'
       - 'shellguard-network/v*'
