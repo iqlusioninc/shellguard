@@ -4,31 +4,34 @@ use shellguard_protocol::network::Endpoint;
 use ssh_key::{LineEnding, PrivateKey, certificate::Builder, private::Ed25519Keypair};
 use std::{
     fs,
-    io::{Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     sync::{Arc, atomic::Ordering, mpsc},
-    thread::{self, sleep},
 };
 use tempfile::tempdir;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::oneshot,
+    time::timeout,
+};
 
 // A fixed window makes it possible to check that a rekey preserves both
 // certificate bounds. The server and client keep separate local leases.
 const VALIDITY: std::ops::Range<u64> = 1..4_102_444_800;
 
-fn pair(operation: &[&str], mismatch: bool) -> Result<(Run, Run)> {
-    pair_with(operation, mismatch, |_| {})
+pub(super) async fn pair(operation: &[&str], mismatch: bool) -> Result<(Run, Run)> {
+    pair_with(operation, mismatch, |_| {}).await
 }
 
-fn pair_with(
+async fn pair_with(
     operation: &[&str],
     mismatch: bool,
     configure: impl Fn(&mut Peer) + Sync,
 ) -> Result<(Run, Run)> {
-    pair_until(operation, mismatch, VALIDITY.end, configure)
+    pair_until(operation, mismatch, VALIDITY.end, configure).await
 }
 
-fn pair_until(
+async fn pair_until(
     operation: &[&str],
     mismatch: bool,
     valid_before: u64,
@@ -40,8 +43,8 @@ fn pair_until(
     let b = local.join("b");
     keys::init(&a)?;
     keys::init(&b)?;
-    let server = UdpSocket::bind("127.0.0.1:0".parse()?)?;
-    let client = UdpSocket::bind("127.0.0.1:0".parse()?)?;
+    let server = UdpSocket::bind("127.0.0.1:0".parse::<SocketAddr>()?).await?;
+    let client = UdpSocket::bind("127.0.0.1:0".parse::<SocketAddr>()?).await?;
     let address = server.local_addr()?;
     for (dir, other) in [(&a, &b), (&b, &a)] {
         fs::copy(dir.join("public.key"), other.join("peer.pub"))?;
@@ -56,7 +59,7 @@ fn pair_until(
         .extension("permit-upload@shellguard.sh", "")?
         .extension("permit-download@shellguard.sh", "")?;
     cert.sign(&ca)?.write_file(&a.join("sign-cert.pub"))?;
-    let start = |dir: PathBuf, udp, connect: Option<SocketAddr>| {
+    let start = async |dir: PathBuf, udp: UdpSocket, connect: Option<SocketAddr>| {
         let mut args = Service::try_parse_from(
             ["network", "--name", "sample", "--user", "alice"]
                 .into_iter()
@@ -83,36 +86,35 @@ fn pair_until(
             HandshakeProtocol::WireGuard,
             Stop::new()?,
             Duration::from_secs(args.lease_seconds),
-        )?;
+        )
+        .await?;
         configure(&mut run.peer);
-        Ok::<_, anyhow::Error>(run.authorize(args, credential)?.into_run())
+        Ok::<_, anyhow::Error>(run.authorize(args, credential).await?.into_run())
     };
-    thread::scope(|s| {
-        let responder = s.spawn(|| start(b, server, None));
-        let initiator = start(a, client, Some(address));
-        let responder = responder.join().unwrap();
-        if mismatch {
-            assert!(initiator.is_err() && responder.is_err());
+    let (initiator, responder) =
+        tokio::join!(start(a, client, Some(address)), start(b, server, None));
+    if mismatch {
+        assert!(initiator.is_err() && responder.is_err());
+    }
+    let (mut a, mut b) = (initiator?, responder?);
+    // Some tests take over packet delivery and advance a synthetic
+    // TCP clock. First drain the setup bytes on the real sockets so
+    // a delayed ACK cannot make Nagle hold the first test segment.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while a.stream().send_queue() != 0 || b.stream().send_queue() != 0 {
+        ensure!(Instant::now() < deadline, "setup ACK timeout");
+        tokio::select! {
+            ready = a.wait(Some(deadline)) => ready?,
+            ready = b.wait(Some(deadline)) => ready?,
         }
-        let (mut a, mut b) = (initiator?, responder?);
-        // Some tests take over packet delivery and advance a synthetic
-        // TCP clock. First drain the setup bytes on the real sockets so
-        // a delayed ACK cannot make Nagle hold the first test segment.
-        let start = Instant::now();
-        while a.stream().send_queue() != 0 || b.stream().send_queue() != 0 {
-            ensure!(
-                start.elapsed() < Duration::from_secs(3),
-                "setup ACK timeout"
-            );
-            a.step()?;
-            b.step()?;
-        }
-        Ok((a, b))
-    })
+        a.step().await?;
+        b.step().await?;
+    }
+    Ok((a, b))
 }
 
-#[test]
-fn welcome_retries_keep_the_same_ids_and_do_not_expose_keys() -> Result<()> {
+#[tokio::test]
+async fn welcome_retries_keep_the_same_ids_and_do_not_expose_keys() -> Result<()> {
     use shellguard_protocol::TestAction::*;
     use std::sync::atomic::AtomicUsize;
     let retries = Arc::new(AtomicUsize::new(0));
@@ -133,7 +135,8 @@ fn welcome_retries_keep_the_same_ids_and_do_not_expose_keys() -> Result<()> {
             }
             Pass
         });
-    })?;
+    })
+    .await?;
     assert!(retries.load(Ordering::Relaxed) >= 2);
     assert_eq!(a.stack.binding, b.stack.binding);
     assert_eq!(a.continuity.unwrap().epochs(), (0, 0));
@@ -141,24 +144,24 @@ fn welcome_retries_keep_the_same_ids_and_do_not_expose_keys() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn a_full_udp_burst_reschedules_the_unread_tail() -> Result<()> {
-    let (mut a, b) = pair(&["--upload", "file", "--bytes", "0"], false)?;
-    a.step()?;
+#[tokio::test]
+async fn a_full_udp_burst_reschedules_the_unread_tail() -> Result<()> {
+    let (mut a, b) = pair(&["--upload", "file", "--bytes", "0"], false).await?;
+    a.step().await?;
     let addr = a.udp.local_addr()?;
     // Queue a whole burst plus one datagram before taking the readiness
     // edge. Even discarded datagrams count against the per-turn budget.
     for _ in 0..=stack::BURST {
-        b.udp.send_to(&[0], addr)?;
+        b.udp.try_send_to(&[0], addr)?;
     }
-    a.wait(None)?;
-    a.step()?;
+    a.wait(None).await?;
+    a.step().await?;
     assert!(a.more_udp);
 
     // Send nothing further. The next turn must drain the tail and return
     // to waiting for a real event instead of continuously rescheduling.
-    a.wait(None)?;
-    a.step()?;
+    a.wait(None).await?;
+    a.step().await?;
     assert!(!a.more_udp);
     assert_eq!(a.stream().state(), State::Established);
     Ok(())
@@ -173,15 +176,15 @@ fn udp_route_errors_are_loss_and_bad_configuration_is_fatal() {
         ErrorKind::AddrNotAvailable,
         ErrorKind::Interrupted,
     ] {
-        assert!(transient(kind));
+        assert!(transient(&kind.into()));
     }
     for kind in [ErrorKind::PermissionDenied, ErrorKind::InvalidInput] {
-        assert!(!transient(kind));
+        assert!(!transient(&kind.into()));
     }
 }
 
-#[test]
-fn policy() {
+#[tokio::test]
+async fn policy() {
     for bad in [
         "localhost:80:127.0.0.1:1",
         "0.0.0.0:0:127.0.0.1:1",
@@ -190,11 +193,15 @@ fn policy() {
     ] {
         assert!(forward::ports(bad).is_err());
     }
-    assert!(pair(&["--download", "file", "--bytes", "0"], true).is_err());
+    assert!(
+        pair(&["--download", "file", "--bytes", "0"], true)
+            .await
+            .is_err()
+    );
 }
 
-#[test]
-fn upload_and_download() -> Result<()> {
+#[tokio::test]
+async fn upload_and_download() -> Result<()> {
     let temp = tempdir()?;
     for (flag, len) in [
         ("--upload", 65537),
@@ -202,37 +209,36 @@ fn upload_and_download() -> Result<()> {
         ("--download", 19001),
     ] {
         let bytes = vec![0x93; len];
-        let (a, b) = pair(&[flag, "file", "--bytes", &len.to_string()], false)?;
+        let (a, b) = pair(&[flag, "file", "--bytes", &len.to_string()], false).await?;
         let (mut tx, mut rx) = if flag == "--upload" { (a, b) } else { (b, a) };
         let src = temp.path().join("source");
         let dst = temp.path().join(len.to_string());
         fs::write(&src, &bytes)?;
-        thread::scope(|s| {
-            let receiving = s.spawn(|| transfer::receive(&mut rx, &dst, len as u64));
-            transfer::send(&mut tx, &src, len as u64)?;
-            receiving.join().unwrap()
-        })?;
+        tokio::try_join!(
+            transfer::receive(&mut rx, &dst, len as u64),
+            transfer::send(&mut tx, &src, len as u64),
+        )?;
         assert_eq!(fs::read(&dst)?, bytes);
         assert_eq!(fs::metadata(&dst)?.permissions().mode() & 0o077, 0);
     }
     Ok(())
 }
 
-#[test]
-fn exact_eof_and_no_overwrite() -> Result<()> {
+#[tokio::test]
+async fn exact_eof_and_no_overwrite() -> Result<()> {
     for (data, exists) in [("a", false), ("abc", false), ("ab", true)] {
         let temp = tempdir()?;
         let path = temp.path().join("out");
         if exists {
             fs::write(&path, b"old")?;
         }
-        let (mut a, mut b) = pair(&["--upload", "file", "--bytes", "2"], false)?;
-        a.write(data.as_bytes())?;
+        let (mut a, mut b) = pair(&["--upload", "file", "--bytes", "2"], false).await?;
+        a.write(data.as_bytes()).await?;
         a.stream().close();
         for _ in 0..5 {
-            a.step()?;
+            a.step().await?;
         }
-        assert!(transfer::receive(&mut b, &path, 2).is_err());
+        assert!(transfer::receive(&mut b, &path, 2).await.is_err());
         assert_eq!(fs::read_dir(temp.path())?.count(), usize::from(exists));
         if exists {
             assert_eq!(fs::read(path)?, b"old");
@@ -241,112 +247,100 @@ fn exact_eof_and_no_overwrite() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn forward_both_directions() -> Result<()> {
+#[tokio::test]
+async fn forward_both_directions() -> Result<()> {
     for flag in ["-L", "-R"] {
-        let backend = TcpListener::bind("127.0.0.1:0")?;
-        backend.set_nonblocking(true)?;
+        let backend = TcpListener::bind("127.0.0.1:0").await?;
         let spec = format!("127.0.0.1:0:{}", backend.local_addr()?);
         let ports = forward::ports(&spec)?;
-        let (a, b) = pair(&[flag, &spec], false)?;
+        let (a, b) = pair(&[flag, &spec], false).await?;
         let (mut listener, mut connector) = if flag == "-L" { (a, b) } else { (b, a) };
         let left = listener.clock.stop.trigger()?;
         let right = connector.clock.stop.trigger()?;
-        let (ready, addr) = mpsc::channel();
-        let l = thread::spawn(move || {
-            forward::serve(&mut listener, Endpoint::Listen(ports.listen), |a| {
-                ready.send(a).unwrap()
-            })
+        let (ready, addr) = oneshot::channel();
+        let l = forward::serve(&mut listener, Endpoint::Listen(ports.listen), |a| {
+            ready.send(a).unwrap()
         });
-        let r = thread::spawn(move || {
-            forward::serve(&mut connector, Endpoint::Connect(ports.target), |_| {})
-        });
-        let timeout = Duration::from_secs(5);
-        let addr = addr.recv_timeout(timeout)?;
-        // Stall one stream, then complete another in both directions.
-        let accept = || -> Result<TcpStream> {
-            let start = Instant::now();
-            loop {
-                match backend.accept() {
-                    Ok((s, _)) => {
-                        s.set_read_timeout(Some(timeout))?;
-                        return Ok(s);
-                    }
-                    Err(e) if e.kind() == ErrorKind::WouldBlock && start.elapsed() < timeout => {
-                        sleep(Duration::from_millis(2))
-                    }
-                    Err(e) => return Err(e.into()),
-                }
+        let r = forward::serve(&mut connector, Endpoint::Connect(ports.target), |_| {});
+        let exercise = async {
+            let addr = addr.await?;
+            // Stall one stream, then complete another in both directions.
+            let mut stalled = TcpStream::connect(addr).await?;
+            let (mut first, _) = backend.accept().await?;
+            let mut client = TcpStream::connect(addr).await?;
+            let (mut second, _) = backend.accept().await?;
+            client.write_all(b"hello").await?;
+            client.shutdown().await?;
+            let mut data = Vec::new();
+            second.read_to_end(&mut data).await?;
+            assert_eq!(data, b"hello");
+            second.write_all(b"world").await?;
+            second.shutdown().await?;
+            data.clear();
+            client.read_to_end(&mut data).await?;
+            assert_eq!(data, b"world");
+            // Closing the listening socket leaves the first connection alive.
+            // A refusal on a third stream must not tear down that connection.
+            drop(backend);
+            let mut refused = TcpStream::connect(addr).await?;
+            let mut probe = [0];
+            match refused.read(&mut probe).await {
+                Ok(0) => {}
+                Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
+                other => panic!("expected refusal, got {other:?}"),
             }
+            stalled.write_all(b"1").await?;
+            let mut byte = [0];
+            first.read_exact(&mut byte).await?;
+            assert_eq!(byte, *b"1");
+            left();
+            right();
+            // Keep the stalled client open until both relays have stopped.
+            Ok::<_, anyhow::Error>((addr, first, stalled))
         };
-        let mut stalled = TcpStream::connect(addr)?;
-        let mut first = accept()?;
-        let mut client = TcpStream::connect(addr)?;
-        client.set_read_timeout(Some(timeout))?;
-        let mut second = accept()?;
-        client.write_all(b"hello")?;
-        client.shutdown(Shutdown::Write)?;
-        let mut data = Vec::new();
-        second.read_to_end(&mut data)?;
-        assert_eq!(data, b"hello");
-        second.write_all(b"world")?;
-        second.shutdown(Shutdown::Write)?;
-        data.clear();
-        client.read_to_end(&mut data)?;
-        assert_eq!(data, b"world");
-        // Closing the listening socket leaves the first connection alive.
-        // A refusal on a third stream must not tear down that connection.
-        drop(backend);
-        let mut refused = TcpStream::connect(addr)?;
-        refused.set_read_timeout(Some(timeout))?;
-        let mut probe = [0];
-        match refused.read(&mut probe) {
-            Ok(0) => {}
-            Err(e) if e.kind() == ErrorKind::ConnectionReset => {}
-            other => panic!("expected refusal, got {other:?}"),
-        }
-        stalled.write_all(b"1")?;
-        let mut byte = [0];
-        first.read_exact(&mut byte)?;
-        assert_eq!(byte, *b"1");
-        left();
-        right();
-        assert!(l.join().unwrap().is_err());
-        assert!(r.join().unwrap().is_err());
-        assert!(TcpStream::connect(addr).is_err());
+        let (l, r, host) = timeout(Duration::from_secs(10), async {
+            tokio::join!(l, r, exercise)
+        })
+        .await?;
+        let (addr, mut first, _stalled) = host?;
+        assert!(l.is_err());
+        assert!(r.is_err());
+        assert!(TcpStream::connect(addr).await.is_err());
         assert_eq!(
-            first.read(&mut byte).unwrap_err().kind(),
+            timeout(Duration::from_secs(5), first.read(&mut [0]))
+                .await?
+                .unwrap_err()
+                .kind(),
             ErrorKind::ConnectionReset
         );
     }
     Ok(())
 }
 
-#[test]
-fn lost_publication_result_is_unknown() -> Result<()> {
+#[tokio::test]
+async fn lost_publication_result_is_unknown() -> Result<()> {
     let temp = tempdir()?;
     let src = temp.path().join("src");
     let dst = temp.path().join("dst");
     fs::write(&src, b"copy")?;
-    let (mut a, mut b) = pair(&["--upload", "file", "--bytes", "4"], false)?;
-    thread::scope(|s| -> Result<()> {
-        let receiver = s.spawn(|| -> Result<()> {
-            transfer::publish(&mut b, &dst, 4)?;
-            b.stream().abort();
-            b.step()
-        });
-        assert!(transfer::send(&mut a, &src, 4).is_err());
-        receiver.join().unwrap()
-    })?;
+    let (mut a, mut b) = pair(&["--upload", "file", "--bytes", "4"], false).await?;
+    let receiver = async {
+        transfer::publish(&mut b, &dst, 4).await?;
+        b.stream().abort();
+        b.step().await
+    };
+    let (received, sent) = tokio::join!(receiver, transfer::send(&mut a, &src, 4));
+    received?;
+    assert!(sent.is_err());
     assert_eq!(fs::read(&dst)?, b"copy");
     Ok(())
 }
 
-#[test]
-fn independent_tcp_and_terminal_delivery() -> Result<()> {
+#[tokio::test]
+async fn independent_tcp_and_terminal_delivery() -> Result<()> {
     use shellguard_protocol::Scope;
     use smoltcp::time::Instant as Tick;
-    let (mut a, mut b) = pair(&["-L", "127.0.0.1:0:127.0.0.1:8000"], false)?;
+    let (mut a, mut b) = pair(&["-L", "127.0.0.1:0:127.0.0.1:8000"], false).await?;
     a.stack.listener = Some(true);
     b.stack.listener = Some(false);
     let x = a.stack.forward(0)?;
@@ -483,17 +477,39 @@ fn independent_tcp_and_terminal_delivery() -> Result<()> {
     Ok(())
 }
 
-fn rotate(run: &mut Run) -> Result<()> {
+pub(super) fn rotate(run: &mut Run) -> Result<()> {
     run.peer
         .tick(Timestamp::now(), |p, d| send(&run.udp, p, d))?;
     run.peer.connect(|p, d| send(&run.udp, p, d))
 }
 
-#[test]
-fn rekey_preserves_tcp_through_loss_and_an_uncertain_move() -> Result<()> {
+// Queue the handshake response and let Tokio observe it before A polls
+// the old TCP sender. Its queued packet must still be pending at rekey.
+async fn queue_response(a: &mut Run, b: &mut Run) -> Result<()> {
+    rotate(a)?;
+    timeout(Duration::from_secs(3), b.udp.readable()).await??;
+    b.step().await?;
+    timeout(Duration::from_secs(3), a.udp.readable()).await??;
+    Ok(())
+}
+
+// Keep the private TCP sender moving until its peer observes the last byte.
+// Only the readiness wait can be interrupted, since step can own a handover.
+pub(super) async fn pump_until(run: &mut Run, mut done: oneshot::Receiver<()>) -> Result<()> {
+    loop {
+        run.step().await?;
+        tokio::select! {
+            result = &mut done => return Ok(result?),
+            ready = run.wait(None) => ready?,
+        }
+    }
+}
+
+#[tokio::test]
+async fn rekey_preserves_tcp_through_loss_and_an_uncertain_move() -> Result<()> {
     use shellguard_protocol::TestAction::*;
     for (proof, again) in [(true, false), (false, false), (true, true), (false, true)] {
-        let (mut a, mut b) = pair(&["--upload", "file", "--bytes", "7"], false)?;
+        let (mut a, mut b) = pair(&["--upload", "file", "--bytes", "7"], false).await?;
         let old = a.stack.binding;
         let start = a.clock.start;
         let (lost, log) = mpsc::channel();
@@ -525,27 +541,23 @@ fn rekey_preserves_tcp_through_loss_and_an_uncertain_move() -> Result<()> {
         a.stack.poll(smoltcp::time::Instant::from_millis(
             start.elapsed().as_millis() as i64,
         ));
-        rotate(&mut a)?;
-        b.step()?; // Queue the handshake response before polling the old TCP sender.
-        let (ready, moved) = mpsc::channel();
-        thread::scope(|s| -> Result<()> {
-            let b = &mut b;
-            let other = s.spawn(move || -> Result<()> {
-                let mut data = [0; 7];
-                b.read(&mut data)?;
-                assert_eq!(&data, b"pending");
-                b.write(b"result")?;
-                while moved.try_recv().is_err() {
-                    b.step()?;
-                }
-                Ok(())
-            });
+        queue_response(&mut a, &mut b).await?;
+        let (ready, moved) = oneshot::channel();
+        let responder = async {
+            let mut data = [0; 7];
+            b.read(&mut data).await?;
+            assert_eq!(&data, b"pending");
+            b.write(b"result").await?;
+            pump_until(&mut b, moved).await
+        };
+        let initiator = async {
             let mut data = [0; 6];
-            a.read(&mut data)?;
+            a.read(&mut data).await?;
             assert_eq!(&data, b"result");
-            ready.send(())?;
-            other.join().unwrap()
-        })?;
+            ready.send(()).unwrap();
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(responder, initiator)?;
         let intermediate = log.try_recv()?;
         assert_ne!(old, intermediate);
         assert_eq!(a.stack.binding, b.stack.binding);
@@ -568,38 +580,38 @@ fn rekey_preserves_tcp_through_loss_and_an_uncertain_move() -> Result<()> {
             run.clock.validity.as_mut().unwrap().end = 2;
             assert!(run.clock.check().is_err());
             assert!(run.check().is_err());
-            assert!(run.step().is_err());
+            assert!(run.step().await.is_err());
         }
     }
     Ok(())
 }
 
-#[test]
-fn one_sided_confirmation_cannot_release_queued_data() -> Result<()> {
-    let (mut a, mut b) = pair(&["--upload", "file", "--bytes", "7"], false)?;
+#[tokio::test]
+async fn one_sided_confirmation_cannot_release_queued_data() -> Result<()> {
+    let (mut a, mut b) = pair(&["--upload", "file", "--bytes", "7"], false).await?;
     a.clock.lease = Duration::from_secs(2);
     b.clock.lease = Duration::from_secs(2);
-    stall_handover(a, b)
+    stall_handover(a, b).await
 }
 
-#[test]
-fn certificate_expires_while_waiting_for_the_peer_proof() -> Result<()> {
+#[tokio::test]
+async fn certificate_expires_while_waiting_for_the_peer_proof() -> Result<()> {
     // The signed interval ends well before either the default 90-second
     // lease or the 30-second handover timeout. Leave both clocks untouched.
     let end = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)?
         .as_secs()
         + 5;
-    let (a, b) = pair_until(&["--upload", "file", "--bytes", "7"], false, end, |_| {})?;
+    let (a, b) = pair_until(&["--upload", "file", "--bytes", "7"], false, end, |_| {}).await?;
     let deadline = SystemTime::UNIX_EPOCH + Duration::from_secs(end);
     for run in [&a, &b] {
         assert_eq!(run.clock.validity, Some(VALIDITY.start..end));
         assert_eq!(run.clock.lease, deadline.duration_since(run.clock.wall)?);
     }
-    stall_handover(a, b)
+    stall_handover(a, b).await
 }
 
-fn stall_handover(mut a: Run, mut b: Run) -> Result<()> {
+async fn stall_handover(mut a: Run, mut b: Run) -> Result<()> {
     use shellguard_protocol::TestAction::*;
     let old = a.stack.binding;
     // B can verify and acknowledge A. Suppress all proofs from B.
@@ -615,27 +627,23 @@ fn stall_handover(mut a: Run, mut b: Run) -> Result<()> {
         }
     });
     assert_eq!(a.stream().send_slice(b"pending")?, 7);
-    rotate(&mut a)?;
-    b.step()?;
-    fn pump(run: &mut Run) -> Result<()> {
+    queue_response(&mut a, &mut b).await?;
+    async fn pump(run: &mut Run) -> Result<()> {
         loop {
-            run.step()?;
+            run.step().await?;
+            run.wait(None).await?;
         }
     }
-    thread::scope(|s| {
-        let worker = s.spawn(|| pump(&mut b));
-        let left = pump(&mut a).unwrap_err();
-        let right = worker.join().unwrap().unwrap_err();
-        for error in [left, right] {
-            assert!(
-                matches!(
-                    error.to_string().as_str(),
-                    "service lease expired" | "service certificate is no longer valid"
-                ),
-                "{error}"
-            );
-        }
-    });
+    let (left, right) = tokio::join!(pump(&mut a), pump(&mut b));
+    for error in [left.unwrap_err(), right.unwrap_err()] {
+        assert!(
+            matches!(
+                error.to_string().as_str(),
+                "service lease expired" | "service certificate is no longer valid"
+            ),
+            "{error}"
+        );
+    }
     assert_ne!(receipts.try_recv()?, old);
     assert_eq!(a.stack.binding, old);
     assert_eq!(b.stack.binding, old);
@@ -644,9 +652,9 @@ fn stall_handover(mut a: Run, mut b: Run) -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn ordinary_receivers_ignore_private_tcp() -> Result<()> {
-    let (mut a, mut b) = pair(&["--upload", "file", "--bytes", "7"], false)?;
+#[tokio::test]
+async fn ordinary_receivers_ignore_private_tcp() -> Result<()> {
+    let (mut a, mut b) = pair(&["--upload", "file", "--bytes", "7"], false).await?;
     a.stream().send_slice(b"pending")?;
     a.stack.poll(smoltcp::time::Instant::from_millis(1000));
     let ip = a.stack.output().context("missing private TCP segment")?;
@@ -682,16 +690,17 @@ fn ordinary_receivers_ignore_private_tcp() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn bind_failure_and_expired_queue() -> Result<()> {
-    let busy = TcpListener::bind("127.0.0.1:0")?;
+#[tokio::test]
+async fn bind_failure_and_expired_queue() -> Result<()> {
+    let busy = TcpListener::bind("127.0.0.1:0").await?;
     let spec = format!("{}:127.0.0.1:8000", busy.local_addr()?);
-    let (mut a, mut b) = pair(&["-L", &spec], false)?;
+    let (mut a, mut b) = pair(&["-L", &spec], false).await?;
     let error = forward::serve(
         &mut a,
         Endpoint::Listen(forward::ports(&spec)?.listen),
         |_| unreachable!(),
     )
+    .await
     .unwrap_err();
     assert_eq!(
         error.downcast_ref::<std::io::Error>().unwrap().kind(),
@@ -699,8 +708,8 @@ fn bind_failure_and_expired_queue() -> Result<()> {
     );
     b.stream().send_slice(b"pending")?;
     b.clock.start -= b.clock.lease;
-    assert!(b.step().is_err());
-    a.step()?;
+    assert!(b.step().await.is_err());
+    a.step().await?;
     assert!(!a.stream().can_recv());
     Ok(())
 }
@@ -724,6 +733,9 @@ fn only_one_operation_and_exact_signed_intent() -> Result<()> {
     ] {
         assert!(parse(bad).is_err());
     }
+    let mut changed = parse(&["--upload", "u", "--bytes", "5"])?;
+    changed.try_update_from(["network", "-L", spec])?;
+    assert!(changed.request().is_err());
     for lease in ["0", "86401"] {
         assert!(parse(&["-L", spec, "--lease-seconds", lease]).is_err());
     }
@@ -770,23 +782,24 @@ fn signer_walk_refuses_redirects_and_nonregular_keys() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn invalid_readiness_never_publishes_a_listener() -> Result<()> {
+#[tokio::test]
+async fn invalid_readiness_never_publishes_a_listener() -> Result<()> {
     let spec = "127.0.0.1:0:127.0.0.1:3000";
     for fin in [false, true] {
-        let (mut a, mut b) = pair(&["-L", spec], false)?;
-        b.write(if fin { b"ready" } else { b"readyX" })?;
+        let (mut a, mut b) = pair(&["-L", spec], false).await?;
+        b.write(if fin { b"ready" } else { b"readyX" }).await?;
         if fin {
             b.stream().close();
         }
         for _ in 0..3 {
-            b.step()?;
+            b.step().await?;
         }
         let err = forward::serve(
             &mut a,
             Endpoint::Listen(forward::ports(spec)?.listen),
             |_| panic!("early ready"),
         )
+        .await
         .unwrap_err();
         assert!(
             err.to_string().starts_with("setup connection ended"),
@@ -797,74 +810,78 @@ fn invalid_readiness_never_publishes_a_listener() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn cancellation_stops_uncommitted_file_and_queued_packets() -> Result<()> {
+#[tokio::test]
+async fn cancellation_stops_uncommitted_file_and_queued_packets() -> Result<()> {
     let temp = tempdir()?;
     let dst = temp.path().join("out");
-    let (mut a, mut b) = pair(&["--upload", "src", "--bytes", "4"], false)?;
+    let (mut a, mut b) = pair(&["--upload", "src", "--bytes", "4"], false).await?;
     a.stream().send_slice(b"data")?;
     a.clock.stop.trigger()?();
-    assert!(a.step().is_err());
-    b.step()?;
+    assert!(a.step().await.is_err());
+    b.step().await?;
     assert!(!b.stream().can_recv());
     let cancel = b.clock.stop.trigger()?;
-    thread::scope(|s| -> Result<()> {
-        let receiver = s.spawn(|| transfer::publish(&mut b, &dst, 4));
-        let start = Instant::now();
-        while fs::read_dir(temp.path())?.next().is_none()
-            && start.elapsed() < Duration::from_secs(3)
-        {
-            sleep(Duration::from_millis(1));
-        }
-        let staged = fs::read_dir(temp.path())?.next().is_some();
-        cancel();
-        assert!(receiver.join().unwrap().is_err());
-        assert!(staged);
-        Ok(())
-    })?;
+    // Poll publication first so the owner creates the staging file and
+    // blocks on the empty stream before cancellation wakes it.
+    let (received, ()) = timeout(Duration::from_secs(3), async {
+        tokio::join!(biased; transfer::publish(&mut b, &dst, 4), async {
+            while fs::read_dir(temp.path()).unwrap().next().is_none() { tokio::task::yield_now().await; }
+            cancel();
+        })
+    })
+    .await?;
+    assert!(received.is_err());
     assert_eq!(fs::read_dir(temp.path())?.count(), 0);
     Ok(())
 }
 
-#[test]
-fn trailing_receipt_bytes_cannot_confirm_a_copy() -> Result<()> {
+#[tokio::test]
+async fn trailing_receipt_bytes_cannot_confirm_a_copy() -> Result<()> {
     let temp = tempdir()?;
     let src = temp.path().join("src");
     fs::write(&src, b"")?;
-    let (mut a, mut b) = pair(&["--upload", "src", "--bytes", "0"], false)?;
-    thread::scope(|s| -> Result<()> {
-        let receiver = s.spawn(|| -> Result<()> {
-            while b.stream().state() == State::Established {
-                b.step()?;
-            }
-            assert_eq!(b.stream().state(), State::CloseWait);
-            b.write(b"published\nextra")?;
-            b.stream().close();
-            b.step()
-        });
-        let e = transfer::send(&mut a, &src, 0).unwrap_err();
-        receiver.join().unwrap()?;
-        assert!(e.to_string().contains("trailing publication data"), "{e}");
-        Ok(())
-    })
+    let (mut a, mut b) = pair(&["--upload", "src", "--bytes", "0"], false).await?;
+    let receiver = async {
+        while b.stream().state() == State::Established {
+            b.wait(None).await?;
+            b.step().await?;
+        }
+        assert_eq!(b.stream().state(), State::CloseWait);
+        b.write(b"published\nextra").await?;
+        b.stream().close();
+        b.step().await
+    };
+    let (received, sent) = tokio::join!(receiver, transfer::send(&mut a, &src, 0));
+    received?;
+    let e = sent.unwrap_err();
+    assert!(e.to_string().contains("trailing publication data"), "{e}");
+    Ok(())
 }
 
-#[test]
-fn file_paths_cannot_follow_a_redirected_parent() -> Result<()> {
+#[tokio::test]
+async fn file_paths_cannot_follow_a_redirected_parent() -> Result<()> {
     let temp = tempdir()?;
     let dir = temp.path().canonicalize()?;
     fs::create_dir(dir.join("real"))?;
     std::os::unix::fs::symlink("real", dir.join("alias"))?;
     fs::write(dir.join("real/in"), b"")?;
-    let (mut a, mut b) = pair(&["--upload", "src", "--bytes", "0"], false)?;
-    assert!(transfer::send(&mut a, &dir.join("alias/in"), 0).is_err());
-    assert!(transfer::publish(&mut b, &dir.join("alias/out"), 0).is_err());
+    let (mut a, mut b) = pair(&["--upload", "in", "--bytes", "0"], false).await?;
+    assert!(
+        transfer::send(&mut a, &dir.join("alias/in"), 0)
+            .await
+            .is_err()
+    );
+    assert!(
+        transfer::publish(&mut b, &dir.join("alias/out"), 0)
+            .await
+            .is_err()
+    );
     assert!(!dir.join("real/out").exists());
     Ok(())
 }
 
-#[test]
-fn rekey_keeps_one_partially_written_file() -> Result<()> {
+#[tokio::test]
+async fn rekey_keeps_one_partially_written_file() -> Result<()> {
     let temp = tempdir()?;
     let dst = temp.path().join("out");
     let (mut a, mut b) = pair(
@@ -877,33 +894,39 @@ fn rekey_keeps_one_partially_written_file() -> Result<()> {
             "10",
         ],
         false,
-    )?;
+    )
+    .await?;
     let old = a.stack.binding;
-    thread::scope(|s| -> Result<()> {
-        let rx = s.spawn(|| transfer::publish(&mut b, &dst, 16385));
-        a.write(&[0x42; 16384])?;
+    let (done, published) = oneshot::channel();
+    let rx = async {
+        transfer::publish(&mut b, &dst, 16385).await?;
+        done.send(()).unwrap();
+        Ok::<_, anyhow::Error>(())
+    };
+    let tx = async {
+        a.write(&[0x42; 16384]).await?;
         // Wait for a complete first disk write, with no public name yet.
         loop {
-            a.step()?;
+            a.step().await?;
             assert!(!dst.exists());
             if let Some(stage) = fs::read_dir(temp.path())?.next()
                 && stage?.metadata()?.len() == 16384
             {
                 break;
             }
+            tokio::task::yield_now().await;
         }
         rotate(&mut a)?;
         while a.stack.binding == old {
-            a.step()?;
+            a.wait(None).await?;
+            a.step().await?;
         }
         assert!(!dst.exists());
-        a.write(b"!")?;
+        a.write(b"!").await?;
         a.stream().close();
-        while !rx.is_finished() {
-            a.step()?;
-        }
-        rx.join().unwrap()
-    })?;
+        pump_until(&mut a, published).await
+    };
+    tokio::try_join!(rx, tx)?;
     assert_eq!(a.stack.binding, b.stack.binding);
     assert_eq!(fs::read_dir(temp.path())?.count(), 1);
     let bytes = fs::read(dst)?;

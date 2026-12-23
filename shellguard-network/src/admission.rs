@@ -3,11 +3,15 @@
 //! the local file chosen before the signed exchange.
 use super::{Credential, Operation, Run, Service, ServiceRequest, State, forward, keys, transfer};
 use anyhow::{Context, Result, ensure};
-use shellguard_protocol::{auth::service::ServiceChallenge, network::Effect, proof::MAX_PROOF};
+use shellguard_protocol::{
+    auth::service::ServiceChallenge,
+    network::{Effect, Endpoint},
+    proof::MAX_PROOF,
+};
 use std::path::PathBuf;
 
 impl Run {
-    fn authenticate<'a>(
+    async fn authenticate<'a>(
         &mut self,
         request: ServiceRequest<'a>,
         credential: Credential,
@@ -18,12 +22,12 @@ impl Run {
         // A SYN may already be queued behind the ping that completed
         // setup. Drain that edge before waiting for a fresh notification.
         loop {
-            self.step()?;
+            self.step().await?;
             if self.stream().may_send() {
                 break;
             }
             ensure!(self.stream().state() != State::Closed, "setup refused");
-            self.wait(None)?;
+            self.wait(None).await?;
         }
 
         // The responder's device pin authenticates the challenge. Both
@@ -34,8 +38,8 @@ impl Run {
                 ensure!(self.stack.client(), "wrong service role");
                 let mut nonce = [0; 32];
                 let mut server = [0; 16];
-                self.read(&mut nonce)?;
-                self.read(&mut server)?;
+                self.read(&mut nonce).await?;
+                self.read(&mut server).await?;
                 let ctx = ServiceChallenge {
                     binding,
                     nonce,
@@ -46,33 +50,34 @@ impl Run {
                 let (proof, validity) = identity.sign_service(&ctx)?;
                 drop(identity);
                 self.clock.restrict(validity)?;
-                self.write(&issued)?;
-                self.write(&u32::try_from(proof.len())?.to_be_bytes())?;
-                self.write(&proof)?;
+                self.write(&issued).await?;
+                self.write(&u32::try_from(proof.len())?.to_be_bytes())
+                    .await?;
+                self.write(&proof).await?;
                 // The server returns its own selection only after verifying
                 // the proof. An early Welcome cannot bypass this decision.
                 let expected = request.operation_bytes();
                 let mut accepted = vec![0; expected.len()];
-                self.read(&mut accepted)?;
+                self.read(&mut accepted).await?;
                 ensure!(accepted == expected, "service confirmation mismatch");
                 Ok(ctx)
             }
             Credential::Server(authority) => {
                 ensure!(!self.stack.client(), "wrong service role");
                 let nonce = keys::random()?;
-                self.write(&nonce)?;
-                self.write(&issued)?;
+                self.write(&nonce).await?;
+                self.write(&issued).await?;
                 let mut client = [0; 16];
-                self.read(&mut client)?;
+                self.read(&mut client).await?;
                 let mut len = [0; 4];
-                self.read(&mut len)?;
+                self.read(&mut len).await?;
                 let len = usize::try_from(u32::from_be_bytes(len))?;
                 ensure!(
                     (1..=MAX_PROOF).contains(&len),
                     "invalid certificate proof size"
                 );
                 let mut proof = vec![0; len];
-                self.read(&mut proof)?;
+                self.read(&mut proof).await?;
                 let ctx = ServiceChallenge {
                     binding,
                     nonce,
@@ -89,19 +94,23 @@ impl Run {
                 };
                 self.clock.restrict(validity)?;
                 self.check()?;
-                self.write(&approved.request.operation_bytes())?;
+                self.write(&approved.request.operation_bytes()).await?;
                 Ok(approved)
             }
         }
     }
 
-    pub(super) fn authorize(mut self, args: Service, credential: Credential) -> Result<Grant> {
-        let approved = match self.authenticate(args.request()?, credential) {
+    pub(super) async fn authorize(
+        mut self,
+        args: Service,
+        credential: Credential,
+    ) -> Result<Grant> {
+        let approved = match self.authenticate(args.request()?, credential).await {
             Ok(approved) => approved,
             Err(error) => {
                 // End setup without sending verifier diagnostics to the peer.
                 self.stream().abort();
-                let _ = self.step();
+                let _ = self.step().await;
                 return Err(error);
             }
         };
@@ -116,25 +125,33 @@ impl Run {
         } else {
             (approved.server, approved.client)
         };
-        self.enroll(issued, received)?;
+        self.enroll(issued, received).await?;
         self.check()?;
 
         // Use the verified selection. Only the local path is intentionally
         // absent from the signed transcript. No CLI selector reaches dispatch.
         let effect = approved.request.operation.effect(client);
-        let path = args.upload.or(args.download);
-        Ok(Grant {
-            run: self,
-            effect,
-            path,
-        })
+        let action = match (effect, args.upload.or(args.download)) {
+            (Effect::Forward(endpoint), None) => Action::Forward(endpoint),
+            (Effect::Send(n), Some(path)) => Action::Send(path, n),
+            (Effect::Publish(n), Some(path)) => Action::Publish(path, n),
+            _ => anyhow::bail!("local selection differs from approved service"),
+        };
+        Ok(Grant { run: self, action })
     }
+}
+
+// The parsed options never carry open files. Freeze the exact local
+// role, path and byte count together before starting any file future.
+pub(super) enum Action {
+    Forward(Endpoint),
+    Send(PathBuf, u64),
+    Publish(PathBuf, u64),
 }
 
 pub(super) struct Grant {
     run: Run,
-    effect: Effect,
-    path: Option<PathBuf>,
+    action: Action,
 }
 
 impl Grant {
@@ -143,26 +160,17 @@ impl Grant {
         self.run
     }
 
-    pub(super) fn execute(self) -> Result<()> {
-        let Self {
-            mut run,
-            effect,
-            path,
-        } = self;
+    pub(super) async fn execute(self) -> Result<()> {
+        let Self { mut run, action } = self;
         run.check()?;
-        match effect {
-            Effect::Forward(endpoint) => {
-                forward::serve(&mut run, endpoint, |addr| eprintln!("Listening on {addr}"))
+        match action {
+            Action::Forward(endpoint) => {
+                forward::serve(&mut run, endpoint, |addr| eprintln!("Listening on {addr}")).await
             }
-            Effect::Send(size) => {
-                let src = path.context("missing source")?;
-                transfer::send(&mut run, &src, size)
-                    .context("publication unconfirmed. Check destination before retrying")
-            }
-            Effect::Publish(size) => {
-                let dst = path.context("missing destination")?;
-                transfer::receive(&mut run, &dst, size)
-            }
+            Action::Send(src, size) => transfer::send(&mut run, &src, size)
+                .await
+                .context("publication unconfirmed. Check destination before retrying"),
+            Action::Publish(dst, size) => transfer::receive(&mut run, &dst, size).await,
         }
     }
 }

@@ -19,7 +19,7 @@ network = ["dep:shellguard-network"]
 ml-kem = ["shellguard-protocol/ml-kem"]
 
 [dependencies]
-shellguard-network = { workspace = true, optional = true }
+shellguard-network = { workspace = true, optional = true, features = ["services"] }
 anyhow = { workspace = true, features = ["std"] }
 base16ct.workspace = true
 clap.workspace = true

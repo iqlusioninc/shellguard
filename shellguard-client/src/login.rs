@@ -151,6 +151,13 @@ impl Login {
         Ok(())
     }
 
+    /// Next transmission or timeout in the clock used by [Self::transmit].
+    /// A deferred hello remains due. Wait for transport progress or a
+    /// bounded retry within the original login budget in that case.
+    pub fn deadline(&self) -> Duration {
+        self.next.min(self.start.saturating_add(LOGIN_TIMEOUT))
+    }
+
     fn check_time(&self, now: Duration) -> Result<()> {
         ensure!(
             now.saturating_sub(self.start) < LOGIN_TIMEOUT,
@@ -366,6 +373,24 @@ mod tests {
     const A: Hash = [2; 32];
     const B: Hash = [3; 32];
     const START: Duration = Duration::from_secs(9);
+
+    #[test]
+    fn login_deadline_tracks_deferred_hello_and_original_budget() -> Result<()> {
+        let mut login = Login::new(ID, (0, 0), SessionRequest::List, START)?;
+        login.transmit(START, |_, _| Ok(Delivery::Retry))?;
+        assert_eq!(login.deadline(), START);
+        login.transmit(START, |_, _| Ok(Delivery::Sent(A)))?;
+        assert_eq!(login.deadline(), START + RETRY);
+        let end = START + LOGIN_TIMEOUT;
+        login.transmit(end - RETRY / 2, |_, _| Ok(Delivery::Sent(A)))?;
+        assert_eq!(login.deadline(), end);
+        assert!(login.transmit(end, |_, _| unreachable!()).is_err());
+
+        let mut saturated = Login::new(ID, (0, 0), SessionRequest::List, Duration::MAX)?;
+        saturated.transmit(Duration::MAX, |_, _| Ok(Delivery::Sent(A)))?;
+        assert_eq!(saturated.deadline(), Duration::MAX);
+        Ok(())
+    }
 
     #[test]
     fn sign_once_and_retry_only_gaps_on_the_original_binding() -> Result<()> {

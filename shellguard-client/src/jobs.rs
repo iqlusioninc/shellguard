@@ -203,6 +203,12 @@ impl Observer {
         self.next = Duration::ZERO;
     }
 
+    /// Next periodic poll or probe. Sample after [Self::pump] or
+    /// [Self::ping_due] using the same clock throughout a handover.
+    pub fn deadline(&self) -> Duration {
+        self.next
+    }
+
     /// True when a keepalive ping is due while waiting for a sending binding.
     pub fn ping_due(&mut self, now: Duration) -> bool {
         if now < self.next {
@@ -266,6 +272,17 @@ impl Upload {
             sent: 0,
             retry: None,
         })
+    }
+
+    /// Earliest retry or timeout since the stage reply. Zero means
+    /// the current flight has room for another part. If a send was
+    /// deferred, wait for transport progress within the original budget.
+    pub fn deadline(&self) -> Duration {
+        if self.next < self.argv.len() && self.next - self.acked < FLIGHT {
+            Duration::ZERO
+        } else {
+            self.retry.unwrap_or(LOGIN_TIMEOUT).min(LOGIN_TIMEOUT)
+        }
     }
 
     /// Offer at most one part per turn and four outstanding parts.
@@ -374,6 +391,36 @@ mod tests {
     const B: Hash = [2; 32];
     const JOB: JobRef = JobRef([3; 16]);
     const ID: Id = [4; 16];
+
+    #[test]
+    fn observer_deadline_follows_polls_probes_and_moves() -> Result<()> {
+        let mut reader = Observer::new([None; 2]);
+        reader.pump(Duration::ZERO, |_| Ok(true))?;
+        assert_eq!(reader.deadline(), POLL_RETRY);
+        assert!(reader.ping_due(POLL_RETRY));
+        assert_eq!(reader.deadline(), POLL_RETRY * 2);
+        reader.resend();
+        assert_eq!(reader.deadline(), Duration::ZERO);
+        Ok(())
+    }
+
+    #[test]
+    fn upload_wakes_for_free_slots_and_preserves_its_timeout() -> Result<()> {
+        let mut upload = Upload::new(JOB, ID, A, Zeroizing::new(vec![5; FLIGHT + 1]))?;
+        let now = Duration::from_secs(1);
+        for _ in 0..FLIGHT / MAX_INPUT {
+            assert_eq!(upload.deadline(), Duration::ZERO);
+            upload.transmit(now, |_, _| Ok(Delivery::Sent(A)))?;
+        }
+        assert_eq!(upload.deadline(), now + RETRY);
+        let later = LOGIN_TIMEOUT - RETRY / 2;
+        let ack = Msg::JobAck(JOB, ID, MAX_INPUT as u32);
+        assert!(!upload.accept(later, A, Some(A), ack)?);
+        assert_eq!(upload.deadline(), Duration::ZERO);
+        upload.transmit(later, |_, _| Ok(Delivery::Sent(A)))?;
+        assert_eq!(upload.deadline(), LOGIN_TIMEOUT);
+        Ok(())
+    }
 
     #[test]
     fn stage_accepts_only_the_exact_sent_prefix_on_the_original_binding() -> Result<()> {

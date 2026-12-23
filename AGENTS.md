@@ -23,6 +23,12 @@
   Unix service adapter in `shellguard-network`. Keep the endpoint state
   machines in `shellguard-client` and `shellguard-server`, and sanstun and
   common wire types in `shellguard-protocol`.
+- Keep Tokio in host adapters. Use the same `shellguard::tokio` drivers in
+  `sg` and embedded clients. Keep local approval, credentials and device I/O
+  with the host. Race readiness hints only. Recheck the binding and scope
+  before input or disclosure. Never race an effect against a wakeup.
+  Share UDP readiness with `shellguard-network`. Check the library without
+  CLI or service features. Keep both endpoint state machines runtime-free.
 - Keep the protocol and both endpoint libraries usable with `no_std` and
   `alloc`. Accept time, entropy, and I/O from the host. Test the pipes-only
   build and the `terminal` feature on a bare-metal target without the Unix
@@ -62,6 +68,9 @@
   protocol or policy deadline. Wake the selector on cancellation. Preserve
   readiness across backpressure and handover, and reschedule unfinished
   work after each bounded turn. Avoid fixed sleep intervals in the I/O loop.
+- Race readiness waits only. Once handover begins, finish it or end the
+  service. Keep publication and network authority with the owner. Test
+  cancellation while a blocking write is still running.
 - Start with `-L` and `-R` by exchanging which end listens and which
   connects. Use `-D` as the design test. Adding a SOCKS service should
   require no changes to packet delivery. A single file needs one TCP
@@ -71,6 +80,16 @@
   semantics.
 
 ## Authenticate the user and authorize each operation
+
+**Callers mediate delegation. ShellGuard enforces the grant.**
+
+A caller proposes one operation. Narrow it to what both endpoints allow
+under the verified credentials and local policy. Each host chooses its
+own resources. A peer approved to upload a file cannot choose the
+destination path. A caller that promises a narrower choice must bind it
+before handing off the operation. Keep open capabilities out of mutable
+CLI options. Test that changing the request cannot redirect a selection
+or extend its lifetime.
 
 - On a fresh network connection the client authenticates the server solely
   through the pinned WireGuard responder key. The server checks the client's

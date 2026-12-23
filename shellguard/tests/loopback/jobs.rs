@@ -395,6 +395,11 @@ fn revoke_after_lost_status(p: &Pair, addr: &str, daemon: &Process, job: JobRef)
             matches!(reply, LoginReply::Jobs(Reply::Summary(j, Summary::Complete)) if *j == job)
         );
         if *id == attempt {
+            // Retransmissions may already be in flight. Inject exactly
+            // one rekey even when the original decision arrives twice.
+            if first.is_some() {
+                return TestAction::Drop;
+            }
             first = Some(path);
             return TestAction::DropAndRekey;
         }

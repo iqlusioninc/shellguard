@@ -1,9 +1,8 @@
 //! Reciprocal attachment handover for a single mutually authorized service.
 //! A Moved receipt acknowledges our own proof. The other side must also
 //! prove its continuity before we let it read or write this TCP stack.
-use super::{Clock, Reactor, Run, State, send, transient};
+use super::{Clock, Run, State, UdpSocket, reactor, send, transient};
 use anyhow::{Context, Result, ensure};
-use mio::net::UdpSocket;
 use shellguard_client::{RETRY, continuity::Handover as Prover};
 use shellguard_protocol::{
     Hash, Id, MAX_DATAGRAM, Msg, Peer, Timestamp,
@@ -40,7 +39,7 @@ impl Run {
     // The certified proof binds both IDs and the operation to the
     // pinned device handshake. Use the zeroizing V0.1 envelope for the keys so
     // they never pass through TCP buffers or the file transfer protocol.
-    pub(super) fn enroll(&mut self, issued: Id, received: Id) -> Result<()> {
+    pub(super) async fn enroll(&mut self, issued: Id, received: Id) -> Result<()> {
         let key = HandoverKey::generate()?;
         let binding = self.stack.binding;
         let mut invite = Enrollment {
@@ -62,7 +61,7 @@ impl Run {
                     .transmit(&welcome, Some(binding), |p, d| send(&self.udp, p, d))?;
                 next = now + RETRY;
             }
-            self.progress(Some(&mut invite))?;
+            self.progress(Some(&mut invite)).await?;
             ensure!(start.elapsed() < ENROLL_LIMIT, "service welcome timed out");
             ensure!(
                 self.stream().state() != State::Closed,
@@ -84,7 +83,7 @@ impl Run {
                     }
                 }
             }
-            self.wait(Some(start + next.min(ENROLL_LIMIT)))?;
+            self.wait(Some(start + next.min(ENROLL_LIMIT))).await?;
         }
         self.stream().set_nagle_enabled(true);
         self.continuity = Some(Continuity {
@@ -196,12 +195,11 @@ impl Continuity {
 
     // Drive only V0.1 control traffic. Private IP packets received here
     // are dropped. The same call owns the prover across a second rekey.
-    pub(super) fn resume(
+    pub(super) async fn resume(
         &mut self,
         clock: &Clock,
         peer: &mut Peer,
         udp: &UdpSocket,
-        reactor: &mut Reactor,
     ) -> Result<Hash> {
         let start = Instant::now();
         let mut buf = [0; MAX_DATAGRAM + 1];
@@ -209,12 +207,13 @@ impl Continuity {
         let mut next_probe = Duration::ZERO;
         let emit = |p: &[u8], d| send(udp, p, d);
         loop {
+            tokio::task::consume_budget().await;
             clock.check()?;
             ensure!(start.elapsed() < MOVE_LIMIT, "service handover timed out");
             peer.tick(Timestamp::now(), emit)?;
-            let (packet, drained) = match udp.recv_from(&mut buf) {
+            let (packet, drained) = match udp.try_recv_from(&mut buf) {
                 Ok((n, src)) => (peer.receive(src, &buf[..n], emit)?, false),
-                Err(e) if transient(e.kind()) => (None, e.kind() == ErrorKind::WouldBlock),
+                Err(e) if transient(&e) => (None, e.kind() == ErrorKind::WouldBlock),
                 Err(e) => return Err(e.into()),
             };
             let now = clock.start.elapsed();
@@ -227,7 +226,7 @@ impl Continuity {
                     }
                     if drained {
                         let until = (clock.start + next_probe).min(start + MOVE_LIMIT);
-                        reactor.wait(clock, peer, Some(until))?;
+                        reactor::wait(clock, peer, udp, Some(until)).await?;
                     }
                     continue;
                 };
@@ -283,7 +282,7 @@ impl Continuity {
                 // Leave private TCP entirely paused. Its transmit queue may
                 // already be runnable, but no TCP work is authorized yet.
                 let until = (clock.start + tx.deadline()).min(start + MOVE_LIMIT);
-                reactor.wait(clock, peer, Some(until))?;
+                reactor::wait(clock, peer, udp, Some(until)).await?;
             }
         }
     }

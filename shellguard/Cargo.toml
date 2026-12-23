@@ -13,24 +13,35 @@ repository = "https://github.com/iqlusioninc/shellguard"
 [[bin]]
 name = "sg"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [features]
-network = ["dep:shellguard-network"]
+default = ["cli"]
+cli = [
+    "tokio", "dep:clap", "dep:crossterm", "dep:nix", "dep:rustix", "dep:serde_json",
+    "shellguard-protocol/std",
+]
+tokio = ["dep:tokio", "dep:shellguard-network", "dep:jiff", "dep:zeroize", "dep:getrandom"]
+network = ["cli", "dep:shellguard-network", "shellguard-network/services"]
 ml-kem = ["shellguard-protocol/ml-kem"]
 
 [dependencies]
+getrandom = { version = "0.4", optional = true }
+jiff = { version = "1", default-features = false, features = ["std"], optional = true }
+tokio = { workspace = true, optional = true, features = ["net", "time", "rt", "macros", "sync"] }
 shellguard-network = { workspace = true, optional = true }
 anyhow = { workspace = true, features = ["std"] }
-clap.workspace = true
-crossterm.workspace = true
-nix = { workspace = true, features = ["poll", "signal", "term"] }
-rustix = { workspace = true, features = ["stdio"] }
-serde_json.workspace = true
+clap = { workspace = true, optional = true }
+crossterm = { workspace = true, optional = true }
+nix = { optional = true, workspace = true, features = ["poll", "signal", "term"] }
+rustix = { optional = true, workspace = true, features = ["stdio"] }
+serde_json = { workspace = true, optional = true }
 shellguard-client = { workspace = true, features = ["terminal"] }
-shellguard-protocol = { workspace = true, features = ["std", "terminal"] }
-zeroize.workspace = true
+shellguard-protocol.workspace = true
+zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time", "net"] }
 shellguard-protocol = { workspace = true, features = ["test-driver"] }
 base64ct.workspace = true
 nix = { workspace = true, features = ["fs", "pthread"] }
@@ -46,3 +57,20 @@ workspace = true
 name = "rekey"
 path = "tests/rekey.rs"
 harness = false
+required-features = ["cli"]
+
+[[test]]
+name = "loopback"
+required-features = ["cli"]
+
+[[test]]
+name = "resume"
+required-features = ["cli"]
+
+[[test]]
+name = "status_pin"
+required-features = ["cli"]
+
+[[test]]
+name = "workflow"
+required-features = ["cli"]

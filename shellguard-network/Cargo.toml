@@ -3,24 +3,39 @@ name = "shellguard-network"
 version = "0.1.0-pre"
 edition.workspace = true
 rust-version.workspace = true
-description = "Experimental Unix adapter for a single ShellGuard private TCP service"
+description = "Tokio UDP driver and optional Unix private TCP services for ShellGuard"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/iqlusioninc/shellguard"
 
+[features]
+default = ["services"]
+services = [
+    "dep:cap-fs-ext", "dep:cap-std", "dep:clap", "dep:nix", "dep:rustix",
+    "dep:shellguard-client", "dep:shellguard-server", "dep:signal-hook",
+    "dep:smoltcp", "dep:zeroize", "shellguard-protocol/network", "shellguard-protocol/std",
+    "tokio/sync",
+]
+
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }
-clap.workspace = true
-mio = { version = "1", default-features = false, features = ["os-poll", "net"] }
-nix = { workspace = true, features = ["fs"] }
-rustix = { workspace = true, features = ["fs", "net", "thread"] }
-shellguard-client.workspace = true
-shellguard-server.workspace = true
-shellguard-protocol = { workspace = true, features = ["std", "network"] }
-signal-hook.workspace = true
-smoltcp = { version = "0.13.1", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno"] }
-zeroize.workspace = true
+cap-fs-ext = { version = "4.0.3", optional = true }
+cap-std = { version = "4.0.3", optional = true }
+clap = { workspace = true, optional = true }
+nix = { optional = true, workspace = true, features = ["fs"] }
+rustix = { optional = true, workspace = true, features = ["fs", "net", "thread"] }
+shellguard-client = { workspace = true, optional = true }
+shellguard-server = { workspace = true, optional = true }
+shellguard-protocol.workspace = true
+signal-hook = { workspace = true, optional = true }
+smoltcp = { optional = true, version = "0.13.1", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
+zeroize = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "sync"] }
 ssh-key.workspace = true
 shellguard-protocol = { workspace = true, features = ["test-driver"] }
 tempfile.workspace = true

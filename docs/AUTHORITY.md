@@ -102,6 +102,22 @@ The private grant keeps the run, local action, and any path together.
 connections under the original dial limit. A handover resumes that same
 operation with the original deadline and dial history.
 
+The caller mediates delegation. ShellGuard enforces the grant. The
+[CLI options](../shellguard-network/src/service.rs) describe a proposal and
+remain editable until consumed. Reject conflicting selectors even if
+they came from separate parses. Keep open files out of this type.
+A future broker that promises to send a particular file to a particular
+peer must bind those choices in one immutable operation. Passing a path
+alone relies on it staying stable until the adapter opens it.
+
+The [file adapter](NETWORK.md#file-operations) resolves the local path
+after admission. The blocking writer gets one file and one buffer.
+Only the connection owner holds the destination name and cleanup guard
+during writes. Finishing that same stage yields a single-use publication
+handle. Both types are `!Send`. The owner checks the stream and the live
+grant again before publishing. The [compile checks](../sgd/tests/authority.sh)
+reject moving either type to a worker or spending the handle twice.
+
 The Unix adapter remains trusted. It has ambient access to local files
 and sockets. The Rust interface limits what a caller can request through
 the grant. The [network tests](NETWORK.md#verification-and-limits) also

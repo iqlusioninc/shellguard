@@ -19,8 +19,13 @@ redraws. For a pipe, each end tracks how many bytes the other has accepted.
 **[Follow a shell from the first packet to the next network](docs/TOUR.md)**
 or [browse the documentation by topic](docs/README.md).
 
+Embed the same [Tokio client](shellguard/README.md#embed-a-client) as
+`sg` for terminals, commands and job inspection. Both endpoint state
+machines remain independent of any runtime.
+
 The experimental [network feature](docs/NETWORK.md) is off by default.
-Build with `cargo build --locked -p shellguard -p sgd --features network`.
+Build the private TCP services with
+`cargo build --locked -p shellguard -p sgd --features network`.
 Use the same SSH identity to [copy a file](docs/NETWORK.md#copy-a-regular-file-on-loopback)
 or [forward a loopback service](docs/NETWORK.md#forward-a-fixed-loopback-service).
 The user certificate grants forwarding, upload, and download independently
@@ -29,7 +34,9 @@ For [service-only access](docs/NETWORK.md#service-only-certificates), issue
 a dedicated network principal, especially if OpenSSH trusts the same CA.
 Established TCP connections can survive UDP roaming and
 [mutually confirmed rekeys](docs/NETWORK.md#roaming-and-rekey) within
-the original lease and certificate lifetime.
+the original lease and certificate lifetime. During a [file copy](docs/NETWORK.md#file-operations),
+the connection keeps processing network events and deadlines while
+disk reads and writes are pending.
 
 ## Before you try it
 
@@ -76,14 +83,19 @@ a MAC over delegated signatures.
 
 | Package | Output | Responsibilities | Release |
 | --- | --- | --- | --- |
-| [shellguard](shellguard/README.md) | `sg` | Command line, terminal display, and pipe I/O | [![shellguard](https://img.shields.io/crates/v/shellguard.svg)](https://crates.io/crates/shellguard) |
+| [shellguard](shellguard/README.md) | `sg` and Rust library | Tokio client, command line, terminal display, and pipe I/O | [![shellguard](https://img.shields.io/crates/v/shellguard.svg)](https://crates.io/crates/shellguard) |
 | [sgd](sgd/README.md) | `sgd` | Unprivileged listener, PTYs, commands, and cleanup | [![sgd](https://img.shields.io/crates/v/sgd.svg)](https://crates.io/crates/sgd) |
-| [shellguard-network](docs/NETWORK.md) | Optional Unix library | Service authorization, private TCP, loopback forwarding, and file I/O | Experimental |
+| [shellguard-network](docs/NETWORK.md) | Rust library | UDP readiness and optional Unix TCP and file services | Experimental |
 | [shellguard-client](shellguard-client/README.md) | [Rust library](https://docs.rs/shellguard-client) | Client login, handover, terminal input, and command streams | [![shellguard-client](https://img.shields.io/crates/v/shellguard-client.svg)](https://crates.io/crates/shellguard-client) |
 | [shellguard-server](shellguard-server/README.md) | [Rust library](https://docs.rs/shellguard-server) | Server admission, handover, session state, and command jobs | [![shellguard-server](https://img.shields.io/crates/v/shellguard-server.svg)](https://crates.io/crates/shellguard-server) |
 | [shellguard-protocol](shellguard-protocol/README.md) | [Rust library](https://docs.rs/shellguard-protocol) | WireGuard transport, SSH proofs, packet format, screens, and streams | [![shellguard-protocol](https://img.shields.io/crates/v/shellguard-protocol.svg)](https://crates.io/crates/shellguard-protocol) |
 
 ### Embedding ShellGuard
+
+On a host with Tokio, enable `shellguard/tokio` without default features.
+Supply a socket, an approved route and a signer. Implement the terminal
+or pipe [host callbacks](shellguard/README.md#embed-a-client) to use
+your own event queue and display.
 
 Both endpoint libraries use `no_std` and `alloc`. Supply the event loop,
 clock, random bytes, credential operations, and local I/O. The default

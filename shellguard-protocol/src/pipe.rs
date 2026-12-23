@@ -368,6 +368,16 @@ impl Sender {
         self.pump_at(elapsed, send)
     }
 
+    /// Earliest send time in the clock used by [Self::pump_at], or `None`
+    /// for an empty window. An unsent frame is immediately runnable,
+    /// including one left for the next turn by the per-turn burst limit.
+    pub fn deadline(&self) -> Option<Duration> {
+        self.queue
+            .iter()
+            .map(|f| f.sent.map_or(Duration::ZERO, |at| at.saturating_add(RETRY)))
+            .min()
+    }
+
     /// Bound each send turn so a second stream and control packets progress.
     /// Supply monotonic time measured from a fixed origin.
     ///
@@ -523,6 +533,31 @@ mod tests {
                 matches!(crate::parse(&packet[..MAGIC.len()+len]), Some(Msg::Pipe(s, _)) if s == scope)
             );
         }
+    }
+
+    #[test]
+    fn deadline_tracks_the_entire_window_after_a_bounded_send() -> Result<()> {
+        let mut sender = Sender::default();
+        assert_eq!(sender.deadline(), None);
+        for _ in 0..13 {
+            sender.push(b"x");
+        }
+        let start = Duration::from_secs(3);
+        sender.pump_at(start, |_, _| Ok(true))?;
+        assert_eq!(sender.deadline(), Some(Duration::ZERO));
+        let later = start + RETRY / 2;
+        sender.pump_at(later, |_, _| Ok(true))?;
+        assert_eq!(sender.deadline(), Some(start + RETRY));
+        sender.pump_at(start + RETRY, |_, _| Ok(true))?;
+        assert_eq!(sender.deadline(), Some(later + RETRY));
+        sender.resend();
+        assert_eq!(sender.deadline(), Some(Duration::ZERO));
+        sender.acknowledge(12);
+        sender.pump_at(Duration::MAX, |_, _| Ok(true))?;
+        assert_eq!(sender.deadline(), Some(Duration::MAX));
+        sender.acknowledge(13);
+        assert_eq!(sender.deadline(), None);
+        Ok(())
     }
 
     #[test]

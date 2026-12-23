@@ -1,75 +1,52 @@
-//! Share one login procedure across the CLI and drive an interactive shell.
-//!
-//! Imagine typing `make` and pressing Return just as the network stalls.
-//! The terminal might have received Return even if its acknowledgment
-//! never came back. Keep that record and its sequence number. A retry
-//! lets the server acknowledge it again without injecting another Return.
-//! The acknowledgment tells us the PTY accepted the record. The build
-//! itself might still be waiting to start.
-//!
-//! A successful build might scroll past a thousand lines in the same
-//! interval. The next [screen](crate::render) can show the prompt and
-//! the final lines immediately. The viewer needs a complete current
-//! image and can skip the intervening repaints.
-//!
-//! Follow [authentication](authenticate) into the [event loop](login).
-//! The [terminal state machine](Terminal) decides what can advance. This
-//! module polls the local keyboard, owns the terminal settings, and
-//! supplies elapsed time even on turns when no packets arrive.
+//! Unix terminal ownership for the shared Tokio shell driver.
+//! Install the signal guard before borrowing the TTY, and restore
+//! terminal settings before restoring the previous signal mask.
 
-use std::{
-    io::{self, IsTerminal, Write},
-    net::SocketAddr,
-    os::fd::{AsFd, AsRawFd, BorrowedFd},
-    thread,
-    time::{Duration, Instant},
-};
+#[path = "client/input.rs"]
+pub(crate) mod input;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Result, bail, ensure};
 use crossterm::terminal;
 use nix::{
     errno::Errno,
-    poll::{PollFd, PollFlags, poll},
     sys::signal::{SigSet, SigmaskHow, Signal},
     sys::termios::{LocalFlags, SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr},
-    unistd::read,
+};
+use shellguard::{
+    client::{
+        RETRY,
+        login::{Admission, LOGIN_TIMEOUT},
+        terminal::Record,
+    },
+    tokio::{
+        Cancellation, Decision, Link,
+        terminal::{End, Event, Host, Input},
+    },
+};
+use shellguard_protocol::{
+    Delivery, HandshakeProtocol, LoginReply, MAX_COLS, MAX_INPUT, MAX_ROWS, Msg, SessionRequest,
+    auth::Identity, keys::random, parse,
+};
+use std::{
+    io::{self, IsTerminal, Write},
+    net::SocketAddr,
+    os::fd::{AsFd, BorrowedFd},
+    thread,
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
-pub(crate) use shellguard_client::{RETRY, login::Admission};
-use shellguard_client::{
-    login::{LOGIN_TIMEOUT, Login},
-    terminal::{Action, Detach, Event, Record, Terminal},
-};
-use shellguard_protocol::{
-    Delivery, HandshakeProtocol, Link, LoginReply, MAX_COLS, MAX_INPUT, MAX_ROWS, Msg,
-    SessionRequest, auth::Identity, keys::random, parse, parse_jobs,
-};
-
-#[path = "client/continuity.rs"]
-pub(crate) mod continuity;
-
-/// Sleep between polls of the nonblocking socket. The state machines
-/// keep their own retry deadlines, which usually span many polls.
-pub(crate) const TURN: Duration = Duration::from_millis(3);
-
-/// Test device pairing and reachability without loading a user identity.
-/// Match a fresh random echo so a late reply to another probe cannot
-/// complete this one. A successful ping still leaves user login untested.
-pub fn ping(mut link: Link, addr: SocketAddr, protocol: HandshakeProtocol) -> Result<()> {
+/// Test the device pairing without loading a signing identity.
+pub async fn ping(mut link: Link, addr: SocketAddr, protocol: HandshakeProtocol) -> Result<()> {
     let id = random()?;
     let start = Instant::now();
-    // A successful send requires a completed handshake. Until then the
-    // transport drives initiation retries and there is no ping to retry.
+    let end = start + LOGIN_TIMEOUT;
     let mut next = None;
-    while start.elapsed() < LOGIN_TIMEOUT {
+    let mut sent = false;
+
+    while Instant::now() < end {
         link.tick()?;
-        if next.is_none_or(|deadline| Instant::now() >= deadline)
-            && Msg::Ping(id).send(&mut link)?.is_some()
-        {
-            next = Some(Instant::now() + RETRY);
-        }
-        if let Some((_, bytes)) = link.recv()?
+        if let Some((_, bytes)) = link.try_recv()?
             && matches!(parse(&bytes), Some(Msg::Pong(echo)) if echo == id)
         {
             println!(
@@ -78,9 +55,20 @@ pub fn ping(mut link: Link, addr: SocketAddr, protocol: HandshakeProtocol) -> Re
             );
             return Ok(());
         }
-        thread::sleep(TURN);
+        if next.is_none_or(|at| Instant::now() >= at) {
+            if matches!(link.begin(&Msg::Ping(id))?, Delivery::Sent(_)) {
+                sent = true;
+                next = Some(Instant::now() + RETRY);
+            } else {
+                // An initial handshake may finish on the next UDP
+                // wake. A full local send queue also needs a retry.
+                next = None;
+            }
+        }
+        let retry = next.unwrap_or_else(|| Instant::now() + RETRY);
+        link.wait(end.min(retry)).await?;
     }
-    Err(ping_timeout(addr, protocol, next.is_some()))
+    Err(ping_timeout(addr, protocol, sent))
 }
 
 fn ping_timeout(addr: SocketAddr, protocol: HandshakeProtocol, sent: bool) -> anyhow::Error {
@@ -117,69 +105,6 @@ fn print_sessions(sessions: shellguard_protocol::SessionList) {
     }
 }
 
-/// Ask the server to authorize one operation over a paired link.
-///
-/// Supply terminal dimensions only for a shell attachment. The returned
-/// [admission](Admission) distinguishes a one-shot answer (such as a list)
-/// from a live attachment with its own handover key. An application can
-/// lose the reply after the server acts. Let [`Login`] retry the same
-/// exchange instead of issuing another launch on timeout.
-pub(crate) fn authenticate(
-    link: &mut Link,
-    user: &str,
-    identity: &Identity,
-    size: (u16, u16),
-    request: SessionRequest,
-    shutdown: Option<&Shutdown>,
-) -> Result<Admission> {
-    // Only an explicit jobs request can expect the experimental envelopes.
-    // Both modes still use the ordinary challenge and proof packets.
-    let decode = if matches!(request, SessionRequest::Jobs(_)) {
-        parse_jobs
-    } else {
-        parse
-    };
-
-    let mut login = Login::new(random()?, size, request, Duration::ZERO)?;
-    let start = Instant::now();
-    loop {
-        if let Some(shutdown) = shutdown {
-            shutdown.check()?;
-        }
-
-        // Processing a handshake can change the usable sending keys.
-        // Only lookup, inspect, and status can start one fresh exchange
-        // after such a change, within the original deadline.
-        link.tick()?;
-        let packet = link.recv()?;
-        login.refresh_query(|| link.sending_binding(), random)?;
-
-        // Keep the binding of the packet that carried the challenge.
-        // Login calls the signer for that binding and checks the current
-        // sending binding separately when deciding whether to attach.
-        if let Some((received, bytes)) = packet
-            && let Some(message) = decode(&bytes)
-            && let Some(admission) = login.accept(
-                start.elapsed(),
-                received,
-                message,
-                || link.sending_binding(),
-                |binding, nonce, request| identity.sign(binding, nonce, user, request),
-            )?
-        {
-            return Ok(admission);
-        }
-
-        // A hello can go over the first available handshake. Every proof
-        // fragment, including a retry, must use the channel we signed for.
-        login.transmit(start.elapsed(), |binding, message| match binding {
-            Some(binding) => message.send_on(link, binding),
-            None => Ok(message.send(link)?.map_or(Delivery::Retry, Delivery::Sent)),
-        })?;
-        thread::sleep(TURN);
-    }
-}
-
 fn size() -> Result<(u16, u16)> {
     let (cols, rows) = terminal::size()?;
     Ok((cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS)))
@@ -190,6 +115,8 @@ fn size() -> Result<(u16, u16)> {
 /// signal wakes sigwait and cleanup runs on the normal terminal owner.
 pub(crate) struct Shutdown {
     previous: SigSet,
+    pub(crate) stop: Cancellation,
+    #[cfg(test)]
     waiter: thread::JoinHandle<nix::Result<Signal>>,
 }
 
@@ -199,11 +126,22 @@ impl Shutdown {
 
         let signals = SigSet::from_iter([SIGHUP, SIGINT, SIGQUIT, SIGTERM]);
         let previous = signals.thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
+        let stop = Cancellation::default();
+        let interrupt = stop.clone();
         let waiter = thread::Builder::new()
             .name("sg-signal".into())
-            .spawn(move || signals.wait());
+            .spawn(move || {
+                let result = signals.wait();
+                interrupt.cancel();
+                result
+            });
         match waiter {
-            Ok(waiter) => Ok(Self { previous, waiter }),
+            Ok(_waiter) => Ok(Self {
+                previous,
+                stop,
+                #[cfg(test)]
+                waiter: _waiter,
+            }),
             Err(error) => {
                 previous.thread_set_mask()?;
                 Err(error.into())
@@ -213,7 +151,7 @@ impl Shutdown {
 
     pub(crate) fn check(&self) -> Result<()> {
         // A failed waiter must also restore the terminal.
-        ensure!(!self.waiter.is_finished(), "terminal session interrupted");
+        ensure!(!self.stop.is_cancelled(), "terminal session interrupted");
         Ok(())
     }
 }
@@ -280,40 +218,53 @@ impl Drop for AlternateScreen {
     }
 }
 
-/// Read one available chunk without waiting for another keystroke.
-/// A record can span several keys or only part of a pasted line.
-fn keyboard() -> Result<Option<Record>> {
-    let input = io::stdin();
-    let mut fds = [PollFd::new(input.as_fd(), PollFlags::POLLIN)];
-    match poll(&mut fds, 0u16) {
-        Ok(0) | Err(Errno::EINTR) => return Ok(None),
-        Err(e) => return Err(e.into()),
-        _ => {}
-    }
-
-    let mut bytes = Zeroizing::new(vec![0; MAX_INPUT]);
-    let len = read(input.as_raw_fd(), &mut bytes)?;
-    ensure!(len > 0, "terminal closed");
-    bytes.truncate(len);
-    Ok(Some(Record::Keys(bytes)))
+struct Console {
+    input: input::Input,
+    dimensions: (u16, u16),
+    sample: Instant,
 }
 
-/// Wait for a matching receipt on the current attachment. A lost reply
-/// may mean the server already retired it. On uncertainty, check
-/// `sg sessions HOST` before trying to resume.
-fn detach(link: &mut Link, mut detach: Detach, shutdown: &Shutdown) -> Result<()> {
-    let start = Instant::now();
-    loop {
-        shutdown.check()?;
-        link.tick()?;
-        detach.transmit(start.elapsed(), |binding, msg| msg.send_on(link, binding))?;
-        if let Some((received, bytes)) = link.recv()?
-            && let Some(msg) = parse(&bytes)
-            && detach.accept(received, msg)?
-        {
-            return Ok(());
+impl Host for Console {
+    fn input(&mut self) -> Result<Option<Input>> {
+        if Instant::now() >= self.sample {
+            self.sample = Instant::now() + Duration::from_millis(150);
+            let dimensions = size()?;
+            if dimensions != self.dimensions {
+                self.dimensions = dimensions;
+                return Ok(Some(Input::Record(Record::Resize(
+                    dimensions.0,
+                    dimensions.1,
+                ))));
+            }
         }
-        thread::sleep(TURN);
+        let mut bytes = Zeroizing::new(vec![0; MAX_INPUT]);
+        let Some(len) = self.input.read(&mut bytes)? else {
+            return Ok(None);
+        };
+        ensure!(len > 0, "terminal closed");
+        bytes.truncate(len);
+        // A literal Ctrl-] inside a larger paste stays in that record.
+        Ok(Some(if bytes.as_slice() == [0x1d] {
+            Input::Detach
+        } else {
+            Input::Record(Record::Keys(bytes))
+        }))
+    }
+
+    fn event(&mut self, event: Event) -> Result<()> {
+        if let Event::Screen(screen) = event {
+            let mut out = io::stdout().lock();
+            out.write_all(screen.as_bytes())?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    async fn ready(&mut self) -> Result<()> {
+        tokio::select! {
+            result = self.input.ready() => result,
+            () = tokio::time::sleep_until(self.sample.into()) => Ok(()),
+        }
     }
 }
 
@@ -322,7 +273,7 @@ fn detach(link: &mut Link, mut detach: Detach, shutdown: &Shutdown) -> Result<()
 /// `sg sessions` also works from a pipeline. Entering the alternate
 /// screen and taking over the keyboard require both a local terminal
 /// and a confirmed attachment.
-pub fn login(
+pub async fn login(
     mut link: Link,
     user: &str,
     identity: Identity,
@@ -330,7 +281,7 @@ pub fn login(
 ) -> Result<()> {
     let interactive = request != SessionRequest::List;
     let input = io::stdin();
-    let mut dimensions = if interactive {
+    let dimensions = if interactive {
         ensure!(
             input.is_terminal() && io::stdout().is_terminal(),
             "sg requires an interactive terminal"
@@ -345,36 +296,31 @@ pub fn login(
     let shutdown = interactive.then(Shutdown::listen).transpose()?;
     let tty = interactive.then(|| Tty::enter(input.as_fd())).transpose()?;
 
-    // Drop the user identity when authentication returns. Only this fresh
-    // attachment key can authorize future transport changes.
-    let result = authenticate(
-        &mut link,
-        user,
-        &identity,
-        dimensions,
-        request,
-        shutdown.as_ref(),
-    )?;
-    drop(identity);
-
-    // A list can also answer an ambiguous resume. In that case show the
-    // choices and return an error so a script cannot mistake it for success.
-    let (binding, session, number, key) = match result {
-        Admission::Attached {
-            binding,
-            session,
-            number,
-            key,
-        } => (binding, session, number, key),
-        Admission::Jobs { .. } => bail!("unexpected jobs reply"),
-        Admission::Reply(reply) if matches!(request, SessionRequest::Jobs(_)) => match reply {
+    let sign =
+        move |binding: &_, nonce: &_, operation| identity.sign(binding, nonce, user, operation);
+    let result = match &shutdown {
+        Some(guard) => {
+            link.terminal(request, dimensions, guard.stop.clone(), sign)
+                .await?
+        }
+        None => match link
+            .control(request, &Cancellation::default(), sign)
+            .await?
+        {
+            Admission::Reply(reply) => Decision::Reply(reply),
+            _ => bail!("unexpected attachment while listing sessions"),
+        },
+    };
+    let shell = match result {
+        Decision::Attached(shell) => shell,
+        Decision::Reply(reply) if matches!(request, SessionRequest::Jobs(_)) => match reply {
             LoginReply::Busy => bail!("listener busy, inspect the job before trying again"),
             LoginReply::Unavailable => {
                 bail!("shell unavailable, inspect the job to check its state")
             }
             _ => bail!("job attachment denied"),
         },
-        Admission::Reply(reply) => match reply {
+        Decision::Reply(reply) => match reply {
             LoginReply::Sessions(sessions) => {
                 print_sessions(sessions);
                 if request == SessionRequest::List {
@@ -397,6 +343,7 @@ pub fn login(
         bail!("unexpected attachment while listing sessions");
     };
     shutdown.check()?;
+    let number = shell.number();
     let action = if matches!(request, SessionRequest::New(_)) {
         "started"
     } else {
@@ -412,108 +359,29 @@ pub fn login(
     out.write_all(b"\x1b[?1049h\x1b[2J\x1b[H")?;
     out.flush()?;
 
-    let start = Instant::now();
-    let mut shell = Terminal::new(session, binding, Duration::ZERO);
-    let mut check_size = Duration::ZERO;
-    loop {
-        shutdown.check()?;
-        link.tick()?;
-        let now = start.elapsed();
-
-        // Drain a burst of screen chunks, leaving time for the keyboard
-        // and retransmission timers even if the socket stays readable.
-        for _ in 0..32 {
-            let Some((received, packet)) = link.recv()? else {
-                break;
-            };
-            let Some(message) = parse(&packet) else {
-                continue;
-            };
-
-            // A receive can itself advance the transport. Check the
-            // packet's channel and the one we could send on now before
-            // letting an acknowledgment release the next keystroke.
-            match shell.accept(now, received, link.sending_binding(), message)? {
-                Event::Screen(screen) => {
-                    // Screen assembly can finish in the middle of a burst.
-                    // Validate each complete image before writing any of it.
-                    out.write_all(crate::render::screen(screen)?.as_bytes())?;
-                    out.flush()?;
-                }
-                Event::Signals(_) => {}
-                Event::Closed => return Ok(()),
-                Event::None => {}
-            }
-        }
-
-        // Without a usable handshake, wait or probe. With a different
-        // handshake, keep the pending input frozen until the peer confirms
-        // the handover. Only Ready lets us consume more of the local TTY.
-        let local = link.sending_binding();
-        match shell.poll(start.elapsed(), local)? {
-            Action::Wait => {
-                thread::sleep(TURN);
-                continue;
-            }
-            Action::Probe(binding) => {
-                Msg::Ping(random()?).send_on(&mut link, binding)?;
-                thread::sleep(TURN);
-                continue;
-            }
-            Action::Handover { from, target } => {
-                let moved = continuity::handover(&mut link, session, from, target, &key, shutdown);
-                let confirmed = if shell.pending() {
-                    moved.context("rekey failed with unconfirmed input")?
-                } else {
-                    moved?
-                };
-                shell.moved(confirmed, start.elapsed());
-                continue;
-            }
-            Action::Ready => {}
-        }
-
-        // A resize shares the same sequence as a keystroke. Sample the
-        // latest dimensions when the slot is free. A queued resize takes
-        // the slot, leaving the next key in the TTY until its ACK arrives.
-        if !shell.pending() && now >= check_size {
-            check_size = now + Duration::from_millis(150);
-            let new_size = size()?;
-            if dimensions != new_size {
-                dimensions = new_size;
-                shell.queue(Record::Resize(dimensions.0, dimensions.1))?;
-            }
-        }
-
-        // Ctrl-] on its own is the local escape. Keep a literal 0x1d
-        // inside a larger read intact, including in a pasted command.
-        if !shell.pending()
-            && let Some(record) = keyboard()?
-        {
-            if matches!(&record, Record::Keys(keys) if keys.as_slice() == [0x1d]) {
-                detach(&mut link, shell.detach(Duration::ZERO)?, shutdown)?;
-                drop(out);
-                drop(alternate);
-                drop(tty);
-                eprintln!("sg: detached session {number}");
-                return Ok(());
-            }
-            shell.queue(record)?;
-        }
-
-        // Input and display run on separate timers. Keep pulling images
-        // during a lost input ACK and retry input even on a quiet screen.
-        shell.transmit(start.elapsed(), |binding, msg| {
-            msg.send_on(&mut link, binding)
-        })?;
-        thread::sleep(TURN);
+    drop(out);
+    let end = shell
+        .run(&mut Console {
+            input: input::Input::default(),
+            dimensions,
+            sample: Instant::now(),
+        })
+        .await?;
+    if end == End::Detached {
+        drop(alternate);
+        drop(tty);
+        eprintln!("sg: detached session {number}");
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nix::poll::{PollFd, PollFlags, poll};
+    use nix::unistd::read;
     use nix::{pty::openpty, sys::pthread::pthread_kill, unistd::write};
+    use std::os::fd::AsRawFd;
     use std::os::unix::thread::JoinHandleExt;
 
     #[test]
@@ -556,7 +424,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(2);
             while !shutdown.waiter.is_finished() {
                 assert!(Instant::now() < deadline, "signal waiter did not stop");
-                thread::sleep(TURN);
+                thread::yield_now();
             }
             shutdown.check()?;
             Ok(())

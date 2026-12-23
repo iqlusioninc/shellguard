@@ -5,8 +5,8 @@
 //! argument `-c`, without an intervening shell or pseudo-terminal.
 //!
 //! 1. The login signs the digest and length of `wc\0-c\0`. A welcome
-//!    reserves the command. [`Streams`] sends those six bytes first.
-//! 2. Once the server acknowledges that prefix, [`Pipes::fill`] can read
+//!    reserves the command. The shared driver sends those six bytes first.
+//! 2. Once the server acknowledges that prefix, the local adapter can read
 //!    `abc`. Stdin occupies offsets `[6, 9)`. EOF fixes the final offset
 //!    at 9. The child sees only the three payload bytes before EOF.
 //! 3. The answer starts at stdout offset 0. Each [`Sink`] reports its
@@ -22,31 +22,29 @@
 //!
 //! [recover]: https://github.com/iqlusioninc/shellguard#collect-a-command-after-a-disconnect
 
-use crate::client::{self, Admission, RETRY, Shutdown, TURN, continuity};
-use anyhow::{Context, Result, bail, ensure};
-use nix::{
-    errno::Errno,
-    poll::{PollFd, PollFlags, poll},
-    unistd::read,
+use crate::client::{self, Shutdown, input::Input};
+use anyhow::{Context, Result, bail};
+use shellguard::tokio::{
+    Decision, Link,
+    pipe::{End, Host, OutputHost},
 };
-use shellguard_client::{jobs::Observer, pipe::Streams};
 use shellguard_protocol::{
-    Delivery, Hash, Link, LoginReply, MAX_INPUT, Msg, Scope, SessionRequest,
+    LoginReply, SessionRequest,
     auth::Identity,
-    handover::Point,
-    jobs::{JobRef, OBSERVE_SLOT, ObserveMessage, Reply, Request},
-    keys::random,
-    parse, parse_jobs,
-    pipe::{Exit, Message, OUTPUTS, Output, WINDOW},
+    jobs::{JobRef, Reply},
+    pipe::{Exit, Output, WINDOW},
 };
 use std::{
     fs::File,
     io::{self, IsTerminal, Write},
-    os::fd::{AsFd, AsRawFd},
-    sync::mpsc::{self, SyncSender, TrySendError},
+    os::fd::AsFd,
+    sync::{
+        Arc,
+        mpsc::{self, SyncSender, TrySendError},
+    },
     thread,
-    time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 use zeroize::Zeroizing;
 
 type Bytes = Zeroizing<Vec<u8>>;
@@ -60,7 +58,7 @@ struct Sink {
 }
 
 impl Sink {
-    fn new(fd: impl AsFd, stdio: bool) -> Result<Self> {
+    fn new(fd: impl AsFd, stdio: bool, wake: Arc<Notify>) -> Result<Self> {
         let mut file = File::from(fd.as_fd().try_clone_to_owned()?);
         let terminal = file.is_terminal();
         let (queue, data) = mpsc::sync_channel::<Bytes>(WINDOW);
@@ -79,7 +77,9 @@ impl Sink {
                 // can write several characters but advances the wire
                 // offset by exactly one.
                 let failed = result.is_err();
-                if done.send(result.map(|_| bytes.len())).is_err() || failed {
+                let closed = done.send(result.map(|_| bytes.len())).is_err();
+                wake.notify_one();
+                if closed || failed {
                     break;
                 }
             }
@@ -91,71 +91,12 @@ impl Sink {
         })
     }
 
-    fn pump(&mut self, streams: &mut Streams, stream: Output) -> Result<()> {
-        let Some(queue) = &self.queue else {
-            return Ok(());
-        };
-
-        // Suppose bytes [20, 40) are queued but the writer has completed
-        // only through byte 19. Keep the ACK at 20. Advancing to 40 would
-        // let the server discard data still waiting in a local queue.
-        for result in self.writes.try_iter() {
-            streams.written(stream, result?)?;
-        }
-
-        if streams.output_closed(stream) {
-            // The writer has its own duplicate. Release both descriptors
-            // promptly so a downstream reader can observe EOF while the
-            // remote process still waits on stdin or writes the other pipe.
-            self.queue = None;
-            if self.release_stdio {
-                let null = File::create("/dev/null")?;
-                match stream {
-                    Output::Stdout => rustix::stdio::dup2_stdout(null)?,
-                    Output::Stderr => rustix::stdio::dup2_stderr(null)?,
-                }
-            }
-            return Ok(());
-        }
-
-        // A full queue leaves the frame at the head of this stream.
-        // The next poll can still drain the other stream and service stdin.
-        streams.queue_output(stream, |bytes| {
-            match queue.try_send(Zeroizing::new(bytes.to_vec())) {
-                Ok(()) => Ok(true),
-                Err(TrySendError::Full(_)) => Ok(false),
-                Err(TrySendError::Disconnected(_)) => bail!("output pipe closed"),
-            }
-        })
-    }
-
-    fn for_observer(stderr: impl AsFd) -> Result<[Self; 2]> {
-        // Diagnostics can follow remote stderr EOF, including a retention
-        // gap on stdout. Only stdout may release its standard descriptor.
-        Ok([Self::new(io::stdout(), true)?, Self::new(stderr, false)?])
-    }
-
-    fn pump_observer(&mut self, observer: &mut Observer, stream: Output) -> Result<()> {
-        let Some(queue) = &self.queue else {
-            return Ok(());
-        };
-        for result in self.writes.try_iter() {
-            observer.written(stream, result?)?;
-        }
-        if observer.output_closed(stream) {
-            self.queue = None;
-            if self.release_stdio {
-                rustix::stdio::dup2_stdout(File::create("/dev/null")?)?;
-            }
-            return Ok(());
-        }
-        observer.queue_output(stream, |bytes| {
-            match queue.try_send(Zeroizing::new(bytes.to_vec())) {
-                Ok(()) => Ok(true),
-                Err(TrySendError::Full(_)) => Ok(false),
-                Err(TrySendError::Disconnected(_)) => bail!("output pipe closed"),
-            }
-        })
+    fn for_observer(stderr: impl AsFd, wake: &Arc<Notify>) -> Result<[Self; 2]> {
+        // Local diagnostics must still work after observed stderr EOF.
+        Ok([
+            Self::new(io::stdout(), true, wake.clone())?,
+            Self::new(stderr, false, wake.clone())?,
+        ])
     }
 }
 
@@ -176,78 +117,112 @@ fn terminal_text(bytes: &[u8]) -> Vec<u8> {
 /// `--log-file`, `remote_stderr` holds the original descriptor so remote
 /// output and local diagnostics continue to go to separate destinations.
 struct Pipes {
-    streams: Streams,
+    input: Input,
     sinks: Option<[Sink; 2]>,
     remote_stderr: Option<File>,
+    observer: bool,
+    wake: Arc<Notify>,
 }
 
 impl Pipes {
-    fn receive(&mut self, message: Message<'_>) -> Result<()> {
-        let closed = self.streams.input_closed();
-        self.streams.receive(message)?;
+    fn new(remote_stderr: Option<File>, observer: bool) -> Self {
+        Self {
+            input: Input::default(),
+            sinks: None,
+            remote_stderr,
+            observer,
+            wake: Arc::default(),
+        }
+    }
 
-        // Only the first Status establishes both starting positions.
-        // In recovery either position may default to the remote base.
-        // A later status must never recreate or rewind a local writer.
-        if self.sinks.is_none() && self.streams.outputs_ready() {
-            self.sinks = Some([
-                Sink::new(io::stdout(), true)?,
+    fn sink(&mut self, stream: Output) -> Result<&mut Sink> {
+        let sinks = self.sinks.as_mut().context("missing writer")?;
+        Ok(match stream {
+            Output::Stdout => &mut sinks[0],
+            Output::Stderr => &mut sinks[1],
+        })
+    }
+}
+
+impl OutputHost for Pipes {
+    fn start(&mut self, _: [u64; 2]) -> Result<()> {
+        self.sinks = Some(if self.observer {
+            match self.remote_stderr.take() {
+                Some(pipe) => Sink::for_observer(pipe, &self.wake)?,
+                None => Sink::for_observer(io::stderr(), &self.wake)?,
+            }
+        } else {
+            [
+                Sink::new(io::stdout(), true, self.wake.clone())?,
                 match self.remote_stderr.take() {
-                    Some(pipe) => Sink::new(pipe, false)?,
-                    None => Sink::new(io::stderr(), true)?,
+                    Some(pipe) => Sink::new(pipe, false, self.wake.clone())?,
+                    None => Sink::new(io::stderr(), true, self.wake.clone())?,
                 },
-            ]);
-        }
+            ]
+        });
+        Ok(())
+    }
 
-        // The remote reader can finish early. Release the local pipe's
-        // read end so an upstream producer can observe that closure.
-        if !closed && self.streams.input_closed() && !io::stdin().is_terminal() {
+    fn enqueue(&mut self, stream: Output, bytes: &[u8]) -> Result<bool> {
+        let queue = self.sink(stream)?.queue.as_ref().context("output closed")?;
+        match queue.try_send(Zeroizing::new(bytes.to_vec())) {
+            Ok(()) => Ok(true),
+            Err(TrySendError::Full(_)) => Ok(false),
+            Err(TrySendError::Disconnected(_)) => bail!("output pipe closed"),
+        }
+    }
+
+    fn completed(&mut self, stream: Output) -> Result<usize> {
+        // Only writer completions authorize the remote to release bytes.
+        let mut count = 0;
+        for result in self.sink(stream)?.writes.try_iter() {
+            count += result?;
+        }
+        Ok(count)
+    }
+
+    fn close(&mut self, stream: Output) -> Result<()> {
+        let sink = self.sink(stream)?;
+        sink.queue = None;
+        if sink.release_stdio {
+            // Release each descriptor independently so a downstream reader
+            // can observe EOF while the command still waits for stdin.
+            let null = File::create("/dev/null")?;
+            match stream {
+                Output::Stdout => rustix::stdio::dup2_stdout(null)?,
+                Output::Stderr => rustix::stdio::dup2_stderr(null)?,
+            }
+        }
+        Ok(())
+    }
+
+    async fn ready(&mut self, stdin: bool) -> Result<()> {
+        tokio::select! {
+            result = self.input.ready(), if stdin => result,
+            () = self.wake.notified() => Ok(()),
+        }
+    }
+}
+
+impl Host for Pipes {
+    fn read(&mut self, buf: &mut [u8]) -> Result<Option<usize>> {
+        self.input.read(buf)
+    }
+
+    fn input_closed(&mut self) -> Result<()> {
+        self.input = Input::default();
+        if !io::stdin().is_terminal() {
             rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
-        }
-        Ok(())
-    }
-
-    fn progress(&mut self) -> Result<()> {
-        if self.streams.can_read() {
-            self.fill()?;
-        }
-        if let Some(sinks) = &mut self.sinks {
-            for (sink, stream) in sinks.iter_mut().zip(OUTPUTS) {
-                sink.pump(&mut self.streams, stream)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn fill(&mut self) -> Result<()> {
-        let stdin = io::stdin();
-        let mut buf = Zeroizing::new([0; MAX_INPUT]);
-
-        // Read only while there is window space. A zero-timeout poll with
-        // no event means "try later". An actual zero-byte read means EOF
-        // and fixes the length advertised in future polls.
-        while self.streams.can_read() {
-            let mut fds = [PollFd::new(stdin.as_fd(), PollFlags::POLLIN)];
-            match poll(&mut fds, 0u16) {
-                Ok(0) | Err(Errno::EINTR) => break,
-                Err(e) => return Err(e.into()),
-                _ => {}
-            }
-            match read(stdin.as_raw_fd(), &mut buf[..]) {
-                Ok(n) => self.streams.input(&buf[..n])?,
-                Err(Errno::EINTR | Errno::EAGAIN) => break,
-                Err(e) => return Err(e.into()),
-            }
         }
         Ok(())
     }
 }
 
 /// Authenticate once and drive a command through its final local writes.
-/// A [handover](continuity) preserves the streams. A fresh recovery builds
+/// A handover preserves the streams. A fresh recovery builds
 /// new ones at the negotiated absolute offsets.
-pub fn run(
-    mut link: Link,
+pub async fn run(
+    link: Link,
     user: &str,
     identity: Identity,
     request: SessionRequest,
@@ -271,29 +246,18 @@ pub fn run(
         .then(|| client::Tty::enter(stdin.as_fd()))
         .transpose()?;
 
-    // Validate the exact prefix before asking the server to reserve a
-    // command. Both execution and recovery use attachment number zero.
-    let mut pipes = Pipes {
-        streams: Streams::new(request, header)?,
-        sinks: None,
-        remote_stderr,
-    };
-    let (binding, session, key) = match client::authenticate(
-        &mut link,
-        user,
-        &identity,
-        (0, 0),
-        request,
-        Some(&shutdown),
-    )? {
-        Admission::Attached {
-            binding,
-            session,
-            key,
-            number: 0,
-        } => (binding, session, key),
-        Admission::Reply(LoginReply::Busy) => bail!("listener busy with a shell or command"),
-        Admission::Reply(LoginReply::Unavailable) => {
+    let command = match link
+        .command(
+            request,
+            header,
+            shutdown.stop.clone(),
+            move |binding, nonce, op| identity.sign(binding, nonce, user, op),
+        )
+        .await?
+    {
+        Decision::Attached(command) => command,
+        Decision::Reply(LoginReply::Busy) => bail!("listener busy with a shell or command"),
+        Decision::Reply(LoginReply::Unavailable) => {
             if let SessionRequest::Exec(spec) = request {
                 bail!(
                     "command reservation unavailable. Check certificate validity or try a shorter --timeout (requested {}s)",
@@ -304,114 +268,38 @@ pub fn run(
         }
         _ => bail!("command login refused"),
     };
-    drop(identity);
-
     let jobs = matches!(request, SessionRequest::Jobs(_));
-    let mut approved = Point { binding, epoch: 0 };
-    let start = Instant::now();
-    let mut last_reply = start;
-    loop {
-        let scope = Scope {
-            id: session,
-            epoch: approved.epoch,
-        };
-        link.tick()?;
-        let now = Instant::now();
-
-        // A delayed packet might belong to an earlier handshake, or to
-        // an earlier epoch of this attachment. Check both before changing
-        // offsets. Limit the burst so local I/O still gets a turn.
-        for _ in 0..64 {
-            let Some((received, packet)) = link.recv()? else {
-                break;
-            };
-            if received != approved.binding || link.sending_binding() != Some(approved.binding) {
-                continue;
-            }
-            match parse(&packet) {
-                Some(Msg::Pipe(s, message)) if s == scope => {
-                    if let Err(error) = pipes.receive(message) {
-                        close(&mut link, approved.binding, scope, Message::Cancel);
-                        return Err(error);
-                    }
-                    last_reply = now;
-                }
-                Some(Msg::Unavailable(s)) if s == scope => {
-                    bail!("attachment expired or unavailable")
-                }
-                _ => {}
-            }
+    let result = command.run(&mut Pipes::new(remote_stderr, false)).await;
+    let exit = if shutdown.stop.is_cancelled() {
+        result.context(if jobs {
+            "collection interrupted, inspect the job before recovering"
+        } else {
+            "command interrupted, check job state before retrying"
+        })?
+    } else {
+        result?
+    };
+    Ok(match exit {
+        Exit::Code(code) => code.into(),
+        Exit::Signal(sig) => 128 + i32::from(sig),
+        Exit::TimedOut => 124,
+        Exit::LaunchFailed => 127,
+        Exit::IoError if jobs => {
+            bail!("output may be incomplete (stopped or remote pipe I/O failed)")
         }
-
-        // Request cancellation on a local interruption or pipe error.
-        // A lost connection alone leaves the job eligible for recovery.
-        // In jobs mode Cancel releases the reader and preserves the result.
-        if let Err(error) = shutdown.check().and_then(|_| pipes.progress()) {
-            close(&mut link, approved.binding, scope, Message::Cancel);
-            return Err(error).context(if jobs {
-                "collection interrupted, inspect the job before recovering"
-            } else {
-                "command interrupted, requested cancellation"
-            });
-        }
-
-        // Exit status may arrive ahead of output. Finish only when both
-        // completed write positions equal the reported final lengths.
-        if let Some((acks, exit)) = pipes.streams.finished() {
-            close(&mut link, approved.binding, scope, Message::Finish(acks));
-            return Ok(match exit {
-                Exit::Code(code) => code.into(),
-                Exit::Signal(sig) => 128 + i32::from(sig),
-                Exit::TimedOut => 124,
-                Exit::LaunchFailed => 127,
-                Exit::IoError if jobs => {
-                    bail!("output may be incomplete (stopped or remote pipe I/O failed)")
-                }
-                Exit::IoError => bail!("remote pipe I/O failed"),
-            });
-        }
-
-        ensure!(
-            last_reply.elapsed() < Duration::from_secs(60),
-            "no reply for 60 seconds"
-        );
-        let elapsed = now.duration_since(start);
-
-        // A probe can restart transport progress without sending any
-        // job data. A new handshake needs a confirmed handover before
-        // outstanding frames can travel at their original byte offsets.
-        let Some(local) = link.sending_binding() else {
-            if pipes.streams.ping_due(elapsed) {
-                Msg::Ping(random()?).send_on(&mut link, approved.binding)?;
-            }
-            thread::sleep(TURN);
-            continue;
-        };
-        if local != approved.binding {
-            approved = continuity::handover(&mut link, session, approved, local, &key, &shutdown)?;
-            pipes.streams.resend();
-            continue;
-        }
-
-        // Hand the sender a positive result only for a real send on the
-        // approved channel. Deferred frames stay eligible for retry.
-        pipes.streams.pump(elapsed, |message| {
-            let msg = Msg::Pipe(scope, message);
-            Ok(matches!(msg.send_on(&mut link, local)?, Delivery::Sent(_)))
-        })?;
-        thread::sleep(TURN);
-    }
+        Exit::IoError => bail!("remote pipe I/O failed"),
+    })
 }
 
 /// Stream command output read-only with a dedicated observer certificate.
 /// Interrupts or local sink failures send `Leave` without affecting the job.
-pub fn observe(
-    mut link: Link,
+pub async fn observe(
+    link: Link,
     user: &str,
     identity: Identity,
     job: JobRef,
     offsets: [Option<u64>; 2],
-    mut remote_stderr: Option<File>,
+    remote_stderr: Option<File>,
 ) -> Result<i32> {
     let shutdown = Shutdown::listen()?;
     let stdin = io::stdin();
@@ -419,177 +307,34 @@ pub fn observe(
     let _tty = (stdin.is_terminal() && !background)
         .then(|| client::Tty::enter(stdin.as_fd()))
         .transpose()?;
-    let request = SessionRequest::Jobs(Request::Observe(job, offsets));
-    let mut observer = Observer::new(offsets);
-    let mut sinks: Option<[Sink; 2]> = None;
-    let (binding, session, key) =
-        match client::authenticate(&mut link, user, &identity, (0, 0), request, Some(&shutdown))? {
-            Admission::Attached {
-                binding,
-                session,
-                key,
-                number: OBSERVE_SLOT,
-            } => (binding, session, key),
-            Admission::Jobs {
-                reply: Reply::ObserveGap(_, [stdout, stderr]),
-                ..
-            } => {
-                bail!("requested offset evicted (first available: stdout={stdout} stderr={stderr})")
-            }
-            Admission::Reply(LoginReply::Busy) => bail!("another observer is already attached"),
-            Admission::Reply(LoginReply::Unavailable) => {
-                bail!("job or requested observer offsets unavailable")
-            }
-            _ => bail!("observer login refused"),
-        };
-    drop(identity);
-    let mut approved = Point { binding, epoch: 0 };
-    let start = Instant::now();
-    let mut last_reply = start;
-    loop {
-        let scope = Scope {
-            id: session,
-            epoch: approved.epoch,
-        };
-        link.tick()?;
-        let now = Instant::now();
-        for _ in 0..64 {
-            let Some((received, packet)) = link.recv()? else {
-                break;
-            };
-            if received != approved.binding || link.sending_binding() != Some(approved.binding) {
-                continue;
-            }
-            match parse_jobs(&packet) {
-                Some(Msg::Observe(s, message)) if s == scope => {
-                    if let Err(error) = observer.receive(message) {
-                        leave_observer(&mut link, approved.binding, scope);
-                        return Err(error);
-                    }
-                    if sinks.is_none() && observer.outputs_ready() {
-                        sinks = Some(match remote_stderr.take() {
-                            Some(pipe) => Sink::for_observer(pipe)?,
-                            None => Sink::for_observer(io::stderr())?,
-                        });
-                    }
-                    last_reply = now;
-                }
-                Some(Msg::Unavailable(s)) if s == scope => {
-                    bail!("observer attachment expired or revoked")
-                }
-                _ => {}
-            }
+    let observer = match link
+        .observe(
+            job,
+            offsets,
+            shutdown.stop.clone(),
+            move |binding, nonce, op| identity.sign(binding, nonce, user, op),
+        )
+        .await?
+    {
+        Decision::Attached(observer) => observer,
+        Decision::Reply(LoginReply::Jobs(Reply::ObserveGap(actual, [stdout, stderr])))
+            if job == actual =>
+        {
+            bail!("requested offset evicted (first available: stdout={stdout} stderr={stderr})")
         }
-        let progress = shutdown.check().and_then(|_| {
-            if let Some(sinks) = &mut sinks {
-                for (sink, stream) in sinks.iter_mut().zip(OUTPUTS) {
-                    sink.pump_observer(&mut observer, stream)?;
-                }
-            }
-            Ok(())
-        });
-        if let Err(error) = progress {
-            leave_observer(&mut link, approved.binding, scope);
-            return Err(error).context("observer interrupted");
+        Decision::Reply(LoginReply::Busy) => bail!("another observer is already attached"),
+        Decision::Reply(LoginReply::Unavailable) => {
+            bail!("job or requested observer offsets unavailable")
         }
-        if let Some(gap) = observer.gap() {
-            leave_observer(&mut link, approved.binding, scope);
+        _ => bail!("observer login refused"),
+    };
+    match observer.run(&mut Pipes::new(remote_stderr, true)).await? {
+        End::Complete => Ok(0),
+        End::Incomplete => bail!("observed output may be incomplete (job stopped or failed)"),
+        End::Gap(gap) => {
             let out = gap[0].map_or_else(|| "none".into(), |n| n.to_string());
             let err = gap[1].map_or_else(|| "none".into(), |n| n.to_string());
-            bail!("observer fell behind retention (first available: stdout={out} stderr={err})");
-        }
-        if let Some(truncated) = observer.finished() {
-            leave_observer(&mut link, approved.binding, scope);
-            if truncated {
-                bail!("observed output may be incomplete (job stopped or failed)");
-            }
-            return Ok(0);
-        }
-        ensure!(
-            last_reply.elapsed() < Duration::from_secs(60),
-            "no reply for 60 seconds"
-        );
-        let elapsed = now.duration_since(start);
-        let Some(local) = link.sending_binding() else {
-            if observer.ping_due(elapsed) {
-                Msg::Ping(random()?).send_on(&mut link, approved.binding)?;
-            }
-            thread::sleep(TURN);
-            continue;
-        };
-        if local != approved.binding {
-            approved = continuity::handover(&mut link, session, approved, local, &key, &shutdown)?;
-            observer.resend();
-            continue;
-        }
-        observer.pump(elapsed, |message| {
-            let msg = Msg::Observe(scope, message);
-            Ok(matches!(msg.send_on(&mut link, local)?, Delivery::Sent(_)))
-        })?;
-        thread::sleep(TURN);
-    }
-}
-
-fn leave_observer(link: &mut Link, binding: Hash, scope: Scope) {
-    let start = Instant::now();
-    let mut next = start;
-    let msg = Msg::Observe(scope, ObserveMessage::Leave);
-    while start.elapsed() < Duration::from_millis(750) {
-        if link.tick().is_err() {
-            break;
-        }
-        if Instant::now() >= next {
-            if !matches!(
-                msg.send_on(link, binding),
-                Ok(Delivery::Sent(_) | Delivery::Retry)
-            ) {
-                break;
-            }
-            next = Instant::now() + RETRY;
-        }
-        match link.recv() {
-            Ok(Some((source, data)))
-                if source == binding
-                    && link.sending_binding() == Some(binding)
-                    && matches!(parse_jobs(&data), Some(Msg::Closed(s, _)) if s == scope) =>
-            {
-                break;
-            }
-            Err(_) => break,
-            _ => thread::sleep(TURN),
-        }
-    }
-}
-
-/// Retry the final receipt briefly. Losing it cannot invalidate a result
-/// for which we already have both complete streams and the exit reason.
-fn close(link: &mut Link, binding: Hash, scope: Scope, message: Message<'_>) {
-    let start = Instant::now();
-    let mut next = start;
-    let msg = Msg::Pipe(scope, message);
-    while start.elapsed() < Duration::from_millis(750) {
-        if link.tick().is_err() {
-            break;
-        }
-        if Instant::now() >= next {
-            if !matches!(
-                msg.send_on(link, binding),
-                Ok(Delivery::Sent(_) | Delivery::Retry)
-            ) {
-                break;
-            }
-            next = Instant::now() + RETRY;
-        }
-        match link.recv() {
-            Ok(Some((source, data)))
-                if source == binding
-                    && link.sending_binding() == Some(binding)
-                    && matches!(parse(&data), Some(Msg::Closed(s, _)) if s == scope) =>
-            {
-                break;
-            }
-            Err(_) => break,
-            _ => thread::sleep(TURN),
+            bail!("observer fell behind retention (first available: stdout={out} stderr={err})")
         }
     }
 }
@@ -599,7 +344,7 @@ mod tests {
     #[test]
     fn observer_keeps_redirected_stderr_for_diagnostics() -> anyhow::Result<()> {
         let (_, writer) = nix::unistd::pipe()?;
-        let [_, stderr] = super::Sink::for_observer(writer)?;
+        let [_, stderr] = super::Sink::for_observer(writer, &Default::default())?;
         assert!(!stderr.release_stdio);
         Ok(())
     }

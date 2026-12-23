@@ -12,9 +12,6 @@ mod client;
 #[allow(dead_code)]
 #[path = "../src/exec.rs"]
 mod exec;
-#[allow(dead_code, unused_imports)]
-#[path = "../src/render.rs"]
-mod render;
 mod support;
 
 use anyhow::{Context, Result, ensure};
@@ -23,9 +20,10 @@ use nix::{
     unistd::Uid,
 };
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
+use shellguard::tokio::Link;
 use shellguard_protocol::{
-    HandshakeProtocol, Hash, Id, Link, LoginReply, Msg, Packet, Scope, SessionRequest, TestAction,
-    account,
+    HandshakeProtocol, Hash, Id, Link as SyncLink, LoginReply, MAX_DATAGRAM, Msg, Packet, Peer,
+    Scope, SessionRequest, TestAction, Timestamp, account,
     auth::Identity,
     handover::{Claim, HandoverKey, Point, fragments},
     keys, parse,
@@ -43,6 +41,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use support::{Process, run};
+use tokio::net::UdpSocket as Socket;
 
 const LOCAL: &str = "127.0.0.1:0";
 
@@ -65,6 +64,7 @@ enum Run {
 struct Trace {
     login: Option<(Id, Hash)>,
     roam: bool,
+    reply_on_new_port: bool,
     input: Option<(u64, Vec<u8>)>,
     lost_input_ack: bool,
     b: Option<Hash>,
@@ -115,7 +115,7 @@ impl Trace {
             Msg::Frame(..) if self.confirmed.is_some_and(|(b, _)| path == b) => {
                 self.new_screen = true;
             }
-            Msg::Current(..) if self.roam && self.input.is_none() => {
+            Msg::Current(..) if self.reply_on_new_port && self.input.is_none() => {
                 assert!(path == a && self.b.is_none());
                 eprintln!("same-channel-roam");
             }
@@ -203,18 +203,60 @@ struct Target {
     protocol: HandshakeProtocol,
 }
 
-fn connect(target: Target) -> Result<Link> {
+async fn connect(
+    socket: Socket,
+    target: Target,
+    filter: impl FnMut(bool, Hash, &Msg<'_>) -> TestAction + Send + 'static,
+) -> Result<Link> {
     let dir = Path::new(".");
-    Link::new_with_protocol(
-        UdpSocket::bind(LOCAL)?,
+    let mut peer = Peer::new_with_protocol(
         Some(target.addr),
         keys::secret(dir)?,
         keys::peer(dir)?,
+        keys::random::<32>()?.into(),
+        Timestamp::now(),
         target.protocol,
-    )
+    )?;
+    peer.test_filter(filter);
+    let mut link = Link::new(socket, peer).await?;
+    link.connect()?;
+    Ok(link)
 }
 
-fn exchange(link: &mut Link, msg: Msg<'_>) -> Result<(Hash, Packet)> {
+// Simulate a NAT rebinding outside the client. Forward opaque datagrams
+// between two connected sockets and change the port seen by sgd after
+// the first frame. Keep the original socket open until the new one is
+// bound so the kernel cannot hand us the same port again.
+async fn relay(front: Socket, server: SocketAddr, trace: &Mutex<Trace>) -> Result<()> {
+    let mut back = Socket::bind(LOCAL).await?;
+    back.connect(server).await?;
+    let original = back.local_addr()?;
+    let mut outbound = [0; MAX_DATAGRAM + 1];
+    let mut inbound = [0; MAX_DATAGRAM + 1];
+    loop {
+        tokio::select! {
+            n = front.recv(&mut outbound) => {
+                let n = n?;
+                if back.local_addr()? == original && trace.lock().unwrap().roam {
+                    let next = Socket::bind(LOCAL).await?;
+                    next.connect(server).await?;
+                    assert_ne!(next.local_addr()?.port(), original.port());
+                    back = next;
+                }
+                assert_eq!(back.send(&outbound[..n]).await?, n);
+            }
+            n = back.recv(&mut inbound) => {
+                let n = n?;
+                if back.local_addr()? != original {
+                    trace.lock().unwrap().reply_on_new_port = true;
+                }
+                assert_eq!(front.send(&inbound[..n]).await?, n);
+            }
+        }
+    }
+}
+
+fn exchange(link: &mut SyncLink, msg: Msg<'_>) -> Result<(Hash, Packet)> {
     let start = Instant::now();
     let mut sent = None;
     while start.elapsed() < Duration::from_secs(4) {
@@ -235,7 +277,14 @@ fn exchange(link: &mut Link, msg: Msg<'_>) -> Result<(Hash, Packet)> {
 // First use invented public fields. A rejected proof must leave the challenge
 // unchanged whether or not another viewer is attached.
 fn outsider(target: Target, known: Option<(Hash, Scope, u64)>) -> Result<()> {
-    let mut x = connect(target)?;
+    let dir = Path::new(".");
+    let mut x = SyncLink::new_with_protocol(
+        UdpSocket::bind(LOCAL)?,
+        Some(target.addr),
+        keys::secret(dir)?,
+        keys::peer(dir)?,
+        target.protocol,
+    )?;
     let (a, scope, seq) = known.unwrap_or((
         [0; 32],
         Scope {
@@ -288,87 +337,98 @@ fn outsider(target: Target, known: Option<(Hash, Scope, u64)>) -> Result<()> {
 /// Exercise the point where a client first has the key. Lose the first
 /// Welcome across a rekey, discover the job with a fresh signed List, and
 /// resume it. Rekey again before *any* ordinary record reaches the server.
-fn welcome_boundary(target: Target) -> Result<()> {
+async fn welcome_boundary(target: Target) -> Result<()> {
     use TestAction::*;
     let identity = || Identity::load(Path::new("subject"), Path::new("subject-cert.pub"));
     let user = account()?;
-    let mut first = connect(target)?;
     let lost = Arc::new(Mutex::new(None));
     let observed = Arc::clone(&lost);
-    first.test_filter(move |_, path, msg| match msg {
-        Msg::Welcome(_, id, 1, secret) => {
-            assert!(secret.is_empty());
-            let mut seen = observed.lock().unwrap();
-            assert!(*seen.get_or_insert((*id, path)) == (*id, path));
-            DropAndRekey
-        }
-        Msg::MoveHello(_) | Msg::MovePart(..) => panic!("move without a welcome"),
-        _ => Pass,
-    });
-    let error = client::login(first, &user, identity()?, SessionRequest::New(None)).unwrap_err();
+    let first = connect(
+        Socket::bind(LOCAL).await?,
+        target,
+        move |_, path, msg| match msg {
+            Msg::Welcome(_, id, 1, secret) => {
+                assert!(secret.is_empty());
+                let mut seen = observed.lock().unwrap();
+                assert!(*seen.get_or_insert((*id, path)) == (*id, path));
+                DropAndRekey
+            }
+            Msg::MoveHello(_) | Msg::MovePart(..) => panic!("move without a welcome"),
+            _ => Pass,
+        },
+    )
+    .await?;
+    let error = client::login(first, &user, identity()?, SessionRequest::New(None))
+        .await
+        .unwrap_err();
     ensure!(
-        error.to_string().contains("WireGuard changed during login"),
+        format!("{error:#}").contains("WireGuard changed during login"),
         "{error}"
     );
     let (old, _) = lost.lock().unwrap().context("did not drop a welcome")?;
 
     // This test intentionally crosses the real 15-second quiet interval.
-    thread::sleep(Duration::from_secs(15));
-    let mut list = connect(target)?;
-    list.test_filter(|_, _, msg| {
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    let list = connect(Socket::bind(LOCAL).await?, target, |_, _, msg| {
         if let Msg::Login(_, LoginReply::Sessions(entries)) = msg {
             assert_eq!(entries.iter().flatten().count(), 1);
             assert!(entries[0].is_some_and(|s| s.number == 1 && !s.attached));
         }
         Pass
-    });
-    client::login(list, &user, identity()?, SessionRequest::List)?;
+    })
+    .await?;
+    client::login(list, &user, identity()?, SessionRequest::List).await?;
 
-    let mut resumed = connect(target)?;
     let mut grant = None;
     let mut approved = None;
-    resumed.test_filter(move |outbound, path, msg| {
-        match msg {
-            Msg::Welcome(_, id, 1, secret) if grant.is_none() => {
-                assert!(secret.is_empty() && *id != old);
-                grant = Some((*id, path));
-                return Rekey;
-            }
-            Msg::Moved(_, _, epoch) => {
-                assert!(grant.is_some_and(|(_, a)| a != path) && *epoch == 1);
-                approved = Some(path);
-                eprintln!("moved-before-first-record");
-            }
-            Msg::Input(s, ..)
-            | Msg::Resize(s, ..)
-            | Msg::Pull(s, _)
-            | Msg::Detach(s)
-            | Msg::Close(s)
-                if outbound =>
-            {
-                let (id, a) = grant.expect("missing resume grant");
-                assert!(s.id == id);
-                if approved.is_none() {
-                    assert!(path == a && s.epoch == 0);
-                    return Drop;
+    let resumed = connect(
+        Socket::bind(LOCAL).await?,
+        target,
+        move |outbound, path, msg| {
+            match msg {
+                Msg::Welcome(_, id, 1, secret) if grant.is_none() => {
+                    assert!(secret.is_empty() && *id != old);
+                    grant = Some((*id, path));
+                    return Rekey;
                 }
-                assert!(approved == Some(path) && s.epoch == 1);
+                Msg::Moved(_, _, epoch) => {
+                    assert!(grant.is_some_and(|(_, a)| a != path) && *epoch == 1);
+                    approved = Some(path);
+                    eprintln!("moved-before-first-record");
+                }
+                Msg::Input(s, ..)
+                | Msg::Resize(s, ..)
+                | Msg::Pull(s, _)
+                | Msg::Detach(s)
+                | Msg::Close(s)
+                    if outbound =>
+                {
+                    let (id, a) = grant.expect("missing resume grant");
+                    assert!(s.id == id);
+                    if approved.is_none() {
+                        assert!(path == a && s.epoch == 0);
+                        return Drop;
+                    }
+                    assert!(approved == Some(path) && s.epoch == 1);
+                }
+                _ => {}
             }
-            _ => {}
-        }
-        Pass
-    });
+            Pass
+        },
+    )
+    .await?;
     client::login(
         resumed,
         &user,
         identity()?,
         SessionRequest::Resume(Some("1".parse().expect("valid slot"))),
     )
+    .await
 }
 
 // Exercise the normal pipe loop, including retransmission of a dropped
 // input frame, an output gap spanning a real rekey, and a lost final ACK.
-fn pipes(target: Target) -> Result<()> {
+async fn pipes(target: Target) -> Result<()> {
     use shellguard_protocol::pipe::{Command, Message, Output};
     let (spec, header) = Command::encode(
         "stream".parse().unwrap(),
@@ -379,10 +439,9 @@ fn pipes(target: Target) -> Result<()> {
         ],
         15,
     )?;
-    let mut link = connect(target)?;
     let observed = Arc::new(Mutex::new([false; 5]));
     let events = Arc::clone(&observed);
-    link.test_filter(move |_, _, msg| {
+    let link = connect(Socket::bind(LOCAL).await?, target, move |_, _, msg| {
         let mut seen = events.lock().unwrap();
         let step = match msg {
             Msg::Pipe(_, Message::Input(n, _)) if *n == u64::from(spec.length) => 0,
@@ -399,7 +458,8 @@ fn pipes(target: Target) -> Result<()> {
         } else {
             TestAction::Drop
         }
-    });
+    })
+    .await?;
     let identity = Identity::load(Path::new("subject"), Path::new("subject-cert.pub"))?;
     let status = exec::run(
         link,
@@ -408,27 +468,34 @@ fn pipes(target: Target) -> Result<()> {
         SessionRequest::Exec(spec),
         header,
         None,
-    )?;
+    )
+    .await?;
     assert_eq!(status, 0);
     assert_eq!(*observed.lock().unwrap(), [true; 5]);
     Ok(())
 }
 
-fn interactive(target: Target, run: Run) -> Result<()> {
+async fn interactive(target: Target, run: Run) -> Result<()> {
     let case = match run {
         Run::Recovery(case) => case,
         Run::PairedPeer => Case::LostProofBeforeC,
-        Run::WelcomeBoundary => return welcome_boundary(target),
-        Run::Pipes => return pipes(target),
+        Run::WelcomeBoundary => return welcome_boundary(target).await,
+        Run::Pipes => return pipes(target).await,
     };
     let probe = run == Run::PairedPeer;
     if probe {
         outsider(target, None).context("before login")?;
     }
-    let mut link = connect(target)?;
+    let socket = Socket::bind(LOCAL).await?;
+    let front = Socket::bind(LOCAL).await?;
+    front.connect(socket.local_addr()?).await?;
+    let proxy = Target {
+        addr: front.local_addr()?,
+        ..target
+    };
     let trace = Arc::new(Mutex::new(Trace::default()));
     let events = Arc::clone(&trace);
-    link.test_filter(move |outbound, path, msg| {
+    let link = connect(socket, proxy, move |outbound, path, msg| {
         let action = events.lock().unwrap().observe(case, outbound, path, msg);
         if probe
             && matches!(action, TestAction::DropAndRekey)
@@ -441,11 +508,16 @@ fn interactive(target: Target, run: Run) -> Result<()> {
             outsider(target, Some((path, *scope, seq + 1))).expect("paired device rejection");
         }
         action
-    });
+    })
+    .await?;
     let identity = Identity::load(Path::new("subject"), Path::new("subject-cert.pub"))?;
-    client::login(link, &account()?, identity, SessionRequest::New(None))?;
+    let user = account()?;
+    tokio::select! {
+        result = client::login(link, &user, identity, SessionRequest::New(None)) => result?,
+        result = relay(front, target.addr, &trace) => return result,
+    }
     let t = trace.lock().unwrap();
-    assert!(t.roam && t.lost_input_ack && t.first_part.is_some());
+    assert!(t.roam && t.reply_on_new_port && t.lost_input_ack && t.first_part.is_some());
     assert_eq!(t.lost_move_ack.is_some(), case != Case::LostProofBeforeC);
     assert!(case != Case::RetryOnB || (t.welcomes >= 2 && t.proof_after_lost_ack));
     assert!(t.retried_input && t.recovered_ack && t.new_screen);
@@ -644,7 +716,11 @@ fn main() -> Result<()> {
             Some("--ml-kem") => HandshakeProtocol::TailscaleHybrid,
             _ => anyhow::bail!("unknown client handshake"),
         };
-        return interactive(Target { addr, protocol }, case);
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()?
+            .block_on(interactive(Target { addr, protocol }, case));
     }
     if Uid::effective().is_root() {
         eprintln!("interactive rekey tests require a non-root user");
