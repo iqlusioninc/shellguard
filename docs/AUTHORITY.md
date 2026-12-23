@@ -13,8 +13,15 @@ cause it. Check the resulting state changes and disclosures separately.**
 
 The first application is the restricted status reader in the experimental
 `--jobs` protocol. It uses the existing credentials and messages. Ordinary
-ShellGuard Protocol V0.1 has no such reader. Output observers, terminal
-metadata, and multi-peer examples below remain proposals.
+ShellGuard Protocol V0.1 has no such reader. The examples below record
+findings from review. See the [protocol](PROTOCOL.md) for current behavior.
+
+[Terminal signals](PROTOCOL.md#terminal-signals) travel to the active viewer
+under the existing attachment grant. The OSC 7577 token filters reports
+from sources without the token. Shell descendants can inherit it, so the
+profile ID remains untrusted. The listener carries no command in the hint
+and the client grants no restart authority. A consumer must independently
+authorize a restart and supply the executable, arguments and directory.
 
 ## What went wrong in review
 

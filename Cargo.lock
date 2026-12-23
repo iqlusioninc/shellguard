@@ -1123,6 +1123,7 @@ name = "sgd"
 version = "0.1.0-pre"
 dependencies = [
  "anyhow",
+ "base16ct",
  "clap",
  "iq-vt100",
  "nix",
@@ -1218,6 +1219,7 @@ name = "shellguard-protocol"
 version = "0.1.0-pre"
 dependencies = [
  "anyhow",
+ "base16ct",
  "base64ct",
  "blake2",
  "ctutils",
@@ -1227,6 +1229,8 @@ dependencies = [
  "postcard",
  "rand",
  "serde",
+ "sha2",
+ "shikaku",
  "ssh-encoding",
  "ssh-key",
  "zeroize",

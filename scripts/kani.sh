@@ -49,6 +49,11 @@ verify libraries '{
 }' cargo kani --lib --no-default-features \
     -p shellguard-protocol -p shellguard-server -Z stubbing
 
+verify resume '{
+    "signals::resume::proofs::shikaku_matches_resume_transition": 5
+}' cargo kani --lib --no-default-features --features terminal \
+    -p shellguard-protocol --harness shikaku_matches_resume_transition
+
 verify terminal '{
     "session::input_proofs::only_a_complete_record_advances_the_pty_ack": 7,
     "terminal::input_proofs::handover_retries_input_until_the_matching_ack": 5,

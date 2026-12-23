@@ -19,6 +19,7 @@ ml-kem = ["shellguard-protocol/ml-kem"]
 
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }
+base16ct.workspace = true
 clap.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "signal", "term"] }
 postcard.workspace = true

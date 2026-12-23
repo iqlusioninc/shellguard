@@ -16,6 +16,13 @@ fn observe<T: ?Sized>(value: &T) {
     core::hint::black_box(value);
 }
 
+// These harnesses only deliver Ack, Closed and Unavailable. Require
+// Kani to fail if they ever reach the unrelated signal parser.
+#[allow(dead_code, reason = "called by Kani through the stub attribute")]
+fn unexpected_signals(_: &TerminalSignals) -> bool {
+    unreachable!("no terminal signal in the input proof")
+}
+
 fn expect_input(terminal: &mut Terminal, now: Duration, binding: Hash, epoch: u64, seq: u64) {
     let mut sent = false;
     let result = terminal.transmit(now, |channel, msg| {
@@ -52,6 +59,7 @@ fn moved_with_input(seq: u64) -> Terminal {
 
 #[kani::proof]
 #[kani::stub(zeroize::optimization_barrier, observe)]
+#[kani::stub(TerminalSignals::valid, unexpected_signals)]
 #[kani::unwind(33)]
 fn handover_retries_input_until_the_matching_ack() {
     let seq = kani::any();
@@ -107,6 +115,7 @@ fn handover_retries_input_until_the_matching_ack() {
 
 #[kani::proof]
 #[kani::stub(zeroize::optimization_barrier, observe)]
+#[kani::stub(TerminalSignals::valid, unexpected_signals)]
 #[kani::unwind(33)]
 fn only_an_exact_final_receipt_confirms_pending_input() {
     let seq = kani::any();

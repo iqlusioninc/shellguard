@@ -20,7 +20,7 @@ bash scripts/kani.sh
 [CI](../.github/workflows/kani.yml) pins the Linux bundle and verifies its
 digest. The [script](../scripts/kani.sh) runs the launch policy directly,
 then the protocol and server proofs with default features disabled.
-Separate runs enable `terminal` for the input, session, and detach proofs.
+Separate runs enable `terminal` for the resume, input, session and detach proofs.
 Ordinary builds need no Kani dependency.
 
 Every harness includes `kani::cover!` checks. For example, the status
@@ -106,6 +106,28 @@ events to facts. No machine-checked translation connects Lean with Rust.
 Shikaku is a verification dependency. Production authorization stays
 in the server.
 
+## Checking OSC 7577 with Shikaku
+
+The [resume harness](../shellguard-protocol/src/signals/resume/proofs.rs)
+compares the production transition with a [separate Shikaku policy](../shellguard-protocol/tests/shikaku/resume.shikaku).
+Run it directly with the terminal feature.
+
+```sh
+cargo kani --lib --no-default-features --features terminal \
+  -p shellguard-protocol --harness shikaku_matches_resume_transition
+```
+
+Vary all five u64 words and both flags independently. On acceptance,
+both retained counters must match the incoming report. Rejection must
+preserve both counters. The unwind bound of 21 covers 20 instructions
+and the final loop test. Covers require a clear without enrollment,
+a same-second set, acceptance at age 60 near the end of the time domain,
+a stale clear at age 61 and a repeated sequence with a newer timestamp.
+
+The proof starts after authentication and parsing. It takes the lookup
+result as input. The [fixture notes](../shellguard-protocol/tests/shikaku/README.md)
+describe the separate signed parser test and how to rebuild the program.
+
 ## Terminal input across handover
 
 Suppose the PTY accepted `pw` from `pwd` before a handover. The client
@@ -130,6 +152,12 @@ accepting the whole record, the receipt can recover a lost ACK.
   advances once or reports sequence exhaustion. On the current path and
   scope, only an exact `Closed` receipt reports a successful exit with
   input pending. A different final sequence or `Unavailable` reports an error.
+
+The two client input harnesses pass only `Ack`, `Closed` or `Unavailable`
+to `Terminal::accept`. They replace `TerminalSignals::valid` with an
+unreachable assertion. This keeps the unrelated text parser and postcard
+encoder out of the input proofs. Reaching that check fails verification.
+Unit tests cover signal validation, retries, and handover separately.
 
 The host supplies the confirmed move and preserves the server session.
 These three-byte examples check the exact bytes at each endpoint. They

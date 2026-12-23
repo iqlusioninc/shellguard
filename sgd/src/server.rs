@@ -26,7 +26,7 @@ use crate::{
     handover::{Active, Handover},
     handshake::{Admission, Handshake, LoginDelivery, OwnerGrant, OwnerRequest, Validity},
     reply::{ReplyPath, ServerLink},
-    terminal::Terminal,
+    terminal::{ResumePrograms, Terminal},
     worker::Reaper,
 };
 use anyhow::Result;
@@ -111,6 +111,8 @@ struct Attachment {
     validity: Validity,
     confirmed: bool,
     screens: Screens,
+    acked_signals: u64,
+    next_signals: Instant,
 }
 
 /// Shells are ordered by last login. Only the last entry can be attached.
@@ -125,6 +127,7 @@ pub(crate) struct Sessions {
     detached: Option<DetachReceipt>,
     closed: Option<CloseReceipt>,
     reaper: Reaper,
+    resume_programs: ResumePrograms,
     // Pre-enrollment applies before the first job, including a signed List.
     subject: Option<Owner>,
 }
@@ -158,6 +161,13 @@ struct DetachReceipt {
 }
 
 impl Sessions {
+    pub(crate) fn ordinary(programs: Vec<String>) -> Self {
+        Self {
+            resume_programs: Arc::new(programs.into_iter().collect()),
+            ..Self::default()
+        }
+    }
+
     fn empty(&self) -> bool {
         self.shells.is_empty() && self.job.is_none()
     }
@@ -212,6 +222,8 @@ impl Sessions {
         active.binding = to;
         active.confirmed = true;
         active.screens = Screens::default();
+        active.acked_signals = 0;
+        active.next_signals = Instant::now();
         true
     }
 
@@ -431,7 +443,13 @@ impl Sessions {
             }
             Decision::Start(number, name) => {
                 // Failure to allocate a PTY must leave other jobs intact.
-                let terminal = match Terminal::spawn(cols, rows, &self.reaper, &validity) {
+                let terminal = match Terminal::spawn(
+                    cols,
+                    rows,
+                    &self.reaper,
+                    &validity,
+                    &self.resume_programs,
+                ) {
                     Ok(terminal) => terminal,
                     Err(error) => {
                         eprintln!("start session {number}: {error}");
@@ -463,6 +481,8 @@ impl Sessions {
             validity,
             confirmed: false,
             screens: Screens::default(),
+            acked_signals: 0,
+            next_signals: Instant::now(),
         });
         Ok(Admission::Welcome(id, number))
     }
@@ -518,6 +538,8 @@ impl Sessions {
             validity,
             confirmed: false,
             screens: Screens::default(),
+            acked_signals: 0,
+            next_signals: Instant::now(),
         });
         // Slot zero is reserved for commands and cannot select a PTY.
         Ok(Admission::Welcome(id, 0))
@@ -674,6 +696,7 @@ impl Sessions {
             Msg::Input(scope, ..)
             | Msg::Resize(scope, ..)
             | Msg::Pull(scope, _)
+            | Msg::SignalsAck(scope, _)
             | Msg::Pipe(scope, _)
             | Msg::Close(scope)
             | Msg::Detach(scope) => scope,
@@ -780,6 +803,21 @@ impl Sessions {
                         return self.finish(link);
                     }
                     binding.send(link, Msg::Current(scope))?;
+                }
+                let sigs = shell.terminal.signals();
+                let now = Instant::now();
+                if active.validity.live()
+                    && sigs.rev > active.acked_signals
+                    && now >= active.next_signals
+                    && sigs.valid()
+                {
+                    binding.send(link, Msg::Signals(scope, sigs.clone()))?;
+                    active.next_signals = now + Duration::from_millis(180);
+                }
+            }
+            Msg::SignalsAck(_, rev) => {
+                if rev > active.acked_signals && rev <= shell.terminal.signals().rev {
+                    active.acked_signals = rev;
                 }
             }
             Msg::Detach(_) => {
@@ -933,10 +971,13 @@ mod tests {
                 validity: Validity(0..u64::MAX),
                 confirmed: false,
                 screens: Screens::default(),
+                acked_signals: 0,
+                next_signals: Instant::now(),
             }),
             detached: None,
             closed: None,
             reaper: Reaper::default(),
+            resume_programs: ResumePrograms::default(),
             subject: None,
         })
     }
@@ -1199,6 +1240,7 @@ mod tests {
                 Msg::Resize(scope, 1, 80, 24),
                 Msg::Input(scope, 1, b"x"),
                 Msg::Pull(scope, Default::default()),
+                Msg::SignalsAck(scope, 1),
                 Msg::Detach(scope),
                 Msg::Close(scope),
             ] {

@@ -41,7 +41,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # See shellguard-server/tests/shikaku/README.md before changing either pin.
+      # Review the corresponding tests/shikaku/README.md before changing pins.
+      - name: Check the OSC 7577 Shikaku source and program
+        working-directory: shellguard-protocol/tests/shikaku
+        run: |
+          sha256sum --check <<'EOF'
+          5f9f86136923cc319e8c87205e9807c4538db03343ace93f03e9591abf1037a6  resume.shikaku
+          97c73ca346a978b3b61156d27fa4d20c1812da2364a60a5d009c8ea02aaa7167  resume.shk
+          EOF
       - name: Check the reviewed Shikaku source and program
         working-directory: shellguard-server/tests/shikaku
         run: |

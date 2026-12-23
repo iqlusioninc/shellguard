@@ -90,6 +90,10 @@ struct Cli {
     /// Status grant lifetime from job claim, in seconds (1..=86400).
     #[arg(long, requires = "status_reader", value_parser = clap::value_parser!(u32).range(1..=86400))]
     status_seconds: Option<u32>,
+    /// Accept OSC 7577 resume hints for this exact program ID. Repeat to
+    /// allow more IDs. Ordinary PTYs only. This never launches a program.
+    #[arg(long, value_name = "ID", value_parser = resume_id)]
+    resume_allow: Vec<String>,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
     #[arg(long, default_value = "127.0.0.1:51821")]
     listen: SocketAddr,
@@ -111,7 +115,23 @@ struct Cli {
     command: Option<Command>,
 }
 
+fn resume_id(id: &str) -> Result<String, &'static str> {
+    if shellguard_protocol::signals::valid_program_id(id) {
+        Ok(id.to_owned())
+    } else {
+        Err("expected an opaque program ID without a path or arguments")
+    }
+}
+
 impl Cli {
+    fn validate_resume_allow(&self) -> Result<()> {
+        ensure!(
+            self.resume_allow.is_empty() || self.command.is_none(),
+            "--resume-allow requires an ordinary listener"
+        );
+        Ok(())
+    }
+
     /// Select one transport before reading any network data. Compiling in
     /// the hybrid handshake still leaves the ordinary handshake as default.
     fn protocol(&self) -> shellguard_protocol::HandshakeProtocol {
@@ -277,6 +297,7 @@ impl Cli {
 /// bind a UDP socket and admit remote operations.
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    cli.validate_resume_allow()?;
     let policy = cli.job_policy()?;
 
     // Apply the local execution policy even when a helper was invoked
@@ -356,7 +377,7 @@ fn main() -> Result<()> {
             let slot = slot::Slot::connect(&login, tty_gid, cli.no_new_privs, &monitor)?;
             (login, server::Sessions::split(subject, slot))
         }
-        None => (account()?, server::Sessions::default()),
+        None => (account()?, server::Sessions::ordinary(cli.resume_allow)),
         _ => anyhow::bail!("invalid listener mode"),
     };
 
@@ -415,6 +436,54 @@ fn handshake_selection() {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resume_hints_require_explicit_local_ids_and_an_ordinary_listener() {
+        assert!(
+            Cli::try_parse_from(["sgd"])
+                .unwrap()
+                .resume_allow
+                .is_empty()
+        );
+        let args = ["sgd", "--resume-allow", "demo", "--resume-allow", "second"];
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert_eq!(cli.resume_allow, ["demo", "second"]);
+        assert!(cli.validate_resume_allow().is_ok());
+        for id in [
+            "",
+            "/tmp/untrusted/demo",
+            "../demo",
+            "demo --arg",
+            "demo:cwd=tmp",
+            &"x".repeat(65),
+        ] {
+            assert!(Cli::try_parse_from(["sgd", "--resume-allow", id]).is_err());
+        }
+        let owner = Owner::Sha256([1; 32]).to_string();
+        let commands: &[&[&str]] = &[
+            &["init"],
+            &[
+                "privsep",
+                "--login",
+                "alice",
+                "--subject",
+                &owner,
+                "--tty-gid",
+                "42",
+                "--monitor",
+                "monitor",
+            ],
+            &["slot-worker", "--listener", "guard", "--tty-gid", "42"],
+            &["slot-monitor", "--listener", "guard", "--max-seconds", "60"],
+            &["pty-worker", "--valid-after", "1", "--valid-before", "2"],
+            &["pipe-worker"],
+            &["pipe-exec"],
+        ];
+        for command in commands {
+            let cli = Cli::try_parse_from(args.into_iter().chain(command.iter().copied())).unwrap();
+            assert!(cli.validate_resume_allow().is_err());
+        }
+    }
 
     #[test]
     fn status_reader_requires_explicit_scoped_enrollment() {

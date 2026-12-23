@@ -589,6 +589,27 @@ shell closes. New logins are disabled during this window.
 The limit applies per listener. There is no host-wide UID lock or recovery
 after the server restarts.
 
+### Program resume hints
+
+`sg -r` reattaches to a live shell. A separate, optional feature lets a
+program suggest a restart profile to a client built with `shellguard-client`.
+Start `sgd` with `--resume-allow demo` to accept the exact profile ID `demo`.
+Repeat the option for more IDs. This works for ordinary PTYs, including
+job shells. Pipe commands receive no token. Privsep and helper commands
+reject the option.
+
+By default the daemon ignores OSC 7577 and supplies no token. When enabled,
+each new PTY gets its own `OSC7577_TOKEN`. Programs can use the
+[OSC 7577 profile format](docs/PROTOCOL.md#osc-7577-resume-profiles)
+to set or clear a hint. The client library reports the latest profile in
+`Event::Signals`. The `sg` CLI acknowledges these updates silently.
+
+Any shell descendant can inherit the token and suggest any allowed profile.
+Treat a hint as untrusted, possibly stale data. Require separate approval
+before starting a program. Look up the ID in trusted local configuration
+that fixes the executable, arguments and working directory. Never paste
+a restart command into a terminal.
+
 ## Login keys and user CAs
 
 Choose the user's signing key and the CA independently. All seven algorithms
@@ -760,6 +781,9 @@ The [engineering notebook](docs/NOTES.md) records why we made these choices.
    The client checks the full UTF-8 image, then generates a local repaint
    using a restricted set of cursor, color, erase, and mode operations.
    Unsupported terminal controls cause the client to reject the frame.
+   Separately, `sgd` extracts bounded [terminal signals](docs/PROTOCOL.md#terminal-signals)
+   from PTY output. These include status, notifications and optional
+   [program resume hints](#program-resume-hints).
 6. **Commands.** The signed request commits to the name, runtime limit,
    encoded argument length, and BLAKE2s digest. The server checks the
    argument vector before spawning the process. Each pipe has an independent
