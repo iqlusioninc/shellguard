@@ -4,6 +4,8 @@
 
 #[path = "loopback/commands.rs"]
 mod commands;
+#[path = "loopback/control.rs"]
+mod control;
 #[path = "loopback/cp.rs"]
 mod cp;
 #[path = "loopback/forward.rs"]

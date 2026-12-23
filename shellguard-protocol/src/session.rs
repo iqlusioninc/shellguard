@@ -136,6 +136,8 @@ pub enum SessionRequest {
     Jobs(crate::jobs::Request),
     /// Open a multiplexed port-forwarding tunnel under the `SGT` envelope.
     Forward(crate::tunnel::ForwardRequest),
+    /// Run a PTY automation or shared-viewer operation under `SGC`.
+    Control(crate::control::ControlRequest),
 }
 
 /// A shell as observed when the server made its listing decision. A later
@@ -173,6 +175,8 @@ pub enum LoginReply {
     Busy,
     /// Response to an experimental operation, including owner and reader queries.
     Jobs(crate::jobs::Reply),
+    /// Non-attachment decision for a control operation under `SGC`.
+    Control(crate::control::ControlReply),
 }
 
 #[cfg(test)]

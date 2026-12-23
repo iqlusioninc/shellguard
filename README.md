@@ -237,16 +237,25 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg -r -S NAME HOST` | Resume a detached shell by exact name or number. A missing session is an error. |
 | `sg sessions [-i KEY] [-p PORT] [USER@]HOST[:PORT]` | Authenticate and list sessions without opening a PTY. |
 | `sg cp [-r] SOURCE... DEST` | Copy files or directories over `Exec` pipes using `sgd fs-send` / `fs-recv` (`host:path` syntax). |
-| `sg -L [BIND:]PORT:HOST:PORT HOST` | Forward a local TCP port to a remote target alongside a shell (add `-N` for forwarding only). |
-| `sg -R [BIND:]PORT:HOST:PORT HOST` | Forward a remote TCP port to a local target (add `-N` for forwarding only). |
-| `sg forward new\|open\|share ...` | Dedicated port-forwarding subcommands (`open` forwards a remote loopback port; `share` reverse-forwards a local port). |
-| `sg mux start\|stop HOST` | Run a local `AF_UNIX` WireGuard transport multiplexer so `sg`, `sg cp`, and `sg forward` share one peer (`--mux PATH`). |
+| `sg -L [BIND:]PORT:HOST:PORT HOST` | Forward a local TCP port or Unix socket (`local_port:/remote.sock`, `/local.sock:/remote.sock`). Add `-N` for forwarding only. |
+| `sg -R [BIND:]PORT:HOST:PORT HOST` | Forward a remote TCP port or Unix socket (`/remote.sock:host:port`, `/remote.sock:/local.sock`). Add `-N` for forwarding only. |
+| `sg -A [--agent-socket PATH] HOST` | Forward the local SSH agent (`$SSH_AUTH_SOCK`). Requires `shellguard-agent:<user>` or `permit-agent-forwarding`. |
+| `sg -d [-S NAME] HOST` | Start a new shell detached without attaching a local terminal. |
+| `sg -x [--read-only] [-S SELECTOR] HOST` | Attach as a shared viewer alongside an existing viewer without displacing it. |
+| `sg capture -S SELECTOR [--vt] [--scrollback N] HOST` | Snapshot a PTY's screen (plain text with optional scrollback, or validated VT repaint) without attaching. |
+| `sg send -S SELECTOR HOST [TEXT]` | Inject exact input bytes (verified with BLAKE2s-256) into a PTY without attaching. |
+| `sg wait -S SELECTOR [--until exit\|prompt\|attention] [--timeout SECS] HOST` | Wait for a shell exit, `OSC 133;A` prompt return, or attention signal (exits `124` on timeout). |
+| `sg open-url URL` | Emit a validated `http(s)://` `OSC 7578` open-url sequence (usable as `$BROWSER` with `--allow-open-url`). |
+| `sg forward new\|open\|share\|ssh-agent\|ls\|close ...` | Dedicated forwarding subcommands (`ls` and `close` manage active tunnels on `sg mux`). |
+| `sg mux start\|status\|stop HOST` | Run, inspect, or stop a local `AF_UNIX` WireGuard transport multiplexer (`--mux PATH`). |
 | `sg jobs HOST ACTION` | [Submit, inspect or recover one operation](#recover-one-operation) on a dedicated listener. |
 | `sg jobs -i KEY HOST status JOB [--json]` | [Read lifecycle status](#grant-status-access) with a separately enrolled key. |
 | `sg jobs -i KEY HOST observe JOB` | [Follow stdout and stderr](#grant-output-observation) using a read-only observer key. |
 | `sgd --jobs` | Opt in to the one-operation experiment. Place `--jobs` before `privsep` when using a managed slot. |
-| `sgd --allow-loopback-forward` | Opt in to local port forwarding (`-L`) to loopback addresses (`--allow-forward IP:PORT` for exact targets). |
-| `sgd --allow-loopback-reverse-forward` | Opt in to reverse port forwarding (`-R`) on loopback addresses (`--allow-reverse-forward IP:PORT` for exact binds). |
+| `sgd --allow-loopback-forward` | Opt in to local port forwarding (`-L`) to loopback addresses (`--allow-forward IP:PORT`, `--allow-unix-forward PATH`). |
+| `sgd --allow-loopback-reverse-forward` | Opt in to reverse port forwarding (`-R`) on loopback addresses (`--allow-reverse-forward IP:PORT`, `--allow-unix-reverse-forward PATH`). |
+| `sgd --allow-agent-forward PATH` | Opt in to gated SSH agent forwarding bound to the specified server socket path. |
+| `sgd --allow-clipboard` / `--allow-open-url` | Opt in to forwarding write-only `OSC 52` clipboard updates and validated `http(s)://` `OSC 7578` URLs over `SGC`. |
 | `sgd init` | Create server keys and print the public key. |
 | `sgd [--listen IP:PORT]` | Listen as the current account until the last job closes. The default is `127.0.0.1:51821`. |
 | `sg serve` | Forward to the `sgd` binary installed beside `sg`. |

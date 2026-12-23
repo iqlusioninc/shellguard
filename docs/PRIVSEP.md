@@ -1169,9 +1169,11 @@ IDs, proofs, and secrets, including from diagnostics and crash reports.
 ## Port forwarding under `privsep` (proposed)
 
 The current `sgd` rejects `--allow-forward`, `--allow-loopback-forward`,
-`--allow-reverse-forward`, and `--allow-loopback-reverse-forward` when
-combined with `privsep` or `--jobs`. There is no fallback to local socket
-creation in the listener.
+`--allow-reverse-forward`, `--allow-loopback-reverse-forward`,
+`--allow-unix-forward`, `--allow-unix-reverse-forward`,
+`--allow-agent-forward`, `--allow-clipboard`, `--allow-open-url`, and `SGC`
+control requests (`SessionRequest::Control`) when combined with `privsep` or
+`--jobs`. There is no fallback to local socket creation in the listener.
 
 In a future `privsep` profile, the service manager should provision a
 dedicated single-use forward-worker slot under the target UID (with the

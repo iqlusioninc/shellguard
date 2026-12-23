@@ -132,7 +132,7 @@ pub enum Action<B> {
     Verify(Proof<B>),
 }
 
-const MAX_HANDOVERS: usize = 8;
+const MAX_HANDOVERS: usize = 12;
 
 /// Bounded outstanding challenges, one in-flight proof, and recent
 /// committed moves for concurrent attachments sharing a peer.

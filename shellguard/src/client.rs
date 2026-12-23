@@ -143,6 +143,7 @@ pub(crate) fn authenticate(
     let decode = match request {
         SessionRequest::Jobs(_) => parse_jobs,
         SessionRequest::Forward(_) => parse_all,
+        SessionRequest::Control(_) => shellguard_protocol::parse_control,
         _ => parse,
     };
 
@@ -323,6 +324,16 @@ fn detach(link: &mut ClientLink, mut detach: Detach, shutdown: &Shutdown) -> Res
     }
 }
 
+/// Options for interactive shell and shared-viewer sessions.
+#[derive(Default)]
+pub(crate) struct ClientOptions {
+    pub forwards: Vec<crate::forward::ForwardSpec>,
+    pub shared_read_only: bool,
+    pub allow_clipboard: bool,
+    pub allow_open_url: bool,
+    pub url_opener: Option<std::path::PathBuf>,
+}
+
 /// List the user's shells or attach a local terminal to one shell.
 ///
 /// `sg sessions` also works from a pipeline. Entering the alternate
@@ -334,27 +345,37 @@ pub fn login(
     identity: Identity,
     request: SessionRequest,
 ) -> Result<()> {
-    login_with_forwards(link, user, identity, request, Vec::new())
+    login_with_options(link, user, identity, request, ClientOptions::default())
 }
 
-/// Like [`login`], also opening one or more port-forwarding tunnels on the
-/// same link and keeping them alive alongside the interactive shell.
-pub(crate) fn login_with_forwards(
+/// Like [`login`], also enabling port forwards, shared read-only viewing,
+/// or opt-in clipboard/URL-open handling.
+pub(crate) fn login_with_options(
     link: impl Into<ClientLink>,
     user: &str,
     identity: Identity,
     request: SessionRequest,
-    forwards: Vec<crate::forward::ForwardSpec>,
+    opts: ClientOptions,
 ) -> Result<()> {
     let mut link = link.into();
+    let is_shared = matches!(
+        request,
+        SessionRequest::Control(shellguard_protocol::control::ControlRequest::AttachShared { .. })
+    );
     let interactive = request != SessionRequest::List;
     let input = io::stdin();
-    let mut dimensions = if interactive {
+    let mut dimensions = if interactive && !is_shared {
         ensure!(
             input.is_terminal() && io::stdout().is_terminal(),
             "sg requires an interactive terminal"
         );
         size()?
+    } else if interactive {
+        ensure!(
+            input.is_terminal() && io::stdout().is_terminal(),
+            "sg requires an interactive terminal"
+        );
+        (0, 0)
     } else {
         (0, 0)
     };
@@ -365,14 +386,14 @@ pub(crate) fn login_with_forwards(
     let tty = interactive.then(|| Tty::enter(input.as_fd())).transpose()?;
 
     // Authenticate any requested port forwards before dropping the identity.
-    let mut tunnels = if forwards.is_empty() {
+    let mut tunnels = if opts.forwards.is_empty() {
         None
     } else {
         Some(crate::forward::TunnelSet::authenticate_all(
             &mut link,
             user,
             &identity,
-            &forwards,
+            &opts.forwards,
             shutdown.as_ref(),
         )?)
     };
@@ -421,7 +442,7 @@ pub(crate) fn login_with_forwards(
                 "listener busy. Use `sg sessions HOST` to list shells or `sg -r HOST` to resume a detached shell"
             ),
             LoginReply::Denied => bail!("login refused"),
-            LoginReply::Jobs(_) => bail!("unexpected jobs reply"),
+            LoginReply::Jobs(_) | LoginReply::Control(_) => bail!("unexpected login reply"),
         },
     };
 
@@ -429,7 +450,13 @@ pub(crate) fn login_with_forwards(
         bail!("unexpected attachment while listing sessions");
     };
     shutdown.check()?;
-    let action = if matches!(request, SessionRequest::New(_)) {
+    let action = if is_shared {
+        if opts.shared_read_only {
+            "attached (shared, read-only)"
+        } else {
+            "attached (shared)"
+        }
+    } else if matches!(request, SessionRequest::New(_)) {
         "started"
     } else {
         "resumed"
@@ -447,6 +474,9 @@ pub(crate) fn login_with_forwards(
     let start = Instant::now();
     let mut shell = Terminal::new(session, binding, Duration::ZERO);
     let mut check_size = Duration::ZERO;
+    let mut clip_asm = crate::control::ClipboardAssembler::default();
+    let mut applied_clipboard = 0u64;
+    let mut applied_open_url = 0u64;
     let run_result: Result<()> = loop {
         if let Err(e) = shutdown.check() {
             break Err(e);
@@ -468,9 +498,46 @@ pub(crate) fn login_with_forwards(
             {
                 continue;
             }
-            let Some(message) = parse(&packet) else {
+            let Some(message) = shellguard_protocol::parse_all(&packet) else {
                 continue;
             };
+            if let Msg::Control(scope, ctrl) = message {
+                use shellguard_protocol::control::ControlMsg;
+                if scope == shell.scope() && received == shell.binding() {
+                    match ctrl {
+                        ControlMsg::Clipboard {
+                            seq,
+                            offset,
+                            total,
+                            bytes,
+                        } => {
+                            if let Some(text) = clip_asm.push(seq, offset, total, bytes) {
+                                let _ = link.send_on(
+                                    &Msg::Control(scope, ControlMsg::ClipboardAck(seq)),
+                                    received,
+                                );
+                                if opts.allow_clipboard && seq > applied_clipboard {
+                                    applied_clipboard = seq;
+                                    let _ = crate::control::apply_clipboard(&text);
+                                }
+                            }
+                        }
+                        ControlMsg::OpenUrl { seq, url } => {
+                            let _ = link.send_on(
+                                &Msg::Control(scope, ControlMsg::OpenUrlAck(seq)),
+                                received,
+                            );
+                            if opts.allow_open_url && seq > applied_open_url {
+                                applied_open_url = seq;
+                                let _ =
+                                    crate::control::apply_open_url(url, opts.url_opener.as_deref());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
 
             // A receive can itself advance the transport. Check the
             // packet's channel and the one we could send on now before
@@ -527,7 +594,7 @@ pub(crate) fn login_with_forwards(
         // A resize shares the same sequence as a keystroke. Sample the
         // latest dimensions when the slot is free. A queued resize takes
         // the slot, leaving the next key in the TTY until its ACK arrives.
-        if !shell.pending() && now >= check_size {
+        if !opts.shared_read_only && !is_shared && !shell.pending() && now >= check_size {
             check_size = now + Duration::from_millis(150);
             let new_size = size()?;
             if dimensions != new_size {
@@ -552,7 +619,9 @@ pub(crate) fn login_with_forwards(
                 eprintln!("sg: detached session {number}");
                 return Ok(());
             }
-            shell.queue(record)?;
+            if !opts.shared_read_only {
+                shell.queue(record)?;
+            }
         }
 
         // Input and display run on separate timers. Keep pulling images

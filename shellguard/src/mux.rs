@@ -56,6 +56,22 @@ enum MuxDelivery {
     BindingChanged,
 }
 
+/// Metadata for one registered port-forwarding tunnel on `sg mux`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ForwardInfo {
+    pub id: u64,
+    pub description: String,
+}
+
+/// Snapshot returned by `sg mux status`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StatusInfo {
+    pub pid: u32,
+    pub connected: bool,
+    pub clients: usize,
+    pub forwards: usize,
+}
+
 #[derive(Serialize, Deserialize)]
 enum MuxReq {
     Send {
@@ -63,6 +79,18 @@ enum MuxReq {
         bytes: Vec<u8>,
     },
     QueryBinding,
+    RegisterForward {
+        scope_id: Id,
+        description: String,
+    },
+    UnregisterForward {
+        scope_id: Id,
+    },
+    ListForwards,
+    CloseForward {
+        id: Option<u64>,
+    },
+    Status,
     Stop,
 }
 
@@ -71,6 +99,11 @@ enum MuxResp {
     Delivered(MuxDelivery),
     Packet(Hash, Vec<u8>),
     Binding(Option<Hash>),
+    Forwards(Vec<ForwardInfo>),
+    ClosedCount(usize),
+    CloseForward(Id),
+    Status(StatusInfo),
+    Ack,
     Stopped,
 }
 
@@ -294,7 +327,8 @@ impl Routes {
             | Msg::Observe(scope, _)
             | Msg::Signals(scope, _)
             | Msg::SignalsAck(scope, _)
-            | Msg::Tunnel(scope, _) => self.attachments.get(&scope.id).copied(),
+            | Msg::Tunnel(scope, _)
+            | Msg::Control(scope, _) => self.attachments.get(&scope.id).copied(),
             _ => None,
         }
     }
@@ -321,6 +355,8 @@ pub fn serve(mut link: Link, socket_path: &Path) -> Result<()> {
     let me = Uid::effective().as_raw();
     let mut clients: BTreeMap<u64, ClientConn> = BTreeMap::new();
     let mut next_id = 1u64;
+    let mut next_fwd_id = 1u64;
+    let mut forwards: BTreeMap<u64, (u64, Id, String)> = BTreeMap::new();
     let mut routes = Routes::default();
     let mut last_binding: Option<Hash> = link.sending_binding();
 
@@ -389,8 +425,10 @@ pub fn serve(mut link: Link, socket_path: &Path) -> Result<()> {
 
         // Service local client requests.
         let mut dead = Vec::new();
+        let mut pending_closes: Vec<(u64, Id)> = Vec::new();
         let mut stop_now = false;
         let ids: Vec<u64> = clients.keys().copied().collect();
+        let client_count = clients.len();
         for cid in ids {
             let Some(conn) = clients.get_mut(&cid) else {
                 continue;
@@ -436,6 +474,58 @@ pub fn serve(mut link: Link, socket_path: &Path) -> Result<()> {
                     MuxReq::QueryBinding => {
                         let _ = conn.writer.push(&MuxResp::Binding(link.sending_binding()));
                     }
+                    MuxReq::RegisterForward {
+                        scope_id,
+                        description,
+                    } => {
+                        let fid = next_fwd_id;
+                        next_fwd_id += 1;
+                        forwards.insert(fid, (cid, scope_id, description));
+                        let _ = conn.writer.push(&MuxResp::Ack);
+                    }
+                    MuxReq::UnregisterForward { scope_id } => {
+                        forwards.retain(|_, (_, s, _)| *s != scope_id);
+                        let _ = conn.writer.push(&MuxResp::Ack);
+                    }
+                    MuxReq::ListForwards => {
+                        let list = forwards
+                            .iter()
+                            .map(|(&id, (_, _, description))| ForwardInfo {
+                                id,
+                                description: description.clone(),
+                            })
+                            .collect();
+                        let _ = conn.writer.push(&MuxResp::Forwards(list));
+                    }
+                    MuxReq::CloseForward { id } => {
+                        let mut targets = Vec::new();
+                        forwards.retain(|&fid, &mut (owner, scope_id, _)| {
+                            if id.is_none_or(|want| want == fid) {
+                                targets.push((owner, scope_id));
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        let count = targets.len();
+                        let _ = conn.writer.push(&MuxResp::ClosedCount(count));
+                        let _ = conn.writer.flush(&mut conn.stream);
+                        for (owner, scope_id) in targets {
+                            if owner != cid {
+                                pending_closes.push((owner, scope_id));
+                            }
+                        }
+                        continue;
+                    }
+                    MuxReq::Status => {
+                        let info = StatusInfo {
+                            pid: std::process::id(),
+                            connected: link.sending_binding().is_some(),
+                            clients: client_count,
+                            forwards: forwards.len(),
+                        };
+                        let _ = conn.writer.push(&MuxResp::Status(info));
+                    }
                     MuxReq::Stop => {
                         let _ = conn.writer.push(&MuxResp::Stopped);
                         let _ = conn.writer.flush(&mut conn.stream);
@@ -451,9 +541,16 @@ pub fn serve(mut link: Link, socket_path: &Path) -> Result<()> {
                 break;
             }
         }
+        for (owner, scope_id) in pending_closes {
+            if let Some(target_conn) = clients.get_mut(&owner) {
+                let _ = target_conn.writer.push(&MuxResp::CloseForward(scope_id));
+                let _ = target_conn.writer.flush(&mut target_conn.stream);
+            }
+        }
         for cid in dead {
             clients.remove(&cid);
             routes.remove_client(cid);
+            forwards.retain(|_, (owner, _, _)| *owner != cid);
         }
         if stop_now {
             return Ok(());
@@ -475,6 +572,7 @@ pub(crate) struct MuxClient {
     stream: UnixStream,
     reader: FrameReader,
     packets: VecDeque<(Hash, Zeroizing<Vec<u8>>)>,
+    close_requests: VecDeque<Id>,
     binding: Option<Hash>,
 }
 
@@ -493,8 +591,61 @@ impl MuxClient {
             stream,
             reader: FrameReader::new(),
             packets: VecDeque::new(),
+            close_requests: VecDeque::new(),
             binding: None,
         })
+    }
+
+    pub(crate) fn take_close_request(&mut self) -> Option<Id> {
+        let _ = self.pump_incoming();
+        self.close_requests.pop_front()
+    }
+
+    pub(crate) fn register_forward(&mut self, scope_id: Id, description: String) {
+        if let Ok(frame) = encode(&MuxReq::RegisterForward {
+            scope_id,
+            description,
+        }) {
+            let _ = self.round_trip(&frame);
+        }
+    }
+
+    pub(crate) fn unregister_forward(&mut self, scope_id: Id) {
+        if let Ok(frame) = encode(&MuxReq::UnregisterForward { scope_id }) {
+            let _ = self.round_trip(&frame);
+        }
+    }
+
+    fn round_trip(&mut self, frame: &[u8]) -> Result<MuxResp> {
+        self.stream.set_nonblocking(false)?;
+        self.stream
+            .set_write_timeout(Some(Duration::from_secs(5)))?;
+        let write_res = self.stream.write_all(frame);
+        let _ = self.stream.set_write_timeout(None);
+        let _ = self.stream.set_nonblocking(true);
+        write_res?;
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let eof = self.reader.read_from(&mut self.stream)?;
+            while let Some(resp) = self.reader.next_frame::<MuxResp>()? {
+                match resp {
+                    MuxResp::Packet(h, bytes) => {
+                        self.packets.push_back((h, Zeroizing::new(bytes)));
+                    }
+                    MuxResp::Binding(b) => self.binding = b,
+                    MuxResp::CloseForward(id) => self.close_requests.push_back(id),
+                    other => return Ok(other),
+                }
+            }
+            ensure!(!eof, "mux daemon closed connection");
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for mux daemon reply"
+            );
+            let mut fds = [PollFd::new(self.stream.as_fd(), PollFlags::POLLIN)];
+            let _ = poll(&mut fds, 5u16);
+        }
     }
 
     pub(crate) fn poll_fd(&self) -> BorrowedFd<'_> {
@@ -517,7 +668,13 @@ impl MuxClient {
                     self.packets.push_back((h, Zeroizing::new(bytes)));
                 }
                 MuxResp::Binding(b) => self.binding = b,
-                MuxResp::Delivered(_) | MuxResp::Stopped => {}
+                MuxResp::CloseForward(id) => self.close_requests.push_back(id),
+                MuxResp::Delivered(_)
+                | MuxResp::Stopped
+                | MuxResp::Forwards(_)
+                | MuxResp::ClosedCount(_)
+                | MuxResp::Status(_)
+                | MuxResp::Ack => {}
             }
         }
         ensure!(!eof, "mux daemon closed connection");
@@ -567,7 +724,9 @@ impl MuxClient {
                         self.packets.push_back((h, Zeroizing::new(bytes)));
                     }
                     MuxResp::Binding(b) => self.binding = b,
+                    MuxResp::CloseForward(id) => self.close_requests.push_back(id),
                     MuxResp::Stopped => bail!("mux daemon stopped"),
+                    _ => {}
                 }
             }
             ensure!(!eof, "mux daemon closed connection");
@@ -578,6 +737,33 @@ impl MuxClient {
             let mut fds = [PollFd::new(self.stream.as_fd(), PollFlags::POLLIN)];
             let _ = poll(&mut fds, 5u16);
         }
+    }
+}
+
+/// Query a running mux daemon for its status.
+pub(crate) fn status(socket_path: &Path) -> Result<StatusInfo> {
+    let mut client = MuxClient::connect(socket_path)?;
+    match client.round_trip(&encode(&MuxReq::Status)?)? {
+        MuxResp::Status(info) => Ok(info),
+        _ => bail!("unexpected response from mux daemon"),
+    }
+}
+
+/// List all registered forwards on a running mux daemon.
+pub(crate) fn list_forwards(socket_path: &Path) -> Result<Vec<ForwardInfo>> {
+    let mut client = MuxClient::connect(socket_path)?;
+    match client.round_trip(&encode(&MuxReq::ListForwards)?)? {
+        MuxResp::Forwards(list) => Ok(list),
+        _ => bail!("unexpected response from mux daemon"),
+    }
+}
+
+/// Request closing one registered forward (`Some(id)`) or all (`None`).
+pub(crate) fn close_forward(socket_path: &Path, id: Option<u64>) -> Result<usize> {
+    let mut client = MuxClient::connect(socket_path)?;
+    match client.round_trip(&encode(&MuxReq::CloseForward { id })?)? {
+        MuxResp::ClosedCount(n) => Ok(n),
+        _ => bail!("unexpected response from mux daemon"),
     }
 }
 

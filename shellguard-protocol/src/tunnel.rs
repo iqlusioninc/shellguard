@@ -120,6 +120,74 @@ impl From<Endpoint> for core::net::SocketAddr {
     }
 }
 
+/// Maximum byte length for a Unix domain socket path carried in `SGT`.
+pub const MAX_UNIX_PATH: usize = 96;
+
+/// Validated absolute Unix domain socket path encoded without `std`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SocketPath {
+    bytes: [u8; MAX_UNIX_PATH],
+    len: u8,
+}
+
+impl SocketPath {
+    /// Borrow the validated UTF-8 socket path.
+    pub fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)]).expect("validated UTF-8")
+    }
+}
+
+impl core::str::FromStr for SocketPath {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> core::result::Result<Self, Self::Err> {
+        if s.is_empty()
+            || s.len() > MAX_UNIX_PATH
+            || !s.starts_with('/')
+            || s.ends_with('/')
+            || s.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Err("Unix socket path must be absolute, 1-96 bytes, with no trailing slash");
+        }
+        for seg in s[1..].split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return Err("Unix socket path must not contain empty, '.', or '..' segments");
+            }
+        }
+        let mut bytes = [0u8; MAX_UNIX_PATH];
+        bytes[..s.len()].copy_from_slice(s.as_bytes());
+        Ok(Self {
+            bytes,
+            len: s.len() as u8,
+        })
+    }
+}
+
+impl core::fmt::Display for SocketPath {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for SocketPath {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> core::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SocketPath {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> core::result::Result<Self, D::Error> {
+        <&str>::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 /// Direction and destination/bind endpoint signed at login.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum ForwardKind {
@@ -133,6 +201,20 @@ pub enum ForwardKind {
         /// Server-side TCP bind address.
         bind: Endpoint,
     },
+    /// Client listens locally and asks server to dial Unix socket `path` (tag 2).
+    LocalUnix {
+        /// Server-side Unix socket destination.
+        path: SocketPath,
+    },
+    /// Server binds Unix socket `path` and asks client to dial local target (tag 3).
+    RemoteUnix {
+        /// Server-side Unix socket bind path.
+        path: SocketPath,
+    },
+    /// Server binds its operator-configured agent socket and asks client to
+    /// dial its local `$SSH_AUTH_SOCK` (tag 4). Requires `shellguard-agent:<user>`
+    /// or `permit-agent-forwarding`.
+    Agent,
 }
 
 /// Signed forwarding request carried in `SessionRequest::Forward`.
@@ -140,7 +222,7 @@ pub enum ForwardKind {
 pub struct ForwardRequest {
     /// Local (`-L`) or remote (`-R`) forwarding direction and address.
     pub kind: ForwardKind,
-    /// Maximum concurrent TCP streams allowed (`1..=MAX_STREAMS`).
+    /// Maximum concurrent streams allowed (`1..=MAX_STREAMS`).
     pub max_streams: u16,
 }
 
@@ -155,6 +237,9 @@ impl ForwardRequest {
                 target.port != 0 && !target.ip.is_unspecified() && !target.ip.is_multicast()
             }
             ForwardKind::Remote { bind } => bind.port != 0 && !bind.ip.is_multicast(),
+            ForwardKind::LocalUnix { .. } | ForwardKind::RemoteUnix { .. } | ForwardKind::Agent => {
+                true
+            }
         }
     }
 }
@@ -1161,6 +1246,40 @@ mod tests {
         assert!(parse_tunnel(data).is_some());
         assert!(crate::parse(data).is_none());
         assert!(crate::parse_jobs(data).is_none());
+
+        // SocketPath validation and LocalUnix / Agent encoding.
+        assert!("/run/user/1000/app.sock".parse::<SocketPath>().is_ok());
+        for bad in [
+            "",
+            "relative.sock",
+            "/dir/",
+            "/a/../b.sock",
+            "/a/./b.sock",
+            "/a//b.sock",
+            "/bad\0.sock",
+        ] {
+            assert!(bad.parse::<SocketPath>().is_err(), "{bad:?}");
+        }
+        let local_unix = ForwardRequest {
+            kind: ForwardKind::LocalUnix {
+                path: "/tmp/s.sock".parse().unwrap(),
+            },
+            max_streams: 4,
+        };
+        assert!(local_unix.valid());
+        let w = Msg::Hello(attempt, 0, 0, crate::SessionRequest::Forward(local_unix))
+            .encode(&mut buf)
+            .unwrap();
+        assert!(parse_tunnel(w).is_some());
+        let agent = ForwardRequest {
+            kind: ForwardKind::Agent,
+            max_streams: 4,
+        };
+        assert!(agent.valid());
+        let w = Msg::Hello(attempt, 0, 0, crate::SessionRequest::Forward(agent))
+            .encode(&mut buf)
+            .unwrap();
+        assert!(parse_tunnel(w).is_some());
     }
 
     #[test]

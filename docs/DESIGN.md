@@ -1101,3 +1101,38 @@ into a deterministic regression in the owning crate.
   connection checks `SO_PEERCRED` against the effective UID. Separate `sg`,
   `sg cp`, and `sg forward` clients still perform independent SSH-signed
   logins and hold separate `Scope` and `HandoverKey` state.
+- **Unix socket & `ssh-agent` forwarding (`sg -L`/`-R` Unix paths, `sg -A` / `sg forward ssh-agent`).**
+  All Unix socket and agent forwarding is default-deny via `--allow-unix-forward PATH`,
+  `--allow-unix-reverse-forward PATH`, and `--allow-agent-forward PATH`. The `sgd`
+  listener never calls `connect()` or `bind()`; `sgd tunnel-worker` creates and
+  connects Unix sockets under the target account, validates parent directories
+  (`0700`, owned by the effective UID or root, no symlink traversal via
+  `openat`/`O_NOFOLLOW`), binds sockets with mode `0600`, and unlinks them on drop.
+  `ForwardKind::Agent` requires a stricter certificate profile
+  (`shellguard-agent:<user>` with no extensions, or `<user>` with
+  `permit-agent-forwarding`, rejecting `permit-pty` and `permit-port-forwarding`)
+  and binds only to the server-configured path.
+- **Dynamic local mux control (`sg mux status`, `sg forward ls`, `sg forward close`).**
+  Reuses the existing `0600` `AF_UNIX` + `SO_PEERCRED` mux channel. Forwards
+  register and unregister tunnel metadata with `sg mux` so operators can inspect
+  or close active tunnels dynamically; SSH keys, certificates, `Scope`, and
+  `HandoverKey` remain strictly in each client process.
+- **PTY automation (`SGC` envelope: `sg -d`, `sg capture`, `sg send`, `sg wait`).**
+  Runs on dedicated control welcome slots (`136..=139`), disjoint from primary
+  (`1..=4`) and tunnel (`64..=71`) slots. `SendInput` commits to the exact byte
+  length and BLAKE2s-256 digest in the signed request; `Capture` snapshots bounded
+  scrollback (500 lines / 256 KiB); `Wait` never spawns or mutates shells.
+- **Shared / multi-client attachment (`sg -x [--read-only]`).** Uses disjoint
+  shared welcome slots (`132..=135`) with independent `Scope`, `HandoverKey`,
+  `ReplyPath`, and `Screens` diff state; never displaces `self.active`. Read-only
+  viewers cannot send input, resize, or close; writable shared viewers cannot
+  resize or close while a primary viewer is attached to that shell.
+- **Opt-in auxiliary terminal notifications (`OSC 52` clipboard & `OSC 7578` open-url).**
+  Disabled by default on both `sgd` (`--allow-clipboard`, `--allow-open-url`) and
+  `sg` (`--allow-clipboard`, `--allow-open-url`). Parsed out-of-band in
+  `sgd/src/terminal.rs` (`AuxOscParser`) and delivered over `SGC` (`Msg::Control`),
+  preserving V0.1 screen repaint validation. Clipboard is strictly write-only
+  (`OSC 52;c;?` read queries are dropped, bounded to 4 KiB UTF-8 without C0
+  controls); URL open permits only `http://` or `https://` URLs up to 512 bytes
+  with no whitespace, control characters, or shell metacharacters, passed directly
+  as `argv[1]` (never through a shell).

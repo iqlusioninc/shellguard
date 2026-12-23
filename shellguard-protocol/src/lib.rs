@@ -5,6 +5,7 @@ extern crate alloc;
 
 #[cfg(feature = "std")]
 pub mod auth;
+pub mod control;
 #[cfg(feature = "terminal")]
 pub mod display;
 pub mod fs;

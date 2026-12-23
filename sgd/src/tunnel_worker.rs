@@ -7,20 +7,27 @@
 
 use crate::{handshake::Validity, worker};
 use anyhow::{Result, anyhow, ensure};
-use nix::poll::{PollFd, PollFlags, poll};
+use nix::{
+    poll::{PollFd, PollFlags, poll},
+    unistd::Uid,
+};
+use rustix::fs::{Mode, OFlags, chmod, mkdirat, openat};
 use serde::{Deserialize, Serialize};
 use shellguard_protocol::tunnel::{
     DEFAULT_STREAM_WINDOW, ForwardKind, ForwardRequest, MAX_STREAMS, MAX_TUNNEL_DATA, OpenError,
+    SocketPath,
 };
 use std::{
     collections::{BTreeMap, VecDeque},
+    fs,
     io::{self, ErrorKind, Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{Shutdown, SocketAddr, TcpListener, TcpStream},
     ops::Range,
     os::{
         fd::{AsFd, BorrowedFd},
-        unix::net::UnixStream,
+        unix::net::{UnixListener, UnixStream},
     },
+    path::{Component, Path, PathBuf},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -34,6 +41,7 @@ const FAILED: u8 = 2;
 struct WorkerInit {
     request: ForwardRequest,
     validity: Range<u64>,
+    agent_bind: Option<SocketPath>,
 }
 
 /// Listener-to-worker commands for one tunnel.
@@ -167,6 +175,7 @@ impl TunnelWorkerHandle {
         reaper: &worker::Reaper,
         request: ForwardRequest,
         grant: &Validity,
+        agent_bind: Option<SocketPath>,
     ) -> Result<Option<Self>> {
         let mut cmd = worker::reexec("tunnel-worker")?;
         cmd.stdout(std::process::Stdio::null())
@@ -176,6 +185,7 @@ impl TunnelWorkerHandle {
         let init = encode_frame(&WorkerInit {
             request,
             validity: grant.0.clone(),
+            agent_bind,
         })?;
         let mut proc = reaper.start(cmd)?;
         proc.control.set_nonblocking(false)?;
@@ -227,8 +237,145 @@ impl TunnelWorkerHandle {
     }
 }
 
+enum StreamSock {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl StreamSock {
+    fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_nonblocking(nonblocking),
+            Self::Unix(s) => s.set_nonblocking(nonblocking),
+        }
+    }
+
+    fn shutdown_write(&self) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.shutdown(Shutdown::Write);
+            }
+            Self::Unix(s) => {
+                let _ = s.shutdown(Shutdown::Write);
+            }
+        }
+    }
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(s) => s.as_fd(),
+            Self::Unix(s) => s.as_fd(),
+        }
+    }
+}
+
+impl Read for StreamSock {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for StreamSock {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+struct UnixUnlink(PathBuf);
+
+impl Drop for UnixUnlink {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+enum ListenSock {
+    Tcp(TcpListener),
+    Unix {
+        listener: UnixListener,
+        _unlink: UnixUnlink,
+    },
+}
+
+impl ListenSock {
+    fn accept(&self) -> io::Result<StreamSock> {
+        match self {
+            Self::Tcp(l) => l.accept().map(|(s, _)| StreamSock::Tcp(s)),
+            Self::Unix { listener, .. } => listener.accept().map(|(s, _)| StreamSock::Unix(s)),
+        }
+    }
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Self::Tcp(l) => l.as_fd(),
+            Self::Unix { listener, .. } => listener.as_fd(),
+        }
+    }
+}
+
+fn bind_private_unix(path: &Path) -> Result<ListenSock> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow!("Unix socket missing parent directory"))?;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let mut cur = openat(rustix::fs::CWD, "/", dir_flags, Mode::empty())?;
+    for comp in parent.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => {
+                match mkdirat(&cur, seg, Mode::from_raw_mode(0o700)) {
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                cur = openat(&cur, seg, dir_flags | OFlags::NOFOLLOW, Mode::empty())?;
+            }
+            _ => anyhow::bail!("unsupported parent component in socket path"),
+        }
+    }
+    let st = rustix::fs::fstat(&cur)?;
+    let me = Uid::effective().as_raw();
+    ensure!(
+        st.st_uid == me || st.st_uid == 0,
+        "untrusted owner on socket directory"
+    );
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(
+            meta.file_type().is_socket() && meta.uid() == me,
+            "refusing to replace non-socket or foreign file"
+        );
+        match UnixStream::connect(path) {
+            Ok(_) => anyhow::bail!("socket already active"),
+            Err(e) if e.kind() == ErrorKind::ConnectionRefused => {
+                fs::remove_file(path)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let listener = UnixListener::bind(path)?;
+    chmod(path, Mode::from_raw_mode(0o600))?;
+    listener.set_nonblocking(true)?;
+    Ok(ListenSock::Unix {
+        listener,
+        _unlink: UnixUnlink(path.to_path_buf()),
+    })
+}
+
 struct WorkerStream {
-    tcp: TcpStream,
+    sock: StreamSock,
     write_buf: VecDeque<u8>,
     read_fin_sent: bool,
     write_fin_pending: bool,
@@ -237,11 +384,13 @@ struct WorkerStream {
 }
 
 impl WorkerStream {
-    fn new(tcp: TcpStream) -> Result<Self> {
-        tcp.set_nonblocking(true)?;
-        let _ = tcp.set_nodelay(true);
+    fn new(sock: StreamSock) -> Result<Self> {
+        sock.set_nonblocking(true)?;
+        if let StreamSock::Tcp(ref tcp) = sock {
+            let _ = tcp.set_nodelay(true);
+        }
         Ok(Self {
-            tcp,
+            sock,
             write_buf: VecDeque::new(),
             read_fin_sent: false,
             write_fin_pending: false,
@@ -286,14 +435,34 @@ pub fn run() -> Result<()> {
                     let _ = control.write_all(&[FAILED]);
                     return Ok(());
                 }
-                Some(l)
+                Some(ListenSock::Tcp(l))
             }
             Err(_) => {
                 let _ = control.write_all(&[FAILED]);
                 return Ok(());
             }
         },
-        ForwardKind::Local { .. } => None,
+        ForwardKind::RemoteUnix { path } => match bind_private_unix(Path::new(path.as_str())) {
+            Ok(l) => Some(l),
+            Err(_) => {
+                let _ = control.write_all(&[FAILED]);
+                return Ok(());
+            }
+        },
+        ForwardKind::Agent => {
+            let Some(path) = init.agent_bind else {
+                let _ = control.write_all(&[FAILED]);
+                return Ok(());
+            };
+            match bind_private_unix(Path::new(path.as_str())) {
+                Ok(l) => Some(l),
+                Err(_) => {
+                    let _ = control.write_all(&[FAILED]);
+                    return Ok(());
+                }
+            }
+        }
+        ForwardKind::Local { .. } | ForwardKind::LocalUnix { .. } => None,
     };
 
     control.write_all(&[READY])?;
@@ -304,7 +473,7 @@ pub fn run() -> Result<()> {
     let mut writer = FrameWriter::new();
     let mut streams: BTreeMap<u32, WorkerStream> = BTreeMap::new();
     let mut next_remote_id = 1u32;
-    let (dial_tx, dial_rx) = mpsc::channel::<(u32, io::Result<TcpStream>)>();
+    let (dial_tx, dial_rx) = mpsc::channel::<(u32, io::Result<StreamSock>)>();
     let mut dialing = 0usize;
 
     loop {
@@ -312,11 +481,11 @@ pub fn run() -> Result<()> {
             break;
         }
 
-        // Complete any finished outbound TCP dials (for -L).
+        // Complete any finished outbound dials (for -L / LocalUnix).
         while let Ok((id, res)) = dial_rx.try_recv() {
             dialing = dialing.saturating_sub(1);
             match res {
-                Ok(tcp) => match WorkerStream::new(tcp) {
+                Ok(sock) => match WorkerStream::new(sock) {
                     Ok(ws) => {
                         streams.insert(id, ws);
                         writer.push(&FromWorker::Opened(id))?;
@@ -336,14 +505,14 @@ pub fn run() -> Result<()> {
             }
         }
 
-        // Accept new connections on remote listener (for -R).
+        // Accept new connections on remote listener (for -R / RemoteUnix / Agent).
         if let Some(ref l) = listener {
             while streams.len() < max_streams {
                 match l.accept() {
-                    Ok((tcp, _)) => {
+                    Ok(sock) => {
                         let id = next_remote_id;
                         next_remote_id = next_remote_id.checked_add(1).unwrap_or(1);
-                        if let Ok(ws) = WorkerStream::new(tcp) {
+                        if let Ok(ws) = WorkerStream::new(sock) {
                             streams.insert(id, ws);
                             writer.push(&FromWorker::Accepted(id))?;
                         }
@@ -363,21 +532,33 @@ pub fn run() -> Result<()> {
         while let Some(cmd) = reader.next_frame::<ToWorker>()? {
             match cmd {
                 ToWorker::Open(id) => {
-                    let ForwardKind::Local { target } = init.request.kind else {
-                        writer.push(&FromWorker::OpenFailed(id, OpenError::PolicyDenied))?;
-                        continue;
-                    };
                     if streams.len() + dialing >= max_streams {
                         writer.push(&FromWorker::OpenFailed(id, OpenError::LimitReached))?;
                         continue;
                     }
                     let tx = dial_tx.clone();
-                    let addr = SocketAddr::from(target);
-                    dialing += 1;
-                    let _ = thread::Builder::new().spawn(move || {
-                        let res = TcpStream::connect_timeout(&addr, Duration::from_secs(5));
-                        let _ = tx.send((id, res));
-                    });
+                    match init.request.kind {
+                        ForwardKind::Local { target } => {
+                            let addr = SocketAddr::from(target);
+                            dialing += 1;
+                            let _ = thread::Builder::new().spawn(move || {
+                                let res = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+                                    .map(StreamSock::Tcp);
+                                let _ = tx.send((id, res));
+                            });
+                        }
+                        ForwardKind::LocalUnix { path } => {
+                            let target = PathBuf::from(path.as_str());
+                            dialing += 1;
+                            let _ = thread::Builder::new().spawn(move || {
+                                let res = UnixStream::connect(&target).map(StreamSock::Unix);
+                                let _ = tx.send((id, res));
+                            });
+                        }
+                        _ => {
+                            writer.push(&FromWorker::OpenFailed(id, OpenError::PolicyDenied))?;
+                        }
+                    }
                 }
                 ToWorker::Data(id, data) => {
                     if let Some(ws) = streams.get_mut(&id) {
@@ -414,7 +595,7 @@ pub fn run() -> Result<()> {
             let mut written_this_turn = 0u32;
             while !ws.write_buf.is_empty() {
                 let (head, _) = ws.write_buf.as_slices();
-                match ws.tcp.write(head) {
+                match ws.sock.write(head) {
                     Ok(0) => {
                         writer.push(&FromWorker::Reset(id))?;
                         to_remove.push(id);
@@ -443,14 +624,14 @@ pub fn run() -> Result<()> {
                 writer.push(&FromWorker::Written(id, written_this_turn))?;
             }
             if ws.write_fin_pending && ws.write_buf.is_empty() && !ws.write_shut {
-                let _ = ws.tcp.shutdown(std::net::Shutdown::Write);
+                ws.sock.shutdown_write();
                 ws.write_shut = true;
             }
 
-            // Read from TCP when listener has room/credit.
+            // Read from socket when listener has room/credit.
             if !ws.read_fin_sent && ws.remote_credit > 0 {
                 for _ in 0..4 {
-                    match ws.tcp.read(&mut read_buf) {
+                    match ws.sock.read(&mut read_buf) {
                         Ok(0) => {
                             ws.read_fin_sent = true;
                             writer.push(&FromWorker::Fin(id))?;
@@ -511,7 +692,7 @@ pub fn run() -> Result<()> {
                 flags |= PollFlags::POLLOUT;
             }
             if !flags.is_empty() {
-                fds.push(PollFd::new(ws.tcp.as_fd(), flags));
+                fds.push(PollFd::new(ws.sock.as_fd(), flags));
             }
         }
         let _ = Instant::now();

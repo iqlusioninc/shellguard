@@ -45,6 +45,9 @@ pub(crate) const JOBS_MAGIC: &[u8; 3] = b"SGK";
 // Separate envelope and signed domain (BE32(84)) for multiplexed TCP forwarding.
 pub(crate) const TUNNEL_MAGIC: &[u8; 3] = b"SGT";
 
+// Separate envelope and signed domain (BE32(67)) for PTY control & shared viewers.
+pub(crate) const CONTROL_MAGIC: &[u8; 3] = crate::control::CONTROL_MAGIC;
+
 /// Largest terminal input record or pipe data frame in bytes. Even the
 /// widest counters must fit alongside it in [`MAX_PAYLOAD`].
 pub const MAX_INPUT: usize = 960;
@@ -176,6 +179,8 @@ pub enum Msg<'a> {
     SignalsAck(Scope, u64),
     /// Multiplexed TCP port-forwarding traffic under the `SGT` envelope.
     Tunnel(Scope, #[serde(borrow)] crate::tunnel::Message<'a>),
+    /// PTY automation, shared-viewer clipboard, and URL open traffic (`SGC`).
+    Control(Scope, #[serde(borrow)] crate::control::ControlMsg<'a>),
 }
 
 /// A viewer's progress on a screen transfer. Start with [`Request::default`]
@@ -225,6 +230,9 @@ impl Msg<'_> {
             | Self::JobAck(..)
             | Self::Observe(..) => JOBS_MAGIC,
             Self::Hello(_, _, _, SessionRequest::Forward(_)) | Self::Tunnel(..) => TUNNEL_MAGIC,
+            Self::Hello(_, _, _, SessionRequest::Control(_))
+            | Self::Login(_, LoginReply::Control(_))
+            | Self::Control(..) => CONTROL_MAGIC,
             _ => MAGIC,
         }
     }
@@ -277,33 +285,47 @@ impl Msg<'_> {
 /// still checks direction, field values, and authority in the current
 /// state. See [`Msg`] for a local round trip.
 pub fn parse(packet: &[u8]) -> Option<Msg<'_>> {
-    decode(packet, false, false)
+    decode(packet, false, false, false)
 }
 
 /// Also accept the opt-in jobs envelopes. Require the exact marker for
 /// each message, including the nested request or result of a login.
 /// A jobs listener still has to reject ordinary login selections.
 pub fn parse_jobs(packet: &[u8]) -> Option<Msg<'_>> {
-    decode(packet, true, false)
+    decode(packet, true, false, false)
 }
 
 /// Accept V0.1 envelopes and `SGT` port-forwarding envelopes.
 pub fn parse_tunnel(packet: &[u8]) -> Option<Msg<'_>> {
-    decode(packet, false, true)
+    decode(packet, false, true, false)
 }
 
-/// Accept V0.1, `SGK` jobs, and `SGT` tunnel envelopes (used by the local
-/// client transport multiplexer). Always enforces `prefix == msg.magic()`.
+/// Accept V0.1 envelopes and `SGC` control/shared-viewer envelopes.
+pub fn parse_control(packet: &[u8]) -> Option<Msg<'_>> {
+    decode(packet, false, false, true)
+}
+
+/// Accept V0.1, `SGC`, and optionally `SGT` envelopes (ordinary `sgd`).
+pub fn parse_ordinary(packet: &[u8], tunnel: bool) -> Option<Msg<'_>> {
+    decode(packet, false, tunnel, true)
+}
+
+/// Accept V0.1, `SGK` jobs, `SGT` tunnel, and `SGC` control envelopes.
+/// Always enforces `prefix == msg.magic()`.
 pub fn parse_all(packet: &[u8]) -> Option<Msg<'_>> {
-    decode(packet, true, true)
+    decode(packet, true, true, true)
 }
 
-fn decode(packet: &[u8], jobs: bool, tunnel: bool) -> Option<Msg<'_>> {
+fn decode(packet: &[u8], jobs: bool, tunnel: bool, control: bool) -> Option<Msg<'_>> {
     if packet.len() > MAX_PAYLOAD {
         return None;
     }
     let (prefix, body) = packet.split_at_checked(MAGIC.len())?;
-    if prefix != MAGIC && !(jobs && prefix == JOBS_MAGIC) && !(tunnel && prefix == TUNNEL_MAGIC) {
+    if prefix != MAGIC
+        && !(jobs && prefix == JOBS_MAGIC)
+        && !(tunnel && prefix == TUNNEL_MAGIC)
+        && !(control && prefix == CONTROL_MAGIC)
+    {
         return None;
     }
 

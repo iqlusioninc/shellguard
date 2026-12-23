@@ -1440,12 +1440,22 @@ endpoints and `--jobs` listeners ignore `SGT` datagrams.
   `Close`). Each stream has its own byte offsets, receive window (default
   128 KiB), and flow-control credit so a stalled connection cannot
   head-of-line-block sibling streams.
+* `ForwardKind` also supports `LocalUnix { path }` (tag `2`), `RemoteUnix { path }`
+  (tag `3`), and `Agent` (tag `4`). `SocketPath` requires an absolute UTF-8
+  path of 1 to 96 bytes with no trailing slash, control characters, empty
+  segments, `.`, or `..`. `Agent` never lets the client choose the server
+  socket path; `sgd --allow-agent-forward PATH` sets it locally.
 * Welcome slots `128..=131` (`TUNNEL_SLOT_BASE..TUNNEL_SLOT_BASE + 4`) are
-  disjoint from command slot `0`, PTY slots `1..=4`, and observer slot `255`.
+  disjoint from command slot `0`, PTY slots `1..=4`, shared viewer slots
+  `132..=135`, control slots `136..=139`, and observer slot `255`.
 * Authorization accepts either a dedicated certificate with the sole
   principal `shellguard-forward:<account>` and no extensions, or an account
-  certificate with the empty `permit-port-forwarding` flag. A `permit-pty`-only
-  certificate is rejected. Server-side forwarding policy is default-deny.
+  certificate with the empty `permit-port-forwarding` flag. `ForwardKind::Agent`
+  requires either the sole principal `shellguard-agent:<account>` with no
+  extensions or `<account>` with the empty `permit-agent-forwarding` flag.
+  A `permit-pty`-only certificate is rejected for all forwards, and
+  `permit-port-forwarding` does not authorize `Agent`. Server-side policy is
+  default-deny.
 * Handover preserves all open streams and offsets using the same
   HMAC-BLAKE2s `MoveHello`/`MovePart`/`Moved` exchange. The listener
   rechecks certificate validity and `ReplyPath` before every outbound frame.
@@ -1461,6 +1471,41 @@ transcript for `SessionRequest::Forward` begins with `00 00 00 54` (`BE32('T')`)
 | Hello (`Local 127.0.0.1:3000`, `max_streams = 16`) | `53 47 54 02 A 00 00 06 00 00 7f 00 00 01 b8 17 10` |
 | Tunnel `Open` (epoch 0, stream 1, window 131072) | `53 47 54 1e I 00 00 01 80 80 08` |
 | Tunnel `Data` (epoch 0, stream 1, offset 0, `"ok"`) | `53 47 54 1e I 00 03 01 00 02 6f 6b` |
+
+## Experimental PTY control and shared viewers (`SGC`)
+
+Non-attaching PTY automation, shared viewers (`-x`), write-only `OSC 52`
+clipboard updates, and validated `OSC 7578` URL open notifications use the
+distinct envelope marker `53 47 43` (`SGC`, `BE32(67)` in the signed login
+transcript). `--jobs` and `privsep` listeners ignore `SGC` datagrams.
+
+* `SessionRequest::Control(req)` (tag `7`) and `LoginReply::Control(reply)`
+  (tag `7`) require ordinary owner authorization (`<account>` + `permit-pty`).
+  `ControlRequest` tags are `0` `StartDetached(Option<SessionName>)`, `1`
+  `Capture { target, plain, scrollback }` (`scrollback <= 500`, output capped
+  at 256 KiB), `2` `SendInput { target, len, digest }` (`1..=960` bytes with
+  BLAKE2s-256 digest), `3` `Wait { target, kind, timeout_secs }`, and `4`
+  `AttachShared { target, read_only }`.
+* Welcome slots `132..=135` (`SHARED_SLOT_BASE..SHARED_SLOT_BASE + 4`) are
+  reserved for shared viewers and `136..=139` (`CONTROL_SLOT_BASE..CONTROL_SLOT_BASE + 4`)
+  for ephemeral control operations.
+* `Msg::Control(scope, msg)` (tag `31`) carries `CapturePull`, `CaptureData`
+  (up to 928 bytes), `CaptureClose`, `SendBytes`, `SendAck`, `WaitPoll`,
+  `WaitStatus`, chunked write-only `Clipboard` (up to 4,096 UTF-8 bytes, `?`
+  read queries rejected), `ClipboardAck`, `OpenUrl` (`http://` or `https://`
+  only, max 512 bytes, no control chars or shell metacharacters), and
+  `OpenUrlAck`. Both clipboard and URL open are opt-in on both `sgd` and `sg`.
+
+### Control test vectors
+
+In these [executable vectors](../shellguard-protocol/src/control.rs), `A` and
+`S` denote 16 copies of byte `11` and `55`, respectively. The signed login
+transcript for `SessionRequest::Control` begins with `00 00 00 43` (`BE32('C')`).
+
+| Message | Hex bytes |
+| --- | --- |
+| Hello (`StartDetached(None)`, 80×24) | `53 47 43 02 A 50 18 07 00 00` |
+| Control `WaitPoll` (epoch 0) | `53 47 43 1f S 00 05` |
 
 ## Canonical file transfer archive (`SGF\x01`)
 

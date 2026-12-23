@@ -25,7 +25,10 @@ impl ClientTunnel {
     /// Create a tunnel matching the signed `request`.
     /// For `-L`, the client opens streams; for `-R`, the server opens them.
     pub fn new(request: ForwardRequest) -> Self {
-        let is_opener = matches!(request.kind, ForwardKind::Local { .. });
+        let is_opener = matches!(
+            request.kind,
+            ForwardKind::Local { .. } | ForwardKind::LocalUnix { .. }
+        );
         Self {
             request,
             mux: Mux::new(is_opener, usize::from(request.max_streams)),

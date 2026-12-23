@@ -35,7 +35,10 @@ use anyhow::{Context, Result, bail, ensure};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::unistd::{Uid, User};
 use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
-use shellguard_protocol::signals::{ResumeContext, SignalParser, TerminalSignals};
+use shellguard_protocol::{
+    control::{MAX_CAPTURE_BYTES, MAX_SCROLLBACK_LINES, valid_clipboard_text, valid_open_url},
+    signals::{ResumeContext, SignalParser, TerminalSignals},
+};
 use zeroize::Zeroizing;
 
 const DRAIN_BUDGET: Duration = Duration::from_millis(2);
@@ -47,8 +50,14 @@ struct Emulator(Option<vt100::Parser>);
 
 impl Emulator {
     fn new(rows: NonZeroU16, cols: NonZeroU16) -> Result<Self> {
-        catch_unwind(|| Self(Some(vt100::Parser::new(rows, cols, 0))))
-            .map_err(|_| anyhow::anyhow!("terminal emulator initialization failed"))
+        catch_unwind(|| {
+            Self(Some(vt100::Parser::new(
+                rows,
+                cols,
+                usize::from(MAX_SCROLLBACK_LINES),
+            )))
+        })
+        .map_err(|_| anyhow::anyhow!("terminal emulator initialization failed"))
     }
 
     fn with<T>(&mut self, op: impl FnOnce(&mut vt100::Parser) -> T) -> Result<T> {
@@ -98,6 +107,158 @@ impl ResumeSession {
     }
 }
 
+/// Auxiliary OSC parser separate from `SignalParser` so V0.1
+/// `TerminalSignals` encoding remains unchanged. Tracks:
+/// - `OSC 133;A` prompt return counter (`prompt_seq`)
+/// - write-only `OSC 52;c;<base64>` clipboard updates (rejects `?` reads)
+/// - validated `http(s)://` `OSC 7578;open;<url>` notifications
+#[derive(Default)]
+struct AuxOscParser {
+    state: AuxState,
+    buf: Vec<u8>,
+    prompt_seq: u64,
+    clipboard_seq: u64,
+    clipboard: Option<Zeroizing<String>>,
+    open_url_seq: u64,
+    open_url: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum AuxState {
+    #[default]
+    Ground,
+    Escape,
+    Osc,
+    OscEsc,
+    Overflow,
+    OverflowEsc,
+}
+
+const MAX_AUX_OSC: usize = 6000;
+
+impl AuxOscParser {
+    fn feed_byte(&mut self, b: u8) {
+        match self.state {
+            AuxState::Ground => {
+                if b == 0x1b {
+                    self.state = AuxState::Escape;
+                }
+            }
+            AuxState::Escape => {
+                if b == b']' {
+                    self.buf.clear();
+                    self.state = AuxState::Osc;
+                } else if b != 0x1b {
+                    self.state = AuxState::Ground;
+                }
+            }
+            AuxState::Osc => {
+                if b == 0x07 {
+                    self.state = AuxState::Ground;
+                    self.finish();
+                } else if b == 0x1b {
+                    self.state = AuxState::OscEsc;
+                } else if self.buf.len() < MAX_AUX_OSC {
+                    self.buf.push(b);
+                } else {
+                    self.buf.clear();
+                    self.state = AuxState::Overflow;
+                }
+            }
+            AuxState::OscEsc => {
+                if b == b'\\' {
+                    self.state = AuxState::Ground;
+                    self.finish();
+                } else if b == b']' {
+                    self.buf.clear();
+                    self.state = AuxState::Osc;
+                } else {
+                    self.state = AuxState::Ground;
+                }
+            }
+            AuxState::Overflow => {
+                if b == 0x07 {
+                    self.state = AuxState::Ground;
+                } else if b == 0x1b {
+                    self.state = AuxState::OverflowEsc;
+                }
+            }
+            AuxState::OverflowEsc => {
+                if b == b'\\' {
+                    self.state = AuxState::Ground;
+                } else if b != 0x1b {
+                    self.state = AuxState::Overflow;
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self) {
+        let Ok(text) = core::str::from_utf8(&self.buf) else {
+            self.buf.clear();
+            return;
+        };
+        if text == "133;A" || text.starts_with("133;A;") {
+            self.prompt_seq = self.prompt_seq.saturating_add(1);
+        } else if let Some(rest) = text.strip_prefix("52;") {
+            // Accept only write-only clipboard selection `c` (never `?` read queries).
+            if let Some(b64) = rest.strip_prefix("c;")
+                && b64 != "?"
+                && let Some(decoded) = decode_base64_std(b64.as_bytes())
+                && let Ok(s) = String::from_utf8(decoded)
+                && valid_clipboard_text(&s)
+            {
+                self.clipboard_seq = self.clipboard_seq.saturating_add(1);
+                self.clipboard = Some(Zeroizing::new(s));
+            }
+        } else if let Some(url) = text.strip_prefix("7578;open;")
+            && valid_open_url(url)
+        {
+            self.open_url_seq = self.open_url_seq.saturating_add(1);
+            self.open_url = Some(url.to_owned());
+        }
+        self.buf.clear();
+    }
+}
+
+fn decode_base64_std(input: &[u8]) -> Option<Vec<u8>> {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = input
+        .iter()
+        .copied()
+        .filter(|b| !matches!(b, b'\r' | b'\n'))
+        .collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity((clean.len() / 4) * 3);
+    for chunk in clean.as_chunks::<4>().0 {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        } else if chunk[3] != b'=' {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 /// Everything that stays with a shell while its viewer is away.
 ///
 /// A buffered read may end halfway through a control sequence. The reader
@@ -108,6 +269,7 @@ pub struct Terminal {
     reader: BufReader<File>,
     emulator: Emulator,
     signals: SignalParser,
+    aux: AuxOscParser,
     resume: Option<ResumeSession>,
 }
 
@@ -227,12 +389,80 @@ impl Terminal {
             reader: BufReader::with_capacity(1024, master),
             emulator,
             signals: SignalParser::new(),
+            aux: AuxOscParser::default(),
             resume,
         }
     }
 
     pub fn signals(&self) -> &TerminalSignals {
         self.signals.signals()
+    }
+
+    pub fn prompt_seq(&self) -> u64 {
+        self.aux.prompt_seq
+    }
+
+    pub fn clipboard(&self) -> Option<(u64, &str)> {
+        self.aux
+            .clipboard
+            .as_ref()
+            .map(|text| (self.aux.clipboard_seq, text.as_str()))
+    }
+
+    pub fn open_url(&self) -> Option<(u64, &str)> {
+        self.aux
+            .open_url
+            .as_deref()
+            .map(|url| (self.aux.open_url_seq, url))
+    }
+
+    /// Capture the current screen as either a validated VT repaint or
+    /// stripped plain text including up to `scrollback` lines above the view.
+    pub fn capture(&mut self, plain: bool, scrollback: u16) -> Result<Vec<u8>> {
+        if !plain {
+            return self.snapshot();
+        }
+        let scroll = usize::from(scrollback.min(MAX_SCROLLBACK_LINES));
+        self.emulator.with(|parser| {
+            let mut text = String::new();
+            if scroll > 0 {
+                let rows = usize::from(parser.screen().size().0.get());
+                let mut offset = scroll;
+                while offset > 0 {
+                    let step = offset.min(rows);
+                    parser.screen_mut().set_scrollback(offset);
+                    let chunk = parser.screen().contents();
+                    if !chunk.is_empty() {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&chunk);
+                    }
+                    offset = offset.saturating_sub(step);
+                }
+                parser.screen_mut().set_scrollback(0);
+            }
+            let visible = parser.screen().contents();
+            if !visible.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&visible);
+            }
+            let mut out = Vec::with_capacity(text.len().min(MAX_CAPTURE_BYTES));
+            for ch in text.chars() {
+                if ch.is_control() && !matches!(ch, '\n' | '\t') {
+                    continue;
+                }
+                let mut enc = [0u8; 4];
+                let s = ch.encode_utf8(&mut enc);
+                if out.len() + s.len() > MAX_CAPTURE_BYTES {
+                    break;
+                }
+                out.extend_from_slice(s.as_bytes());
+            }
+            out
+        })
     }
 
     /// Make one nonblocking write. The session retains the unwritten suffix.
@@ -297,9 +527,14 @@ impl Terminal {
             Some((session, now.as_secs()))
         });
         let drained = self.emulator.with(|parser| {
-            drain(parser, &mut self.signals, resume, &mut self.reader, || {
-                start.elapsed() >= DRAIN_BUDGET
-            })
+            drain(
+                parser,
+                &mut self.signals,
+                &mut self.aux,
+                resume,
+                &mut self.reader,
+                || start.elapsed() >= DRAIN_BUDGET,
+            )
         })??;
         Ok(exited && drained)
     }
@@ -311,6 +546,7 @@ impl Terminal {
 fn drain(
     parser: &mut vt100::Parser,
     signals: &mut SignalParser,
+    aux: &mut AuxOscParser,
     resume: Option<(&ResumeSession, u64)>,
     reader: &mut impl BufRead,
     mut should_yield: impl FnMut() -> bool,
@@ -338,6 +574,7 @@ fn drain(
         let len = bytes.len();
         for (index, byte) in bytes.iter().enumerate() {
             parser.process(std::slice::from_ref(byte));
+            aux.feed_byte(*byte);
             if let Some((now, context)) = &context {
                 signals.feed_byte_with_resume(*byte, *now, context);
             } else {
@@ -494,7 +731,16 @@ mod tests {
             let data = format!("{}{}\r\nz", "\r\n".repeat(usize::from(rows.get())), line);
             let mut reader = BufReader::with_capacity(3, data.as_bytes());
             let mut signals = SignalParser::new();
-            emulator.with(|parser| drain(parser, &mut signals, None, &mut reader, || false))??;
+            emulator.with(|parser| {
+                drain(
+                    parser,
+                    &mut signals,
+                    &mut AuxOscParser::default(),
+                    None,
+                    &mut reader,
+                    || false,
+                )
+            })??;
 
             // Replaying a misplaced glyph can wrap it again. Check both
             // grids so a correct-looking repaint cannot hide a lost cell.
@@ -535,6 +781,7 @@ mod tests {
             assert!(!drain(
                 &mut actual,
                 &mut signals,
+                &mut AuxOscParser::default(),
                 None,
                 &mut reader,
                 || true
@@ -543,6 +790,7 @@ mod tests {
         assert!(drain(
             &mut actual,
             &mut signals,
+            &mut AuxOscParser::default(),
             None,
             &mut reader,
             || unreachable!()
@@ -654,6 +902,7 @@ mod tests {
             while !drain(
                 &mut parser,
                 &mut signals,
+                &mut AuxOscParser::default(),
                 Some((&session, now)),
                 &mut reader,
                 || true,
@@ -737,5 +986,27 @@ mod tests {
         assert_eq!(st.app.as_deref(), Some("demo"));
         assert_eq!(st.msg.as_deref(), Some("Approve?"));
         Ok(())
+    }
+
+    #[test]
+    fn aux_osc_parser_gates_clipboard_and_open_url() {
+        let mut aux = AuxOscParser::default();
+        for seq in [
+            b"\x1b]133;A\x07".as_slice(),
+            b"\x1b]52;c;?\x07".as_slice(), // read query rejected
+            b"\x1b]52;c;aGVsbG8=\x07".as_slice(),
+            b"\x1b]7578;open;file:///etc/passwd\x07".as_slice(), // rejected
+            b"\x1b]7578;open;https://example.com/$(id)\x07".as_slice(), // rejected
+            b"\x1b]7578;open;https://example.com/ok\x07".as_slice(),
+        ] {
+            for &b in seq {
+                aux.feed_byte(b);
+            }
+        }
+        assert_eq!(aux.prompt_seq, 1);
+        assert_eq!(aux.clipboard_seq, 1);
+        assert_eq!(aux.clipboard.as_deref().map(String::as_str), Some("hello"));
+        assert_eq!(aux.open_url_seq, 1);
+        assert_eq!(aux.open_url.as_deref(), Some("https://example.com/ok"));
     }
 }

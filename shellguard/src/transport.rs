@@ -100,4 +100,23 @@ impl ClientLink {
         let _ = poll(&mut fds, ms);
         Ok(())
     }
+
+    pub(crate) fn register_forward(&mut self, scope_id: shellguard_protocol::Id, desc: String) {
+        if let Self::Mux(mux) = self {
+            mux.register_forward(scope_id, desc);
+        }
+    }
+
+    pub(crate) fn unregister_forward(&mut self, scope_id: shellguard_protocol::Id) {
+        if let Self::Mux(mux) = self {
+            mux.unregister_forward(scope_id);
+        }
+    }
+
+    pub(crate) fn take_close_forward(&mut self) -> Option<shellguard_protocol::Id> {
+        match self {
+            Self::Mux(mux) => mux.take_close_request(),
+            Self::Direct(_) => None,
+        }
+    }
 }

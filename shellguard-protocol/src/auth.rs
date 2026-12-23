@@ -380,18 +380,32 @@ impl Authority {
                     && cert.extensions().is_empty(),
                 "expected a dedicated observe certificate"
             );
-        } else if matches!(request, SessionRequest::Forward(_)) {
-            let dedicated = cert.valid_principals() == [format!("shellguard-forward:{user}")]
-                && cert.extensions().is_empty();
-            let permitted = cert.valid_principals().iter().any(|name| name == user)
-                && cert
-                    .extensions()
-                    .get("permit-port-forwarding")
-                    .is_some_and(String::is_empty);
-            ensure!(
-                dedicated || permitted,
-                "certificate does not permit port forwarding"
-            );
+        } else if let SessionRequest::Forward(req) = request {
+            if matches!(req.kind, crate::tunnel::ForwardKind::Agent) {
+                let dedicated = cert.valid_principals() == [format!("shellguard-agent:{user}")]
+                    && cert.extensions().is_empty();
+                let permitted = cert.valid_principals().iter().any(|name| name == user)
+                    && cert
+                        .extensions()
+                        .get("permit-agent-forwarding")
+                        .is_some_and(String::is_empty);
+                ensure!(
+                    dedicated || permitted,
+                    "certificate does not permit SSH agent forwarding"
+                );
+            } else {
+                let dedicated = cert.valid_principals() == [format!("shellguard-forward:{user}")]
+                    && cert.extensions().is_empty();
+                let permitted = cert.valid_principals().iter().any(|name| name == user)
+                    && cert
+                        .extensions()
+                        .get("permit-port-forwarding")
+                        .is_some_and(String::is_empty);
+                ensure!(
+                    dedicated || permitted,
+                    "certificate does not permit port forwarding"
+                );
+            }
         } else {
             ensure!(
                 cert.valid_principals().iter().any(|name| name == user),
@@ -1160,6 +1174,61 @@ mod tests {
                 SessionRequest::New(None)
             )
             .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn agent_forward_requires_dedicated_principal_or_permit_agent_forwarding() -> Result<()> {
+        let ca = authority(3);
+        let req = crate::tunnel::ForwardRequest {
+            kind: crate::tunnel::ForwardKind::Agent,
+            max_streams: 4,
+        };
+
+        // Dedicated shellguard-agent:<user> cert with no extensions passes.
+        let mut dedicated = builder()?;
+        dedicated.valid_principal("shellguard-agent:alice")?;
+        let proof =
+            identity(dedicated)?.sign(&[4; 32], &[5; 32], "alice", SessionRequest::Forward(req))?;
+        assert!(
+            ca.verify_forward(&[4; 32], &[5; 32], "alice", &proof, req)
+                .is_ok()
+        );
+
+        // Account cert with permit-agent-forwarding passes.
+        let mut permitted = builder()?;
+        permitted
+            .valid_principal("alice")?
+            .extension("permit-agent-forwarding", "")?;
+        let proof =
+            identity(permitted)?.sign(&[4; 32], &[5; 32], "alice", SessionRequest::Forward(req))?;
+        assert!(
+            ca.verify_forward(&[4; 32], &[5; 32], "alice", &proof, req)
+                .is_ok()
+        );
+
+        // permit-pty-only and permit-port-forwarding-only certs are rejected.
+        for ext in ["permit-pty", "permit-port-forwarding"] {
+            let mut bad = builder()?;
+            bad.valid_principal("alice")?.extension(ext, "")?;
+            let proof =
+                identity(bad)?.sign(&[4; 32], &[5; 32], "alice", SessionRequest::Forward(req))?;
+            assert!(
+                ca.verify_forward(&[4; 32], &[5; 32], "alice", &proof, req)
+                    .is_err(),
+                "{ext} must not authorize agent forwarding"
+            );
+        }
+
+        // Dedicated forward cert must not authorize agent forwarding.
+        let mut fwd_only = builder()?;
+        fwd_only.valid_principal("shellguard-forward:alice")?;
+        let proof =
+            identity(fwd_only)?.sign(&[4; 32], &[5; 32], "alice", SessionRequest::Forward(req))?;
+        assert!(
+            ca.verify_forward(&[4; 32], &[5; 32], "alice", &proof, req)
+                .is_err()
         );
         Ok(())
     }

@@ -17,19 +17,32 @@ use shellguard_protocol::{
     parse_all, parse_tunnel,
     tunnel::{
         DEFAULT_STREAM_WINDOW, Event, ForwardKind, ForwardRequest, MAX_STREAMS, MAX_TUNNEL_DATA,
-        Message, OpenError,
+        Message, OpenError, SocketPath,
     },
 };
 use std::{
     collections::{BTreeMap, VecDeque},
+    fs,
     io::{ErrorKind, Read, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    net::{
+        IpAddr, Ipv4Addr, Shutdown as NetShutdown, SocketAddr, TcpListener, TcpStream,
+        ToSocketAddrs,
+    },
+    os::unix::net::{UnixListener, UnixStream},
+    path::{Path, PathBuf},
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-/// Parsed forwarding specification (`-L` or `-R`).
+/// Local endpoint dialed by `-R` / `RemoteUnix` / `Agent`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum LocalTarget {
+    Tcp(SocketAddr),
+    Unix(PathBuf),
+}
+
+/// Parsed forwarding specification (`-L`, `-R`, or `-A`).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum ForwardSpec {
     Local {
@@ -40,21 +53,74 @@ pub(crate) enum ForwardSpec {
         bind: SocketAddr,
         local_target: SocketAddr,
     },
+    LocalUnix {
+        bind_tcp: Option<SocketAddr>,
+        bind_unix: Option<PathBuf>,
+        target: SocketPath,
+    },
+    RemoteUnix {
+        bind: SocketPath,
+        local_target: LocalTarget,
+    },
+    Agent {
+        agent_socket: PathBuf,
+    },
 }
 
 impl ForwardSpec {
     pub(crate) fn request(&self) -> ForwardRequest {
-        match *self {
+        match self {
             Self::Local { target, .. } => ForwardRequest {
                 kind: ForwardKind::Local {
-                    target: target.into(),
+                    target: (*target).into(),
                 },
                 max_streams: MAX_STREAMS as u16,
             },
             Self::Remote { bind, .. } => ForwardRequest {
-                kind: ForwardKind::Remote { bind: bind.into() },
+                kind: ForwardKind::Remote {
+                    bind: (*bind).into(),
+                },
                 max_streams: MAX_STREAMS as u16,
             },
+            Self::LocalUnix { target, .. } => ForwardRequest {
+                kind: ForwardKind::LocalUnix { path: *target },
+                max_streams: MAX_STREAMS as u16,
+            },
+            Self::RemoteUnix { bind, .. } => ForwardRequest {
+                kind: ForwardKind::RemoteUnix { path: *bind },
+                max_streams: MAX_STREAMS as u16,
+            },
+            Self::Agent { .. } => ForwardRequest {
+                kind: ForwardKind::Agent,
+                max_streams: MAX_STREAMS as u16,
+            },
+        }
+    }
+
+    pub(crate) fn description(&self) -> String {
+        match self {
+            Self::Local { bind, target } => format!("-L {bind} -> {target}"),
+            Self::Remote { bind, local_target } => format!("-R {bind} -> {local_target}"),
+            Self::LocalUnix {
+                bind_tcp: Some(b),
+                target,
+                ..
+            } => format!("-L {b} -> {target}"),
+            Self::LocalUnix {
+                bind_unix: Some(b),
+                target,
+                ..
+            } => format!("-L {} -> {target}", b.display()),
+            Self::LocalUnix { target, .. } => format!("-L -> {target}"),
+            Self::RemoteUnix {
+                bind,
+                local_target: LocalTarget::Tcp(t),
+            } => format!("-R {bind} -> {t}"),
+            Self::RemoteUnix {
+                bind,
+                local_target: LocalTarget::Unix(p),
+            } => format!("-R {bind} -> {}", p.display()),
+            Self::Agent { .. } => "-A (ssh-agent)".to_owned(),
         }
     }
 }
@@ -102,8 +168,28 @@ fn parse_port(s: &str) -> Result<u16> {
     Ok(p)
 }
 
-/// Parse OpenSSH `-L [bind_addr:]local_port:target_host:target_port`.
+/// Parse OpenSSH `-L [bind_addr:]local_port:target_host:target_port`,
+/// `local_port:/remote.sock`, `/local.sock:target_host:target_port`, or
+/// `/local.sock:/remote.sock`.
 pub(crate) fn parse_local_spec(spec: &str) -> Result<ForwardSpec> {
+    if let Some((left, right)) = spec.split_once(':')
+        && right.starts_with('/')
+    {
+        let target: SocketPath = right.parse().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if left.starts_with('/') || left.starts_with("./") {
+            return Ok(ForwardSpec::LocalUnix {
+                bind_tcp: None,
+                bind_unix: Some(PathBuf::from(left)),
+                target,
+            });
+        }
+        let port = parse_port(left)?;
+        return Ok(ForwardSpec::LocalUnix {
+            bind_tcp: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)),
+            bind_unix: None,
+            target,
+        });
+    }
     let parts = split_forward_parts(spec)?;
     let (bind_ip, lport, thost, tport) = if parts.len() == 4 {
         (
@@ -127,8 +213,20 @@ pub(crate) fn parse_local_spec(spec: &str) -> Result<ForwardSpec> {
     })
 }
 
-/// Parse OpenSSH `-R [bind_addr:]remote_port:local_host:local_port`.
+/// Parse OpenSSH `-R [bind_addr:]remote_port:local_host:local_port`,
+/// `/remote.sock:local_host:local_port`, or `/remote.sock:/local.sock`.
 pub(crate) fn parse_remote_spec(spec: &str) -> Result<ForwardSpec> {
+    if spec.starts_with('/')
+        && let Some((left, right)) = spec.split_once(':')
+    {
+        let bind: SocketPath = left.parse().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let local_target = if right.starts_with('/') || right.starts_with("./") {
+            LocalTarget::Unix(PathBuf::from(right))
+        } else {
+            LocalTarget::Tcp(parse_local_endpoint(right)?)
+        };
+        return Ok(ForwardSpec::RemoteUnix { bind, local_target });
+    }
     let parts = split_forward_parts(spec)?;
     let (bind_ip, rport, lhost, lport) = if parts.len() == 4 {
         (
@@ -162,8 +260,100 @@ pub(crate) fn parse_local_endpoint(local: &str) -> Result<SocketAddr> {
     }
 }
 
+enum StreamSock {
+    Tcp(TcpStream),
+    Unix(UnixStream),
+}
+
+impl StreamSock {
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_nonblocking(nonblocking),
+            Self::Unix(s) => s.set_nonblocking(nonblocking),
+        }
+    }
+
+    fn shutdown_write(&self) {
+        match self {
+            Self::Tcp(s) => {
+                let _ = s.shutdown(NetShutdown::Write);
+            }
+            Self::Unix(s) => {
+                let _ = s.shutdown(NetShutdown::Write);
+            }
+        }
+    }
+}
+
+impl Read for StreamSock {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for StreamSock {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+enum LocalListener {
+    Tcp(TcpListener),
+    Unix(UnixListener, PathBuf),
+}
+
+impl LocalListener {
+    fn accept(&self) -> std::io::Result<StreamSock> {
+        match self {
+            Self::Tcp(l) => l.accept().map(|(s, _)| StreamSock::Tcp(s)),
+            Self::Unix(l, _) => l.accept().map(|(s, _)| StreamSock::Unix(s)),
+        }
+    }
+}
+
+impl Drop for LocalListener {
+    fn drop(&mut self) {
+        if let Self::Unix(_, path) = self {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn bind_local_unix(path: &Path) -> Result<LocalListener> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        use std::os::unix::fs::FileTypeExt;
+        ensure!(
+            meta.file_type().is_socket(),
+            "refusing to replace non-socket at {}",
+            path.display()
+        );
+        let _ = fs::remove_file(path);
+    }
+    let l = UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
+    l.set_nonblocking(true)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(LocalListener::Unix(l, path.to_path_buf()))
+}
+
 struct LocalStream {
-    tcp: TcpStream,
+    sock: StreamSock,
     write_buf: VecDeque<u8>,
     read_fin_sent: bool,
     write_fin_pending: bool,
@@ -171,11 +361,13 @@ struct LocalStream {
 }
 
 impl LocalStream {
-    fn new(tcp: TcpStream) -> Result<Self> {
-        tcp.set_nonblocking(true)?;
-        let _ = tcp.set_nodelay(true);
+    fn new(sock: StreamSock) -> Result<Self> {
+        sock.set_nonblocking(true)?;
+        if let StreamSock::Tcp(ref tcp) = sock {
+            let _ = tcp.set_nodelay(true);
+        }
         Ok(Self {
-            tcp,
+            sock,
             write_buf: VecDeque::new(),
             read_fin_sent: false,
             write_fin_pending: false,
@@ -189,11 +381,11 @@ struct ActiveTunnel {
     approved: Point,
     key: HandoverKey,
     tunnel: ClientTunnel,
-    listener: Option<TcpListener>,
-    local_target: Option<SocketAddr>,
+    listener: Option<LocalListener>,
+    local_target: Option<LocalTarget>,
     streams: BTreeMap<u32, LocalStream>,
-    dial_tx: mpsc::Sender<(u32, std::io::Result<TcpStream>)>,
-    dial_rx: mpsc::Receiver<(u32, std::io::Result<TcpStream>)>,
+    dial_tx: mpsc::Sender<(u32, std::io::Result<StreamSock>)>,
+    dial_rx: mpsc::Receiver<(u32, std::io::Result<StreamSock>)>,
     start: Instant,
     closed: bool,
 }
@@ -251,13 +443,44 @@ impl TunnelSet {
                     l.set_nonblocking(true)?;
                     let bound = l.local_addr()?;
                     eprintln!("sg: forwarding http://{bound} -> {target}");
-                    (Some(l), None)
+                    (Some(LocalListener::Tcp(l)), None)
                 }
                 ForwardSpec::Remote { bind, local_target } => {
                     eprintln!("sg: reverse forwarding {bind} -> {local_target}");
-                    (None, Some(*local_target))
+                    (None, Some(LocalTarget::Tcp(*local_target)))
+                }
+                ForwardSpec::LocalUnix {
+                    bind_tcp: Some(bind),
+                    target,
+                    ..
+                } => {
+                    let l = TcpListener::bind(bind)
+                        .with_context(|| format!("bind local forward {bind}"))?;
+                    l.set_nonblocking(true)?;
+                    let bound = l.local_addr()?;
+                    eprintln!("sg: forwarding http://{bound} -> {target}");
+                    (Some(LocalListener::Tcp(l)), None)
+                }
+                ForwardSpec::LocalUnix {
+                    bind_unix: Some(path),
+                    target,
+                    ..
+                } => {
+                    let l = bind_local_unix(path)?;
+                    eprintln!("sg: forwarding {} -> {target}", path.display());
+                    (Some(l), None)
+                }
+                ForwardSpec::LocalUnix { .. } => bail!("missing local listener for Unix forward"),
+                ForwardSpec::RemoteUnix { bind, local_target } => {
+                    eprintln!("sg: reverse forwarding {bind}");
+                    (None, Some(local_target.clone()))
+                }
+                ForwardSpec::Agent { agent_socket } => {
+                    eprintln!("sg: forwarding ssh-agent from {}", agent_socket.display());
+                    (None, Some(LocalTarget::Unix(agent_socket.clone())))
                 }
             };
+            link.register_forward(session, spec.description());
             let (dial_tx, dial_rx) = mpsc::channel();
             tunnels.push(ActiveTunnel {
                 scope_id: session,
@@ -306,11 +529,19 @@ impl TunnelSet {
                 for ev in events {
                     match ev {
                         Event::OpenRequested { id } => {
-                            if let Some(target) = t.local_target {
+                            if let Some(target) = t.local_target.clone() {
                                 let tx = t.dial_tx.clone();
                                 let _ = thread::Builder::new().spawn(move || {
-                                    let res =
-                                        TcpStream::connect_timeout(&target, Duration::from_secs(5));
+                                    let res = match target {
+                                        LocalTarget::Tcp(addr) => TcpStream::connect_timeout(
+                                            &addr,
+                                            Duration::from_secs(5),
+                                        )
+                                        .map(StreamSock::Tcp),
+                                        LocalTarget::Unix(path) => {
+                                            UnixStream::connect(&path).map(StreamSock::Unix)
+                                        }
+                                    };
                                     let _ = tx.send((id, res));
                                 });
                             } else {
@@ -349,6 +580,11 @@ impl TunnelSet {
 
     /// Drive local TCP I/O, keepalives, handovers, and outbound frames.
     pub(crate) fn step(&mut self, link: &mut ClientLink, shutdown: &Shutdown) -> Result<()> {
+        while let Some(close_id) = link.take_close_forward() {
+            if let Some(t) = self.tunnels.iter_mut().find(|t| t.scope_id == close_id) {
+                t.closed = true;
+            }
+        }
         let local = link.sending_binding();
         let mut i = 0;
         while i < self.tunnels.len() {
@@ -373,7 +609,7 @@ impl TunnelSet {
                     // Finish pending reverse-forward local dials.
                     while let Ok((id, res)) = t.dial_rx.try_recv() {
                         match res {
-                            Ok(tcp) => match LocalStream::new(tcp) {
+                            Ok(sock) => match LocalStream::new(sock) {
                                 Ok(ls) => {
                                     t.streams.insert(id, ls);
                                     t.tunnel.accept_open(id, Ok(()));
@@ -395,16 +631,16 @@ impl TunnelSet {
                     if let Some(ref listener) = t.listener {
                         loop {
                             match listener.accept() {
-                                Ok((tcp, _)) => match t.tunnel.open_stream(elapsed) {
+                                Ok(sock) => match t.tunnel.open_stream(elapsed) {
                                     Ok(id) => {
-                                        if let Ok(ls) = LocalStream::new(tcp) {
+                                        if let Ok(ls) = LocalStream::new(sock) {
                                             t.streams.insert(id, ls);
                                         } else {
                                             t.tunnel.reset_stream(id);
                                         }
                                     }
                                     Err(_) => {
-                                        drop(tcp);
+                                        drop(sock);
                                         break;
                                     }
                                 },
@@ -437,7 +673,7 @@ impl TunnelSet {
                         }
                         while !ls.write_buf.is_empty() {
                             let (head, _) = ls.write_buf.as_slices();
-                            match ls.tcp.write(head) {
+                            match ls.sock.write(head) {
                                 Ok(0) => {
                                     t.tunnel.reset_stream(id);
                                     dead.push(id);
@@ -466,7 +702,7 @@ impl TunnelSet {
                             continue;
                         }
                         if ls.write_fin_pending && ls.write_buf.is_empty() && !ls.write_shut {
-                            let _ = ls.tcp.shutdown(std::net::Shutdown::Write);
+                            ls.sock.shutdown_write();
                             ls.write_shut = true;
                         }
                         if !ls.read_fin_sent && t.tunnel.can_send(id) {
@@ -474,7 +710,7 @@ impl TunnelSet {
                                 if !t.tunnel.can_send(id) {
                                     break;
                                 }
-                                match ls.tcp.read(&mut read_buf) {
+                                match ls.sock.read(&mut read_buf) {
                                     Ok(0) => {
                                         ls.read_fin_sent = true;
                                         t.tunnel.close_send(id);
@@ -542,7 +778,10 @@ impl TunnelSet {
         let mut pending: Vec<(Hash, Scope)> = self
             .tunnels
             .drain(..)
-            .map(|t| (t.approved.binding, t.scope()))
+            .map(|t| {
+                link.unregister_forward(t.scope_id);
+                (t.approved.binding, t.scope())
+            })
             .collect();
         while !pending.is_empty() && start.elapsed() < Duration::from_millis(400) {
             if link.tick().is_err() {

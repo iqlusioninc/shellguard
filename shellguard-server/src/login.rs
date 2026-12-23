@@ -92,6 +92,10 @@ pub enum Admission {
     ObserverWelcome(Id),
     /// Multiplexed TCP port-forwarding attachment identifier and slot (`128..=131`).
     TunnelWelcome(Id, u8),
+    /// Shared PTY viewer attachment identifier and slot (`132..=135`).
+    SharedWelcome(Id, u8),
+    /// Ephemeral PTY control attachment identifier and slot (`136..=139`).
+    ControlWelcome(Id, u8),
     /// Resolve against the live observer grant at delivery, including retries.
     ObserveGap(ObserveGapReceipt),
     /// Resolve against the live reader grant at delivery, including retries.
@@ -166,6 +170,7 @@ enum Role {
     Status(JobRef),
     Observe(JobRef),
     Tunnel,
+    Control,
 }
 
 /// The exact completing packet, retained across deferred verification.
@@ -227,6 +232,8 @@ pub struct Login<B> {
     observer_other: Option<Completion<B>>,
     tunnel_welcome: Option<Completion<B>>,
     tunnel_other: Option<Completion<B>>,
+    control_welcome: Option<Completion<B>>,
+    control_other: Option<Completion<B>>,
     next_check: Duration,
 }
 
@@ -243,6 +250,8 @@ impl<B> Default for Login<B> {
             observer_other: None,
             tunnel_welcome: None,
             tunnel_other: None,
+            control_welcome: None,
+            control_other: None,
             next_check: Duration::ZERO,
         }
     }
@@ -276,6 +285,8 @@ impl<B: Copy + Eq> Login<B> {
             &mut self.observer_other,
             &mut self.tunnel_welcome,
             &mut self.tunnel_other,
+            &mut self.control_welcome,
+            &mut self.control_other,
         ] {
             if slot.as_ref().is_some_and(|c| {
                 !c.live(now)
@@ -284,6 +295,8 @@ impl<B: Copy + Eq> Login<B> {
                         Admission::Welcome(id, _)
                             | Admission::ObserverWelcome(id)
                             | Admission::TunnelWelcome(id, _)
+                            | Admission::SharedWelcome(id, _)
+                            | Admission::ControlWelcome(id, _)
                             if !unconfirmed(id)
                     )
             }) {
@@ -349,6 +362,8 @@ impl<B: Copy + Eq> Login<B> {
             .chain(&self.observer_other)
             .chain(&self.tunnel_welcome)
             .chain(&self.tunnel_other)
+            .chain(&self.control_welcome)
+            .chain(&self.control_other)
             .find(|c| c.decision.exchange.attempt == attempt)
         {
             return (c.decision.exchange == exchange && c.decision.packet == packet && c.live(now))
@@ -367,6 +382,17 @@ impl<B: Copy + Eq> Login<B> {
                 | SessionRequest::Resume(_)
                 | SessionRequest::Jobs(Request::Attach(_)) => valid_size(cols, rows),
                 SessionRequest::Forward(req) => size == (0, 0) && req.valid(),
+                SessionRequest::Control(req) => {
+                    use shellguard_protocol::control::ControlRequest;
+                    let size_ok = match req {
+                        ControlRequest::StartDetached(_) => valid_size(cols, rows),
+                        ControlRequest::Capture { .. }
+                        | ControlRequest::SendInput { .. }
+                        | ControlRequest::Wait { .. }
+                        | ControlRequest::AttachShared { .. } => size == (0, 0),
+                    };
+                    size_ok && req.valid()
+                }
                 _ => size == (0, 0),
             };
             if !valid {
@@ -419,6 +445,7 @@ impl<B: Copy + Eq> Login<B> {
                     SessionRequest::Jobs(Request::Observe(job, _)) => Role::Observe(job),
                     SessionRequest::Exec(_) | SessionRequest::Recover(..) => Role::Job,
                     SessionRequest::Forward(_) => Role::Tunnel,
+                    SessionRequest::Control(_) => Role::Control,
                     _ => Role::Owner,
                 },
             },
@@ -485,6 +512,23 @@ impl<B: Copy + Eq> Login<B> {
                 ),
             ) => reply,
             (Role::Tunnel, _) | (_, Admission::TunnelWelcome(..)) => denied,
+            (Role::Control, Admission::SharedWelcome(..) | Admission::ControlWelcome(..)) => reply,
+            (
+                Role::Control,
+                Admission::Reply(
+                    LoginReply::Control(_)
+                    | LoginReply::Sessions(_)
+                    | LoginReply::Denied
+                    | LoginReply::Full
+                    | LoginReply::Unavailable
+                    | LoginReply::Exists
+                    | LoginReply::Busy,
+                ),
+            ) => reply,
+            (Role::Control, _)
+            | (_, Admission::SharedWelcome(..))
+            | (_, Admission::ControlWelcome(..))
+            | (_, Admission::Reply(LoginReply::Control(_))) => denied,
             (Role::Owner | Role::Job, _) => reply,
         };
 
@@ -517,6 +561,15 @@ impl<B: Copy + Eq> Login<B> {
                 self.tunnel_welcome = Some(receipt)
             }
             Role::Tunnel => self.tunnel_other = Some(receipt),
+            Role::Control
+                if matches!(
+                    reply,
+                    Admission::SharedWelcome(..) | Admission::ControlWelcome(..)
+                ) =>
+            {
+                self.control_welcome = Some(receipt)
+            }
+            Role::Control => self.control_other = Some(receipt),
             Role::Job if matches!(reply, Admission::Welcome(..)) => {
                 self.job_welcome = Some(receipt)
             }

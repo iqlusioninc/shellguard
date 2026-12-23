@@ -116,6 +116,7 @@ pub fn message(
     let marker = match request {
         SessionRequest::Jobs(_) => crate::protocol::JOBS_MAGIC[2],
         SessionRequest::Forward(_) => crate::protocol::TUNNEL_MAGIC[2],
+        SessionRequest::Control(_) => crate::protocol::CONTROL_MAGIC[2],
         _ => crate::protocol::MARKER,
     };
 

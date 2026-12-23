@@ -25,6 +25,10 @@ use anyhow::{Result, ensure};
 use core::time::Duration;
 use shellguard_protocol::{
     Delivery, Hash, Id, LoginReply, Msg, SessionRequest,
+    control::{
+        CONTROL_SLOT_BASE, ControlRequest, MAX_CONTROL_ATTACHMENTS, MAX_SHARED_VIEWERS,
+        SHARED_SLOT_BASE,
+    },
     handover::HandoverKey,
     jobs::{OBSERVE_SLOT, Reply, Request},
     proof,
@@ -110,6 +114,16 @@ impl Login {
             | SessionRequest::Resume(_)
             | SessionRequest::Jobs(Request::Attach(_)) => valid_size(size.0, size.1),
             SessionRequest::Forward(req) => size == (0, 0) && req.valid(),
+            SessionRequest::Control(req) => {
+                let size_ok = match req {
+                    ControlRequest::StartDetached(_) => valid_size(size.0, size.1),
+                    ControlRequest::Capture { .. }
+                    | ControlRequest::SendInput { .. }
+                    | ControlRequest::Wait { .. }
+                    | ControlRequest::AttachShared { .. } => size == (0, 0),
+                };
+                size_ok && req.valid()
+            }
             _ => size == (0, 0),
         };
         ensure!(valid, "invalid login dimensions");
@@ -164,6 +178,8 @@ impl Login {
                 "observer login timed out"
             } else if matches!(self.request, SessionRequest::Forward(_)) {
                 "port forward login timed out"
+            } else if matches!(self.request, SessionRequest::Control(_)) {
+                "control login timed out"
             } else if matches!(self.request, SessionRequest::Jobs(_)) {
                 "job login timed out, use lookup or inspect to check the outcome"
             } else {
@@ -189,6 +205,8 @@ impl Login {
             "WireGuard changed during observer login"
         } else if matches!(self.request, SessionRequest::Forward(_)) {
             "WireGuard changed during port forward login"
+        } else if matches!(self.request, SessionRequest::Control(_)) {
+            "WireGuard changed during control login"
         } else if matches!(self.request, SessionRequest::Jobs(_)) {
             "WireGuard changed during job login, use lookup or inspect to check the outcome"
         } else if self.command() {
@@ -260,6 +278,12 @@ impl Login {
                             | SessionRequest::Exec(_)
                             | SessionRequest::Recover(..)
                             | SessionRequest::Forward(_)
+                            | SessionRequest::Control(
+                                ControlRequest::Capture { .. }
+                                    | ControlRequest::SendInput { .. }
+                                    | ControlRequest::Wait { .. }
+                                    | ControlRequest::AttachShared { .. }
+                            )
                             | SessionRequest::Jobs(
                                 Request::Attach(_) | Request::Recover(..) | Request::Observe(..)
                             )
@@ -271,14 +295,36 @@ impl Login {
                 ensure!(current() == Some(received), self.changed());
                 let is_observe = matches!(self.request, SessionRequest::Jobs(Request::Observe(..)));
                 let is_forward = matches!(self.request, SessionRequest::Forward(_));
+                let is_shared = matches!(
+                    self.request,
+                    SessionRequest::Control(ControlRequest::AttachShared { .. })
+                );
+                let is_control_op = matches!(
+                    self.request,
+                    SessionRequest::Control(
+                        ControlRequest::Capture { .. }
+                            | ControlRequest::SendInput { .. }
+                            | ControlRequest::Wait { .. }
+                    )
+                );
                 let valid_slot = if is_observe {
                     number == OBSERVE_SLOT
                 } else if is_forward {
                     (TUNNEL_SLOT_BASE..TUNNEL_SLOT_BASE + MAX_TUNNELS as u8).contains(&number)
+                } else if is_shared {
+                    (SHARED_SLOT_BASE..SHARED_SLOT_BASE + MAX_SHARED_VIEWERS as u8)
+                        .contains(&number)
+                } else if is_control_op {
+                    (CONTROL_SLOT_BASE..CONTROL_SLOT_BASE + MAX_CONTROL_ATTACHMENTS as u8)
+                        .contains(&number)
                 } else {
                     self.command() == (number == 0)
                         && number != OBSERVE_SLOT
                         && !(TUNNEL_SLOT_BASE..TUNNEL_SLOT_BASE + MAX_TUNNELS as u8)
+                            .contains(&number)
+                        && !(SHARED_SLOT_BASE..SHARED_SLOT_BASE + MAX_SHARED_VIEWERS as u8)
+                            .contains(&number)
+                        && !(CONTROL_SLOT_BASE..CONTROL_SLOT_BASE + MAX_CONTROL_ATTACHMENTS as u8)
                             .contains(&number)
                 };
                 ensure!(valid_slot, "unexpected attachment type");
@@ -321,7 +367,10 @@ impl Login {
                             reply,
                         }));
                     }
-                } else if matches!(reply, LoginReply::Jobs(_)) {
+                } else if matches!(reply, LoginReply::Jobs(_))
+                    || (matches!(reply, LoginReply::Control(_))
+                        && !matches!(self.request, SessionRequest::Control(_)))
+                {
                     return Ok(None);
                 }
                 return Ok(Some(Admission::Reply(reply)));
@@ -651,6 +700,65 @@ mod tests {
             })
         ));
         assert!(receive(START + LOGIN_TIMEOUT, A, A, welcome()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn control_and_shared_welcomes_enforce_disjoint_slots() -> Result<()> {
+        let target: shellguard_protocol::Selector = "work".parse().unwrap();
+        let cases = [
+            (
+                SessionRequest::Control(ControlRequest::AttachShared {
+                    target: Some(target),
+                    read_only: true,
+                }),
+                SHARED_SLOT_BASE,
+                CONTROL_SLOT_BASE,
+            ),
+            (
+                SessionRequest::Control(ControlRequest::Capture {
+                    target,
+                    plain: true,
+                    scrollback: 0,
+                }),
+                CONTROL_SLOT_BASE,
+                SHARED_SLOT_BASE,
+            ),
+        ];
+        for (req, good_slot, bad_slot) in cases {
+            let mut login = Login::new(ID, (0, 0), req, START)?;
+            login.accept(
+                START,
+                A,
+                Msg::Challenge(ID, B),
+                || Some(A),
+                |_, _, _| Ok(vec![1]),
+            )?;
+            for wrong in [0, 1, TUNNEL_SLOT_BASE, OBSERVE_SLOT, bad_slot] {
+                assert!(
+                    login
+                        .accept(
+                            START,
+                            A,
+                            Msg::Welcome(ID, ID, wrong, &A),
+                            || Some(A),
+                            |_, _, _| unreachable!(),
+                        )
+                        .is_err(),
+                    "slot {wrong} must be rejected"
+                );
+            }
+            assert!(matches!(
+                login.accept(
+                    START,
+                    A,
+                    Msg::Welcome(ID, ID, good_slot, &A),
+                    || Some(A),
+                    |_, _, _| unreachable!(),
+                )?,
+                Some(Admission::Attached { number, .. }) if number == good_slot
+            ));
+        }
         Ok(())
     }
 }

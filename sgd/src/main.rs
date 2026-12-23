@@ -124,6 +124,21 @@ struct Cli {
     /// Allow reverse port forwarding (`-R`) to bind any loopback address.
     #[arg(long)]
     allow_loopback_reverse_forward: bool,
+    /// Allow local Unix socket forwarding (`-L`) to this exact absolute path. Repeatable.
+    #[arg(long, value_name = "PATH")]
+    allow_unix_forward: Vec<shellguard_protocol::tunnel::SocketPath>,
+    /// Allow reverse Unix socket forwarding (`-R`) to bind this exact absolute path. Repeatable.
+    #[arg(long, value_name = "PATH")]
+    allow_unix_reverse_forward: Vec<shellguard_protocol::tunnel::SocketPath>,
+    /// Allow gated SSH agent forwarding (`ForwardKind::Agent`) bound to this socket path.
+    #[arg(long, value_name = "PATH")]
+    allow_agent_forward: Option<shellguard_protocol::tunnel::SocketPath>,
+    /// Forward write-only OSC 52 clipboard updates from ordinary PTYs over SGC.
+    #[arg(long)]
+    allow_clipboard: bool,
+    /// Forward validated http(s):// OSC 7578 open-url notifications over SGC.
+    #[arg(long)]
+    allow_open_url: bool,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
     #[arg(long, default_value = "127.0.0.1:51821")]
     listen: SocketAddr,
@@ -168,11 +183,28 @@ impl Cli {
             allow_loopback_local: self.allow_loopback_forward,
             allow_remote: self.allow_reverse_forward.clone(),
             allow_loopback_remote: self.allow_loopback_reverse_forward,
+            allow_local_unix: self.allow_unix_forward.clone(),
+            allow_remote_unix: self.allow_unix_reverse_forward.clone(),
+            allow_agent: self.allow_agent_forward,
         };
         if policy.enabled() {
             ensure!(
                 self.command.is_none() && !self.jobs,
                 "port forwarding flags require an ordinary non-jobs listener"
+            );
+        }
+        Ok(policy)
+    }
+
+    fn aux_policy(&self) -> Result<server::AuxPolicy> {
+        let policy = server::AuxPolicy {
+            allow_clipboard: self.allow_clipboard,
+            allow_open_url: self.allow_open_url,
+        };
+        if policy.allow_clipboard || policy.allow_open_url {
+            ensure!(
+                self.command.is_none() && !self.jobs,
+                "--allow-clipboard and --allow-open-url require an ordinary non-jobs listener"
             );
         }
         Ok(policy)
@@ -406,6 +438,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     cli.validate_resume_allow()?;
     let forward_policy = cli.forward_policy()?;
+    let aux_policy = cli.aux_policy()?;
     let policy = cli.job_policy()?;
     cli.validate_extra_peer()?;
 
@@ -499,7 +532,7 @@ fn main() -> Result<()> {
         }
         None => (
             account()?,
-            server::Sessions::ordinary_with_policy(cli.resume_allow, forward_policy),
+            server::Sessions::ordinary_with_policies(cli.resume_allow, forward_policy, aux_policy),
         ),
         _ => anyhow::bail!("invalid listener mode"),
     };
@@ -606,6 +639,12 @@ fn forward_policy_is_default_deny_and_ordinary_only() {
         "--allow-loopback-reverse-forward",
         "--allow-reverse-forward",
         "127.0.0.1:8080",
+        "--allow-unix-forward",
+        "/tmp/app.sock",
+        "--allow-agent-forward",
+        "/tmp/agent.sock",
+        "--allow-clipboard",
+        "--allow-open-url",
     ])
     .unwrap();
     let policy = enabled.forward_policy().unwrap();
@@ -613,9 +652,15 @@ fn forward_policy_is_default_deny_and_ordinary_only() {
     assert!(policy.allow_loopback_local && policy.allow_loopback_remote);
     assert_eq!(policy.allow_local.len(), 1);
     assert_eq!(policy.allow_remote.len(), 1);
+    assert_eq!(policy.allow_local_unix.len(), 1);
+    assert!(policy.allow_agent.is_some());
+    let aux = enabled.aux_policy().unwrap();
+    assert!(aux.allow_clipboard && aux.allow_open_url);
 
     let jobs_conflict = Cli::try_parse_from(["sgd", "--jobs", "--allow-loopback-forward"]).unwrap();
     assert!(jobs_conflict.forward_policy().is_err());
+    let aux_conflict = Cli::try_parse_from(["sgd", "--jobs", "--allow-clipboard"]).unwrap();
+    assert!(aux_conflict.aux_policy().is_err());
 
     #[cfg(target_os = "linux")]
     {

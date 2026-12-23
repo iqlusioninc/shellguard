@@ -18,6 +18,8 @@
 //! Only one can have a viewer at a time. The [jobs] experiment adds a
 //! separate record of whether a single operation may have been dispatched.
 
+mod control;
+pub(crate) use control::AuxPolicy;
 mod jobs;
 pub(crate) use jobs::{ObserverSlot, ReaderPolicy};
 mod tunnel;
@@ -39,7 +41,6 @@ use shellguard_protocol::{
     display::Screens,
     handover::HandoverKey,
     keys::random,
-    parse,
 };
 use shellguard_server::session::{Decision, Session, select};
 use std::{
@@ -114,6 +115,9 @@ struct Attachment {
     screens: Screens,
     acked_signals: u64,
     next_signals: Instant,
+    acked_clipboard: u64,
+    acked_open_url: u64,
+    next_aux: Instant,
 }
 
 /// Shells are ordered by last login. Only the last entry can be attached.
@@ -133,6 +137,10 @@ pub(crate) struct Sessions {
     tunnels: Vec<tunnel::TunnelAttachment>,
     tunnel_closed: Vec<CloseReceipt>,
     forward_policy: ForwardPolicy,
+    shared_viewers: Vec<control::SharedViewer>,
+    control_ops: Vec<control::ControlOp>,
+    control_closed: Vec<CloseReceipt>,
+    aux_policy: AuxPolicy,
     reaper: Reaper,
     resume_programs: ResumePrograms,
     // Pre-enrollment applies before the first job, including a signed List.
@@ -168,19 +176,25 @@ struct DetachReceipt {
 }
 
 impl Sessions {
-    pub(crate) fn ordinary_with_policy(
+    pub(crate) fn ordinary_with_policies(
         programs: Vec<String>,
         forward_policy: ForwardPolicy,
+        aux_policy: AuxPolicy,
     ) -> Self {
         Self {
             resume_programs: Arc::new(programs.into_iter().collect()),
             forward_policy,
+            aux_policy,
             ..Self::default()
         }
     }
 
     fn empty(&self) -> bool {
-        self.shells.is_empty() && self.job.is_none() && self.tunnels.is_empty()
+        self.shells.is_empty()
+            && self.job.is_none()
+            && self.tunnels.is_empty()
+            && self.shared_viewers.is_empty()
+            && self.control_ops.is_empty()
     }
 
     // An ordinary jobs listener keeps its decision available for lookup.
@@ -211,6 +225,7 @@ impl Sessions {
             out.push(observer);
         }
         out.extend(self.tunnel_handover_states());
+        out.extend(self.control_handover_states());
         out
     }
 
@@ -270,7 +285,10 @@ impl Sessions {
         if self.commit_observer_handover(id, from, epoch, to) {
             return true;
         }
-        self.commit_tunnel_handover(id, from, epoch, to)
+        if self.commit_tunnel_handover(id, from, epoch, to) {
+            return true;
+        }
+        self.commit_control_handover(id, from, epoch, to)
     }
 
     /// End this viewer's access while leaving the job in the inventory.
@@ -335,6 +353,7 @@ impl Sessions {
             self.job_closed = None;
         }
         self.expire_tunnels(now);
+        self.expire_control(now);
     }
 
     #[cfg(test)]
@@ -356,6 +375,7 @@ impl Sessions {
                 .is_some_and(|a| !a.confirmed && a.scope.id == id)
             || self.unconfirmed_observer() == Some(id)
             || self.unconfirmed_tunnel(id)
+            || self.unconfirmed_control(id)
     }
 
     /// Project recency order into stable, one-based slot numbers.
@@ -408,6 +428,12 @@ impl Sessions {
             }
             Admission::TunnelWelcome(id, slot) => {
                 return self.tunnel_welcome_message(binding, attempt, id, slot);
+            }
+            Admission::SharedWelcome(id, slot) => {
+                return self.shared_welcome_message(binding, attempt, id, slot);
+            }
+            Admission::ControlWelcome(id, slot) => {
+                return self.control_welcome_message(binding, attempt, id, slot);
             }
             Admission::Reply(result) => return Some(Msg::Login(attempt, result)),
             Admission::Welcome(id, number) => (id, number),
@@ -498,6 +524,9 @@ impl Sessions {
         ) {
             return self.login_job(grant);
         }
+        if matches!(grant.request, SessionRequest::Control(_)) {
+            return self.login_control(grant);
+        }
 
         let OwnerRequest {
             owner,
@@ -581,6 +610,9 @@ impl Sessions {
             screens: Screens::default(),
             acked_signals: 0,
             next_signals: Instant::now(),
+            acked_clipboard: 0,
+            acked_open_url: 0,
+            next_aux: Instant::now(),
         });
         Ok(Admission::Welcome(id, number))
     }
@@ -641,6 +673,9 @@ impl Sessions {
             screens: Screens::default(),
             acked_signals: 0,
             next_signals: Instant::now(),
+            acked_clipboard: 0,
+            acked_open_url: 0,
+            next_aux: Instant::now(),
         });
         // Slot zero is reserved for commands and cannot select a PTY.
         Ok(Admission::Welcome(id, 0))
@@ -736,6 +771,8 @@ impl Sessions {
             if attached.is_some() {
                 return true;
             }
+            let num = self.shells[i].number;
+            self.notify_wait_exit(num);
             self.discard(i);
         }
         false
@@ -745,6 +782,7 @@ impl Sessions {
         if let Some(active) = self.active.take()
             && let Some(shell) = self.shells.pop()
         {
+            self.notify_wait_exit(shell.number);
             self.retire_operation();
             self.ack_close(link, active, shell.session.accepted())?;
         }
@@ -822,6 +860,9 @@ impl Sessions {
         if let Msg::Tunnel(scope, message) = msg {
             return self.tunnel_receive(link, binding, scope, message);
         }
+        if let Msg::Control(scope, message) = msg {
+            return self.control_receive(link, binding, scope, message);
+        }
         if let Msg::Pipe(scope, message) = msg {
             let Some(active) = self
                 .job_active
@@ -874,6 +915,9 @@ impl Sessions {
 
         // Beyond the generic Unavailable response, only detach and close
         // receipts can answer a former viewer. Both require the old path.
+        if self.shared_receive(link, binding, scope, &msg)? {
+            return Ok(());
+        }
         let Some(active) = self
             .active
             .as_mut()
@@ -1002,12 +1046,15 @@ pub fn serve(
     let mut handshake = Handshake::new(&link);
     let mut moves = Handover::new(&link);
     let mut started = false;
-    let decode = if sessions.jobs.is_some() {
+    fn parse_ordinary_with_tunnel(packet: &[u8]) -> Option<Msg<'_>> {
+        shellguard_protocol::parse_ordinary(packet, true)
+    }
+    let decode: fn(&[u8]) -> Option<Msg<'_>> = if sessions.jobs.is_some() {
         shellguard_protocol::parse_jobs
     } else if sessions.forward_enabled() {
-        shellguard_protocol::parse_tunnel
+        parse_ordinary_with_tunnel
     } else {
-        parse
+        shellguard_protocol::parse_control
     };
     loop {
         // Advance local time before accepting more work. A worker may
@@ -1022,6 +1069,7 @@ pub fn serve(
         sessions.poll_job(&mut link)?;
         sessions.poll_observer(&mut link)?;
         sessions.poll_tunnels(&mut link)?;
+        sessions.poll_control(&mut link)?;
 
         // The verifier can propose a move. Only this thread can commit
         // it. A successful move can retire an outstanding Welcome.
@@ -1038,6 +1086,7 @@ pub fn serve(
             if sessions.closed.is_none()
                 && sessions.job_closed.is_none()
                 && sessions.tunnel_closed.is_empty()
+                && sessions.control_closed.is_empty()
             {
                 return Ok(());
             }
@@ -1135,6 +1184,9 @@ mod tests {
                 screens: Screens::default(),
                 acked_signals: 0,
                 next_signals: Instant::now(),
+                acked_clipboard: 0,
+                acked_open_url: 0,
+                next_aux: Instant::now(),
             }),
             job_active: None,
             detached: None,
@@ -1143,6 +1195,10 @@ mod tests {
             tunnels: Vec::new(),
             tunnel_closed: Vec::new(),
             forward_policy: ForwardPolicy::default(),
+            shared_viewers: Vec::new(),
+            control_ops: Vec::new(),
+            control_closed: Vec::new(),
+            aux_policy: AuxPolicy::default(),
             reaper: Reaper::default(),
             resume_programs: ResumePrograms::default(),
             subject: None,

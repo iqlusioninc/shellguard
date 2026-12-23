@@ -37,6 +37,7 @@
 //! [setup]: https://github.com/iqlusioninc/shellguard#try-it
 
 mod client;
+mod control;
 mod cp;
 mod exec;
 mod forward;
@@ -122,9 +123,33 @@ struct Login {
     /// Forward a remote TCP port to a local target (`[bind_addr:]port:host:hostport`).
     #[arg(short = 'R', long = "remote-forward", value_parser = forward::parse_remote_spec, conflicts_with_all = ["recover", "argv"])]
     remote_forward: Vec<forward::ForwardSpec>,
-    /// Do not open a remote shell or command (useful with -L / -R).
+    /// Do not open a remote shell or command (useful with -L / -R / -A).
     #[arg(short = 'N', long = "no-command", conflicts_with_all = ["session", "resume", "recover", "argv"])]
     no_command: bool,
+    /// Forward the local SSH agent (`$SSH_AUTH_SOCK`). Requires `shellguard-agent:<user>` or `permit-agent-forwarding`.
+    #[arg(short = 'A', long = "forward-agent", conflicts_with_all = ["recover", "argv"])]
+    forward_agent: bool,
+    /// Override the local SSH agent socket path for `-A`.
+    #[arg(long, requires = "forward_agent", value_name = "PATH")]
+    agent_socket: Option<PathBuf>,
+    /// Start a new shell detached without attaching a local terminal.
+    #[arg(short = 'd', long = "detach-start", conflicts_with_all = ["resume", "recover", "argv", "no_command", "shared"])]
+    detach_start: bool,
+    /// Attach as a shared viewer alongside any existing viewer (never displaces).
+    #[arg(short = 'x', long = "shared", conflicts_with_all = ["recover", "argv", "no_command", "detach_start"])]
+    shared: bool,
+    /// With `-x`, disable local keyboard input and window resizes.
+    #[arg(long, requires = "shared")]
+    read_only: bool,
+    /// Opt in to applying validated write-only OSC 52 clipboard updates.
+    #[arg(long)]
+    allow_clipboard: bool,
+    /// Opt in to opening validated http(s):// OSC 7578 URLs locally.
+    #[arg(long)]
+    allow_open_url: bool,
+    /// Override the local URL opener executable (used with `--allow-open-url`).
+    #[arg(long, requires = "allow_open_url", hide = true, value_name = "PATH")]
+    url_opener: Option<PathBuf>,
 }
 
 // Where to send packets, which account to request, and how to sign for it.
@@ -202,20 +227,59 @@ impl Login {
             );
             let mut forwards = self.local_forward;
             forwards.extend(self.remote_forward);
+            if self.forward_agent {
+                forwards.push(forward::ForwardSpec::Agent {
+                    agent_socket: resolve_agent_socket(self.agent_socket)?,
+                });
+            }
+            if self.detach_start {
+                let name = match self.session {
+                    None => None,
+                    Some(Selector::Name(name)) => Some(name),
+                    Some(Selector::Number(_)) => anyhow::bail!(
+                        "numeric slots require -r, choose a nonnumeric name for a new session"
+                    ),
+                };
+                let size = crossterm::terminal::size()
+                    .ok()
+                    .filter(|&(c, r)| shellguard_protocol::valid_size(c, r))
+                    .unwrap_or((80, 24));
+                let (link, user, identity) = self.destination.open_client(dir)?;
+                return control::start_detached(link, &user, identity, name, size);
+            }
             if self.no_command {
-                ensure!(!forwards.is_empty(), "-N requires at least one -L or -R");
+                ensure!(
+                    !forwards.is_empty(),
+                    "-N requires at least one -L, -R, or -A"
+                );
                 let (link, user, identity) = self.destination.open_client(dir)?;
                 return forward::run_forward(link, &user, identity, forwards);
             }
-            let request = match (self.resume, self.session) {
-                (true, selector) => SessionRequest::Resume(selector),
-                (false, None) => SessionRequest::New(None),
-                (false, Some(Selector::Name(name))) => SessionRequest::New(Some(name)),
-                (false, Some(Selector::Number(_))) => anyhow::bail!(
-                    "numeric slots require -r, choose a nonnumeric name for a new session"
-                ),
+            let request = if self.shared {
+                SessionRequest::Control(
+                    shellguard_protocol::control::ControlRequest::AttachShared {
+                        target: self.session,
+                        read_only: self.read_only,
+                    },
+                )
+            } else {
+                match (self.resume, self.session) {
+                    (true, selector) => SessionRequest::Resume(selector),
+                    (false, None) => SessionRequest::New(None),
+                    (false, Some(Selector::Name(name))) => SessionRequest::New(Some(name)),
+                    (false, Some(Selector::Number(_))) => anyhow::bail!(
+                        "numeric slots require -r, choose a nonnumeric name for a new session"
+                    ),
+                }
             };
-            return self.destination.run_with_forwards(dir, request, forwards);
+            let opts = client::ClientOptions {
+                forwards,
+                shared_read_only: self.read_only,
+                allow_clipboard: self.allow_clipboard,
+                allow_open_url: self.allow_open_url,
+                url_opener: self.url_opener,
+            };
+            return self.destination.run_with_options(dir, request, opts);
         };
 
         self.destination.run_pipe(
@@ -278,14 +342,14 @@ impl Destination {
         client::login(link, &user, identity, request)
     }
 
-    fn run_with_forwards(
+    fn run_with_options(
         self,
         dir: &Path,
         request: SessionRequest,
-        forwards: Vec<forward::ForwardSpec>,
+        opts: client::ClientOptions,
     ) -> Result<()> {
         let (link, user, identity) = self.open_client(dir)?;
-        client::login_with_forwards(link, &user, identity, request, forwards)
+        client::login_with_options(link, &user, identity, request, opts)
     }
 
     /// Load the user's SSH signing identity and connect via either a local
@@ -346,6 +410,49 @@ enum Command {
     Forward(ForwardCmd),
     /// Run or stop a local WireGuard transport multiplexer (`AF_UNIX`).
     Mux(MuxCmd),
+    /// Capture a PTY's screen (plain text or validated VT) without attaching.
+    Capture {
+        #[command(flatten)]
+        destination: Destination,
+        /// Target shell name or numeric slot.
+        #[arg(short = 'S', long, value_name = "SELECTOR")]
+        session: Selector,
+        /// Output validated VT repaint instead of stripped plain text.
+        #[arg(long)]
+        vt: bool,
+        /// Include up to N scrollback lines in plain-text capture (0..=500).
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=500))]
+        scrollback: u16,
+    },
+    /// Inject input bytes into a PTY without attaching.
+    Send {
+        #[command(flatten)]
+        destination: Destination,
+        /// Target shell name or numeric slot.
+        #[arg(short = 'S', long, value_name = "SELECTOR")]
+        session: Selector,
+        /// Literal text to send (reads stdin if omitted).
+        text: Option<String>,
+    },
+    /// Wait until a PTY exits, returns to prompt (OSC 133;A), or signals attention.
+    Wait {
+        #[command(flatten)]
+        destination: Destination,
+        /// Target shell name or numeric slot.
+        #[arg(short = 'S', long, value_name = "SELECTOR")]
+        session: Selector,
+        /// Condition to wait for.
+        #[arg(long, value_enum, default_value_t = WaitTarget::Exit)]
+        until: WaitTarget,
+        /// Maximum seconds to wait (1..=86400).
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=86400))]
+        timeout: u32,
+    },
+    /// Emit a validated http(s):// OSC 7578 open-url sequence (usable as `$BROWSER`).
+    OpenUrl {
+        /// Safe `http://` or `https://` URL to ask the client to open.
+        url: String,
+    },
     /// Experimental signed job operations. Requires a jobs-enabled listener.
     Jobs(jobs::Jobs),
     // Keep the first spike's invocation working without advertising a second syntax.
@@ -418,6 +525,75 @@ enum ForwardAction {
         #[arg(long)]
         remote_port: Option<u16>,
     },
+    /// Forward the local SSH agent (`$SSH_AUTH_SOCK`) to the remote host.
+    SshAgent {
+        #[command(flatten)]
+        destination: Destination,
+        /// Override the local SSH agent Unix socket path.
+        #[arg(long, value_name = "PATH")]
+        agent_socket: Option<PathBuf>,
+    },
+    /// List active forwards registered with a running `sg mux` daemon.
+    Ls {
+        /// Override the mux Unix socket path.
+        #[arg(long, env = "SHELLGUARD_MUX", value_name = "PATH")]
+        mux: Option<PathBuf>,
+        /// Output JSON instead of a table.
+        #[arg(long)]
+        json: bool,
+        /// Remote host (used when --mux is omitted).
+        host: Option<String>,
+    },
+    /// Close one registered forward by numeric ID, or `all`.
+    Close {
+        /// Override the mux Unix socket path.
+        #[arg(long, env = "SHELLGUARD_MUX", value_name = "PATH")]
+        mux: Option<PathBuf>,
+        /// Forward ID or `all`.
+        target: String,
+        /// Remote host (used when --mux is omitted).
+        host: Option<String>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum WaitTarget {
+    Exit,
+    Prompt,
+    Attention,
+}
+
+fn resolve_agent_socket(override_path: Option<PathBuf>) -> Result<PathBuf> {
+    let path = match override_path {
+        Some(p) => p,
+        None => PathBuf::from(
+            env::var_os("SSH_AUTH_SOCK").context("SSH_AUTH_SOCK not set; pass --agent-socket")?,
+        ),
+    };
+    let meta = std::fs::symlink_metadata(&path)
+        .with_context(|| format!("stat SSH agent socket {}", path.display()))?;
+    use std::os::unix::fs::FileTypeExt;
+    ensure!(
+        meta.file_type().is_socket(),
+        "{} is not a Unix domain socket",
+        path.display()
+    );
+    Ok(path)
+}
+
+fn resolve_mux_socket(
+    dir: &Path,
+    explicit: Option<PathBuf>,
+    host: Option<String>,
+) -> Result<PathBuf> {
+    match (explicit, host) {
+        (Some(p), _) => Ok(p),
+        (None, Some(h)) => {
+            let addr = resolve(&h, None)?;
+            Ok(mux::default_socket_path(dir, &addr.to_string()))
+        }
+        (None, None) => anyhow::bail!("specify --mux/--socket PATH or HOST"),
+    }
 }
 
 impl ForwardCmd {
@@ -461,6 +637,46 @@ impl ForwardCmd {
                 let (link, user, identity) = destination.open_client(dir)?;
                 forward::run_forward(link, &user, identity, vec![spec])
             }
+            ForwardAction::SshAgent {
+                destination,
+                agent_socket,
+            } => {
+                let spec = forward::ForwardSpec::Agent {
+                    agent_socket: resolve_agent_socket(agent_socket)?,
+                };
+                let (link, user, identity) = destination.open_client(dir)?;
+                forward::run_forward(link, &user, identity, vec![spec])
+            }
+            ForwardAction::Ls { mux, json, host } => {
+                let socket = resolve_mux_socket(dir, mux, host)?;
+                let list = mux::list_forwards(&socket)?;
+                if json {
+                    println!("{}", serde_json::to_string(&list)?);
+                } else if list.is_empty() {
+                    println!("No active forwards");
+                } else {
+                    println!("ID    FORWARD");
+                    for f in list {
+                        println!("{:<4}  {}", f.id, f.description);
+                    }
+                }
+                Ok(())
+            }
+            ForwardAction::Close { mux, target, host } => {
+                let socket = resolve_mux_socket(dir, mux, host)?;
+                let id = if target == "all" {
+                    None
+                } else {
+                    Some(
+                        target
+                            .parse::<u64>()
+                            .context("expected numeric ID or 'all'")?,
+                    )
+                };
+                let closed = mux::close_forward(&socket, id)?;
+                println!("closed {closed}");
+                Ok(())
+            }
         }
     }
 }
@@ -488,6 +704,15 @@ enum MuxAction {
         #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
     },
+    /// Query status of a running mux daemon.
+    Status {
+        /// Output JSON instead of text.
+        #[arg(long)]
+        json: bool,
+        /// Remote ShellGuard host (used when --socket is omitted).
+        #[arg(value_name = "HOST[:PORT]")]
+        host: Option<String>,
+    },
     /// Request a running mux daemon to stop cleanly.
     Stop {
         /// Remote ShellGuard host (used when --socket is omitted).
@@ -512,15 +737,21 @@ impl MuxCmd {
                 eprintln!("sg: mux listening on {} for {addr}", socket_path.display());
                 mux::serve(link, &socket_path)
             }
+            MuxAction::Status { json, host } => {
+                let socket_path = resolve_mux_socket(dir, self.socket, host)?;
+                let info = mux::status(&socket_path)?;
+                if json {
+                    println!("{}", serde_json::to_string(&info)?);
+                } else {
+                    println!(
+                        "pid={} connected={} clients={} forwards={}",
+                        info.pid, info.connected, info.clients, info.forwards
+                    );
+                }
+                Ok(())
+            }
             MuxAction::Stop { host } => {
-                let socket_path = match (self.socket, host) {
-                    (Some(p), _) => p,
-                    (None, Some(h)) => {
-                        let addr = resolve(&h, None)?;
-                        mux::default_socket_path(dir, &addr.to_string())
-                    }
-                    (None, None) => anyhow::bail!("specify --socket PATH or HOST"),
-                };
+                let socket_path = resolve_mux_socket(dir, self.socket, host)?;
                 mux::stop(&socket_path)
             }
         }
@@ -636,6 +867,54 @@ fn main() -> Result<()> {
         Some(Command::Cp(cp)) => cp.run(&dir()?),
         Some(Command::Forward(forward)) => forward.run(&dir()?),
         Some(Command::Mux(mux)) => mux.run(&dir()?),
+        Some(Command::Capture {
+            destination,
+            session,
+            vt,
+            scrollback,
+        }) => {
+            let (link, user, identity) = destination.open_client(&dir()?)?;
+            control::capture(link, &user, identity, session, !vt, scrollback)
+        }
+        Some(Command::Send {
+            destination,
+            session,
+            text,
+        }) => {
+            use std::io::Read as _;
+            let bytes = match text {
+                Some(t) => t.into_bytes(),
+                None => {
+                    let mut buf = Vec::new();
+                    io::stdin()
+                        .take(shellguard_protocol::MAX_INPUT as u64 + 1)
+                        .read_to_end(&mut buf)?;
+                    buf
+                }
+            };
+            let (link, user, identity) = destination.open_client(&dir()?)?;
+            control::send_input(link, &user, identity, session, &bytes)
+        }
+        Some(Command::Wait {
+            destination,
+            session,
+            until,
+            timeout,
+        }) => {
+            use shellguard_protocol::control::{WaitKind, WaitOutcome};
+            let kind = match until {
+                WaitTarget::Exit => WaitKind::Exit,
+                WaitTarget::Prompt => WaitKind::Prompt,
+                WaitTarget::Attention => WaitKind::Attention,
+            };
+            let (link, user, identity) = destination.open_client(&dir()?)?;
+            let outcome = control::wait_session(link, &user, identity, session, kind, timeout)?;
+            if outcome == WaitOutcome::TimedOut {
+                process::exit(124);
+            }
+            Ok(())
+        }
+        Some(Command::OpenUrl { url }) => control::open_url_emit(&url),
         Some(Command::Jobs(jobs)) => jobs.run(&dir()?),
         Some(Command::Init) => keys::init(&dir()?),
         Some(Command::Genkey { output }) => keys::genkey(output.as_deref()),
@@ -722,9 +1001,27 @@ mod tests {
             SessionRequest::Resume(Some("1".parse().unwrap()))
         );
         assert!(request(&["sg", "-S", "1", "host"]).is_err());
-        for flag in ["-x", "-n", "--new"] {
+        for flag in ["-n", "--new"] {
             assert!(Cli::try_parse_from(["sg", flag, "host"]).is_err());
         }
+        assert!(
+            Cli::try_parse_from(["sg", "-x", "host"])
+                .unwrap()
+                .login
+                .shared
+        );
+        assert!(
+            Cli::try_parse_from(["sg", "-x", "--read-only", "host"])
+                .unwrap()
+                .login
+                .read_only
+        );
+        assert!(
+            Cli::try_parse_from(["sg", "-d", "-S", "build", "host"])
+                .unwrap()
+                .login
+                .detach_start
+        );
         assert!(Cli::try_parse_from(["sg", "-r", "-S", "0", "host"]).is_err());
         assert!(Cli::try_parse_from(["sg", "-r"]).is_err());
         assert!(matches!(
@@ -836,5 +1133,24 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["sg", "mux", "start", "host"]).is_ok());
         assert!(Cli::try_parse_from(["sg", "mux", "stop", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "mux", "status", "--json", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "forward", "ls", "--json", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "forward", "close", "all", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "forward", "ssh-agent", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "-A", "-N", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "-d", "-S", "work", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "-x", "--read-only", "-S", "work", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "--read-only", "host"]).is_err());
+        assert!(
+            Cli::try_parse_from(["sg", "capture", "-S", "work", "--scrollback", "50", "host"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["sg", "send", "-S", "work", "host", "ls\n"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["sg", "wait", "-S", "work", "--until", "prompt", "host"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["sg", "open-url", "https://example.com"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "-L", "8080:/run/app.sock", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "-R", "/run/r.sock:127.0.0.1:8080", "host"]).is_ok());
     }
 }

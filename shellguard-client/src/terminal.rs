@@ -143,11 +143,17 @@ impl Terminal {
         }
     }
 
-    fn scope(&self) -> Scope {
+    /// Current authenticated attachment scope (ID and handover epoch).
+    pub fn scope(&self) -> Scope {
         Scope {
             id: self.id,
             epoch: self.approved.epoch,
         }
+    }
+
+    /// Last confirmed transport handshake binding for this attachment.
+    pub fn binding(&self) -> Hash {
+        self.approved.binding
     }
 
     /// Pass the packet's authenticated binding and the current local binding

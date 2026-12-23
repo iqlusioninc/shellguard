@@ -15,7 +15,7 @@ use shellguard_protocol::{
     keys::random,
     tunnel::{
         DEFAULT_STREAM_WINDOW, Event, ForwardKind, ForwardRequest, MAX_TUNNELS, Message,
-        TUNNEL_SLOT_BASE,
+        SocketPath, TUNNEL_SLOT_BASE,
     },
 };
 use shellguard_server::tunnel::ServerTunnel;
@@ -29,13 +29,16 @@ use std::{
 
 const TUNNEL_QUIET: Duration = Duration::from_secs(60);
 
-/// Explicit local server policy for port forwarding. Default denies everything.
+/// Explicit local server policy for port and socket forwarding. Default denies everything.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct ForwardPolicy {
     pub allow_local: Vec<SocketAddr>,
     pub allow_loopback_local: bool,
     pub allow_remote: Vec<SocketAddr>,
     pub allow_loopback_remote: bool,
+    pub allow_local_unix: Vec<SocketPath>,
+    pub allow_remote_unix: Vec<SocketPath>,
+    pub allow_agent: Option<SocketPath>,
 }
 
 impl ForwardPolicy {
@@ -44,6 +47,9 @@ impl ForwardPolicy {
             || self.allow_loopback_remote
             || !self.allow_local.is_empty()
             || !self.allow_remote.is_empty()
+            || !self.allow_local_unix.is_empty()
+            || !self.allow_remote_unix.is_empty()
+            || self.allow_agent.is_some()
     }
 
     pub fn permits(&self, req: ForwardRequest) -> bool {
@@ -61,6 +67,9 @@ impl ForwardPolicy {
                 (self.allow_loopback_remote && addr.ip().is_loopback())
                     || self.allow_remote.contains(&addr)
             }
+            ForwardKind::LocalUnix { path } => self.allow_local_unix.contains(&path),
+            ForwardKind::RemoteUnix { path } => self.allow_remote_unix.contains(&path),
+            ForwardKind::Agent => self.allow_agent.is_some(),
         }
     }
 }
@@ -125,10 +134,16 @@ impl TunnelSlot<'_> {
         else {
             return Ok(Admission::Reply(LoginReply::Full));
         };
+        let agent_bind = if matches!(req.request().kind, ForwardKind::Agent) {
+            self.sessions.forward_policy.allow_agent
+        } else {
+            None
+        };
         let worker = match TunnelWorkerHandle::start(
             &self.sessions.reaper,
             req.request(),
             req.validity(),
+            agent_bind,
         )? {
             Some(worker) => worker,
             None => return Ok(Admission::Reply(LoginReply::Unavailable)),
