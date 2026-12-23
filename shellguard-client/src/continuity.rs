@@ -133,6 +133,12 @@ impl<'a> Handover<'a> {
         })
     }
 
+    /// Next retry or overall timeout, in the same elapsed time as [Self::step].
+    /// Receiving a challenge can advance the retry, so sample this after each step.
+    pub fn deadline(&self) -> Duration {
+        self.next.min(self.start.saturating_add(HANDOVER_TIMEOUT))
+    }
+
     /// Advance after receiving a packet or on a timer. Sample the local
     /// sending binding after receive and check each actual send batch against
     /// the requested binding. Supply fresh random IDs for probes and retries
@@ -298,7 +304,9 @@ mod tests {
             Ok(Delivery::Sent(binding))
         };
         let challenge = Some((B, Msg::MoveChallenge(attempt, NONCE)));
+        assert_eq!(tx.deadline(), start);
         tx.step(start, Some(B), challenge, || unreachable!(), &mut send)?;
+        assert_eq!(tx.deadline(), start + RETRY);
         tx.step(start + RETRY, Some(B), None, || unreachable!(), send)?;
         assert_eq!(proofs.len(), 2);
         assert!(proofs[0] == proofs[1]);
@@ -307,7 +315,7 @@ mod tests {
         let late = Some((B, Msg::Moved(attempt, NONCE, 9)));
         let deadline = start + HANDOVER_TIMEOUT;
         let result = tx.step(
-            deadline - RETRY,
+            deadline - RETRY / 2,
             Some(C),
             late,
             || Ok([9; 16]),
@@ -318,6 +326,7 @@ mod tests {
             },
         )?;
         assert!(result.is_none());
+        assert_eq!(tx.deadline(), deadline);
         assert!(
             tx.step(
                 deadline,

@@ -28,6 +28,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
+      - name: Keep private TCP services out of default builds
+        run: |
+          cargo tree --locked --edges normal,features --prefix none > "$RUNNER_TEMP/default-tree"
+          if grep -E '^(mio v|smoltcp v|shellguard-network v|shellguard-protocol feature "network")' "$RUNNER_TEMP/default-tree"; then
+            exit 1
+          fi
+          cargo build --locked
+          for bin in sg sgd; do
+            target/debug/"$bin" --help > "$RUNNER_TEMP/$bin-help"
+            if grep -E '^[[:space:]]+network[[:space:]]' "$RUNNER_TEMP/$bin-help"; then
+              exit 1
+            fi
+          done
       - run: cargo check --workspace --all-features --all-targets --locked
       - run: cargo doc --workspace --all-features --no-deps --locked
       # Build the archives together before the new libraries are on crates.io.

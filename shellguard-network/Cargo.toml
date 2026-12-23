@@ -1,0 +1,29 @@
+[package]
+name = "shellguard-network"
+version = "0.1.0-pre"
+edition.workspace = true
+rust-version.workspace = true
+description = "Experimental Unix adapter for a single ShellGuard private TCP service"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/iqlusioninc/shellguard"
+
+[dependencies]
+anyhow = { workspace = true, features = ["std"] }
+clap.workspace = true
+mio = { version = "1", default-features = false, features = ["os-poll", "net"] }
+nix = { workspace = true, features = ["fs"] }
+rustix = { workspace = true, features = ["fs", "net", "thread"] }
+shellguard-client.workspace = true
+shellguard-server.workspace = true
+shellguard-protocol = { workspace = true, features = ["std", "network"] }
+signal-hook.workspace = true
+smoltcp = { version = "0.13.1", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+ssh-key.workspace = true
+shellguard-protocol = { workspace = true, features = ["test-driver"] }
+tempfile.workspace = true
+
+[lints]
+workspace = true

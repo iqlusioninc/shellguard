@@ -2,6 +2,10 @@
 
 [Reading guide](README.md) / [Transport](PROTOCOL.md#transport) / [Authority](AUTHORITY.md) / [Privilege separation](PRIVSEP.md)
 
+The [experimental network commands](NETWORK.md) implement fixed forwards
+and one-file publication in a dedicated pair of processes. The shared
+interactive listener and tailnet proxy below remain proposals.
+
 **Design proposal.** Start with fixed TCP forwards in both directions.
 Use dynamic forwarding to test the design. The commands below illustrate
 proposed behavior. This document assigns no wire values and makes no change
@@ -257,6 +261,15 @@ account worker. A forwarding grant must confer no job or PTY authority.
   generation cannot distinguish two identical packets on the wire.
   Retire the service address and port for the life of that binding.
   Never reassign them while old packets could select a new service.
+
+### Future packet filters
+
+An optional cBPF or eBPF filter could drop additional packets after
+ShellGuard authorizes the service and admits the packet. A filter could
+never grant access, change the destination, or extend a lease. Before
+adding any virtual machine, bound its work and memory per packet and
+review memory safety, who may install programs, and which host operations
+the programs can reach.
 
 ## What to demonstrate first
 

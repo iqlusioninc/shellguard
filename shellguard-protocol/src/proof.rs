@@ -66,6 +66,12 @@ use ssh_encoding::Encode;
 /// application label even when the same key also signs files or commits.
 pub const NAMESPACE: &str = "shellguard-auth@iqlusion.io";
 
+// Shared by the login verifier and the no_std permission model.
+#[cfg(any(feature = "std", feature = "network"))]
+pub(crate) fn permits_shell(account: bool, pty: bool) -> bool {
+    account && pty
+}
+
 // V0.1 fixes the single-packet cutoff at 1,050 bytes. At the cutoff
 // the marker, tag, attempt ID, and postcard byte count add 3 + 1 + 16 + 2
 // bytes. The 1,072-byte result fits the 1,100-byte application budget.

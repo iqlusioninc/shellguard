@@ -19,6 +19,30 @@ isolation changes remain proposals.
 | How can I find out whether a request ran without starting it again? | [Jobs, authority, and recovery (draft)](JOBS.md) |
 | Which guarantees still need tests? | [Verification priorities](#verification-priorities) |
 
+## Dedicated service mode
+
+The opt-in [network commands](NETWORK.md) run in dedicated processes.
+The client authenticates the server by its pinned WireGuard key. The
+server checks the client's SSH user certificate and proof of possession
+against its own CA pin, expected principal, and chosen operation. The same
+SSH key can sign a login or a service request. Each request needs its own
+authorization. A certificate for `shellguard-network:alice` alone cannot
+authorize a login as `alice`.
+
+The server operator must select the exact forward or file operation.
+The certificate's forwarding extension alone never selects a destination.
+A local path stays with the process that chose it. Each process runs as
+its existing UID. The requested principal cannot select a privileged
+worker or authorize a shell. A loopback listener shares its grant with
+local processes that can connect to it. Use a separate test account and
+authenticate the backend independently.
+
+An established service can [move its existing TCP stack](NETWORK.md#roaming-and-rekey)
+after each side proves continuity on the successor handshake. The original
+operation, certificate validity interval, local lease, and connection
+budget still apply. The V0.1 login and handover rules below describe
+ordinary endpoints.
+
 ## Security goal and deployment
 
 **Controlling the network and possessing the paired device credential

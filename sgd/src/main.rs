@@ -160,6 +160,9 @@ impl Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Approve one certified network service without shell or job access.
+    #[cfg(feature = "network")]
+    Network(shellguard_network::Service),
     /// Create local WireGuard keys, print the public key, and exit.
     Init,
     /// Run a privilege-separated listener for one shell or command.
@@ -398,6 +401,17 @@ fn main() -> Result<()> {
     let dir = config_dir(cli.config_dir)?;
     if matches!(cli.command, Some(Command::Init)) {
         return keys::init(&dir);
+    }
+
+    #[cfg(feature = "network")]
+    if let Some(Command::Network(service)) = cli.command {
+        ensure!(!cli.jobs, "network cannot run jobs");
+        #[cfg(target_os = "linux")]
+        ensure!(cli.no_new_privs, "network requires no_new_privs");
+        let pin = cli
+            .user_ca
+            .context("network requires an explicit --user-ca")?;
+        return service.listen(&dir, cli.listen, &pin, protocol);
     }
 
     // Freeze the mapping from the certified principal to a local account.
@@ -670,7 +684,15 @@ mod tests {
             .filter(|command| !command.is_hide_set())
             .map(|command| command.get_name())
             .collect::<Vec<_>>();
-        assert_eq!(visible, ["init", "privsep"]);
+        assert_eq!(
+            visible,
+            [
+                #[cfg(feature = "network")]
+                "network",
+                "init",
+                "privsep"
+            ]
+        );
         assert!(Cli::try_parse_from(["sgd"]).unwrap().command.is_none());
         assert!(Cli::try_parse_from(["sgd", "privsep"]).is_err());
         let subject = shellguard_protocol::auth::Owner::Sha256([1; 32]).to_string();

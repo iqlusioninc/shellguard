@@ -18,13 +18,15 @@
 
 ## Workspace
 
-- Keep the Unix adapters in `shellguard` (binary `sg`) and `sgd` (binary
-  `sgd`). Only the daemon creates login PTYs. Keep the endpoint state
+- Keep the Unix login adapters in `shellguard` (binary `sg`) and `sgd`
+  (binary `sgd`). Only the daemon creates login PTYs. Share the optional
+  Unix service adapter in `shellguard-network`. Keep the endpoint state
   machines in `shellguard-client` and `shellguard-server`, and sanstun and
   common wire types in `shellguard-protocol`.
-- Keep all three libraries usable with `no_std` and `alloc`. Accept time,
-  entropy, and I/O from the host. Test both the pipes-only build and the
-  `terminal` feature on a bare-metal target without the Unix binaries.
+- Keep the protocol and both endpoint libraries usable with `no_std` and
+  `alloc`. Accept time, entropy, and I/O from the host. Test the pipes-only
+  build and the `terminal` feature on a bare-metal target without the Unix
+  binaries.
 - Read [PROTOCOL.md](docs/PROTOCOL.md) before changing the wire format or session
   state machines. Update the specification and its test vectors alongside
   changes to encodings, authentication, delivery, or recovery.
@@ -56,6 +58,10 @@
   control, retransmission, and half-close. Keep service authorization,
   expiry, and revocation in ShellGuard. Addresses and ports select a
   service. They never grant access to it.
+- Drive the Unix network adapter from descriptor readiness and the earliest
+  protocol or policy deadline. Wake the selector on cancellation. Preserve
+  readiness across backpressure and handover, and reschedule unfinished
+  work after each bounded turn. Avoid fixed sleep intervals in the I/O loop.
 - Start with `-L` and `-R` by exchanging which end listens and which
   connects. Use `-D` as the design test. Adding a SOCKS service should
   require no changes to packet delivery. A single file needs one TCP
@@ -63,6 +69,47 @@
 - See [Forwarding](docs/FORWARDING.md) for the proposal. Preserve ordinary
   V0.1 wire behavior and the existing terminal, pipe, and job recovery
   semantics.
+
+## Authenticate the user and authorize each operation
+
+- On a fresh network connection the client authenticates the server solely
+  through the pinned WireGuard responder key. The server checks the client's
+  signed request and certificate against its user CA pin and local policy.
+  Reuse the existing SSH identity and CA verifier. Leave connection state,
+  flow control, and retransmission to TCP.
+- Extend the existing [object-capability design](docs/AUTHORITY.md#network-service-admission)
+  with a verifier for each operation. Avoid a general authorization framework.
+  Return typed evidence binding the operation, account, certificate, fresh
+  challenge, attachment IDs, and actual handshake. Verifying the same proof
+  twice can produce two evidence values. Neither can perform I/O.
+- Only the adapter that owns the live connection may turn that evidence
+  into a local capability. Check the binding and deadline, then narrow the
+  approved operation to this host's role. Keep the connection, local action,
+  and any local path together. Consume the capability at dispatch without
+  accepting replacement arguments. Test that callers cannot construct,
+  redirect, clone, or reuse it.
+- Preserve independent checks for shell access, jobs, forwarding, upload,
+  and download. A service-only certificate must work without a PTY and
+  must confer no shell, command, or job authority. Test both directions
+  of separation. Never infer permission to transfer files from forwarding.
+- For service-only credentials, issue exactly one principal such as
+  `shellguard-network:alice` and only the required extensions. Reserve
+  scoped principals across all login services that trust the CA. OpenSSH
+  can run commands without a PTY. See [deployment guidance](docs/NETWORK.md#service-only-certificates).
+- Require explicit server approval of the direction and numeric endpoints
+  even with `permit-port-forwarding`. OpenSSH commonly issues this extension
+  by default. Require local consent on the client for reverse forwards.
+  Each operator selects local file paths. A peer cannot choose a path.
+- Keep any future [packet filter](docs/FORWARDING.md#future-packet-filters)
+  subordinate to the service grant. A filter may drop admitted packets.
+  It cannot authorize a destination or extend the grant.
+- On rekey, use the existing `HandoverKey`, client continuity prover, and
+  server handover verifier. Pause service effects until both directions
+  confirm the current sending binding. Carry the original operation, socket
+  state, dial history, certificate validity, lease, and revocation state
+  through the pause. A handover never renews authority.
+- Keep network services opt-in at build time and invocation time. Verify
+  default builds and feature-enabled builds independently.
 
 ## Security boundaries
 

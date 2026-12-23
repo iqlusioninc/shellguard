@@ -1,0 +1,7 @@
+; An approved service still needs an observed WireGuard binding, no
+; revocation, time left on the original lease and both halves of the same
+; binding. IDs 0 and 1 are approved. IDs 2 and 3 are observed.
+; Flags are binding present and revoked. Words are elapsed and lease in ms.
+(and (and flag:0 (not flag:1))
+  (and (lt word:0 word:1)
+    (and (eq.id id:0 id:2) (eq.id id:1 id:3))))

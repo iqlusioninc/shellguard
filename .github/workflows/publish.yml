@@ -5,6 +5,7 @@ on:
     tags:
       - 'shellguard-protocol/v*'
       - 'shellguard-client/v*'
+      - 'shellguard-network/v*'
       - 'shellguard-server/v*'
       - 'shellguard/v*'
       - 'sgd/v*'

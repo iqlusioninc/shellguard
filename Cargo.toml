@@ -3,6 +3,17 @@ resolver = "3"
 members = [
     "shellguard",
     "shellguard-client",
+    "shellguard-network",
+    "shellguard-protocol",
+    "shellguard-server",
+    "sgd",
+]
+
+# Select the experimental adapter through a binary's network feature.
+# An explicit --workspace still includes it for CI and packaging.
+default-members = [
+    "shellguard",
+    "shellguard-client",
     "shellguard-protocol",
     "shellguard-server",
     "sgd",
@@ -13,6 +24,7 @@ edition = "2024"
 rust-version = "1.91"
 
 [workspace.dependencies]
+shellguard-network = { version = "0.1.0-pre", path = "shellguard-network" }
 shellguard-client = { version = "0.1.0-pre", path = "shellguard-client", default-features = false }
 shellguard-protocol = { version = "0.1.0-pre", path = "shellguard-protocol", default-features = false }
 shellguard-server = { version = "0.1.0-pre", path = "shellguard-server", default-features = false }

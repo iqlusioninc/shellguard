@@ -11,6 +11,8 @@ pub mod handover;
 pub mod jobs;
 #[cfg(feature = "std")]
 pub mod keys;
+#[cfg(feature = "network")]
+pub mod network;
 pub mod pipe;
 pub mod proof;
 mod protocol;
@@ -21,6 +23,8 @@ pub mod workflow;
 
 pub use protocol::*;
 pub use session::*;
+#[cfg(feature = "network")]
+pub use transport::IP_MTU;
 #[cfg(feature = "std")]
 pub use transport::Link;
 #[cfg(feature = "test-driver")]

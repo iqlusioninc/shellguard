@@ -1,0 +1,8 @@
+; Flags 0 and 1 report an account match and a dedicated network match.
+; Flags 2 through 5 report empty PTY, forwarding, upload, and download extensions.
+; Flags 6 through 9 select exactly one of shell, forward, upload, and download.
+(or
+  (and flag:6 (and flag:0 flag:2))
+  (and (or flag:0 flag:1)
+    (or (and flag:7 flag:3)
+        (or (and flag:8 flag:4) (and flag:9 flag:5)))))

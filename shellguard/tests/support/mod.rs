@@ -23,6 +23,8 @@ pub fn server() -> &'static Path {
         cargo.args(["build", "--locked", "-p", "sgd", "--bin", "sgd"]);
         #[cfg(feature = "ml-kem")]
         cargo.args(["--features", "ml-kem"]);
+        #[cfg(feature = "network")]
+        cargo.args(["--features", "network"]);
         cargo.arg("--target-dir").arg(profile.parent().unwrap());
         if profile.ends_with("release") {
             cargo.arg("--release");

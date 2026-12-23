@@ -7,6 +7,7 @@ on:
       - 'shellguard/**'
       - 'shellguard-client/**'
       - 'shellguard-server/**'
+      - 'shellguard-network/**'
       - 'shellguard-protocol/**'
       - 'sgd/**'
       - 'Cargo.toml'
@@ -19,6 +20,7 @@ on:
       - 'shellguard/**'
       - 'shellguard-client/**'
       - 'shellguard-server/**'
+      - 'shellguard-network/**'
       - 'shellguard-protocol/**'
       - 'sgd/**'
       - 'Cargo.toml'
@@ -53,7 +55,8 @@ jobs:
         run: |
           test "$(id -u)" -ne 0
           command -v ssh-keygen
-      - run: cargo build --locked --release -p sgd --bin sgd --features ml-kem
+      - run: cargo build --locked --release -p sgd --bin sgd --all-features
+      - run: cargo test -p shellguard-network --all-features --locked --release
       - run: cargo test -p shellguard --all-features --locked --release
         env:
           SHELLGUARD_TEST_SGD: ${{ github.workspace }}/target/release/sgd
