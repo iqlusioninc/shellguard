@@ -31,6 +31,48 @@ access. Give the request an identity before either exists.**
 A job can run with zero attachments. An authorized caller can ask what
 happened without acquiring one.
 
+## Author a workflow plan locally
+
+The [plan codec](../shellguard-protocol/src/workflow.rs) preserves the
+order of commands and the exact boundaries of their arguments. For
+example, this plan places a fast check ahead of the test suite.
+
+```json
+{
+  "name": "CI",
+  "steps": [
+    { "name": "Check", "argv": ["/usr/bin/cargo", "check", "--locked"] },
+    { "name": "Test", "argv": ["/usr/bin/cargo", "test", "--locked"] }
+  ]
+}
+```
+
+Parse JSON with `serde_json::from_str::<Plan>`. Unknown fields fail at
+either level. Then call `Plan::to_bytes` to validate all steps and encode
+the plan with SSH strings. `Plan::from_bytes` checks the entire record on
+read. Give each of up to 16 steps a unique name and an absolute program
+path. The encoded plan must fit in 20 KiB.
+
+This is a local library format. Neither `sg` nor `sgd` accepts a plan for
+execution. The [round-trip test](../shellguard/tests/workflow.rs) exercises
+the format without launching either command.
+
+### Reporting completion
+
+The [client history](../shellguard-client/src/workflow.rs) receives
+observations from a trusted caller. For a remote command, the caller
+must authenticate the owner reply and match the job, run, step and attempt.
+An observation cannot authorize dispatch. A terminal hint or a reader's
+`Complete` summary cannot establish success.
+
+Only exit zero with both final lengths and uninterrupted collection can
+advance the counter. Recovery may still have unread bytes. Retain a local
+interruption separately from an observed process exit. A launch refusal
+has no child pipes. Treat it as final and distinct from exit code 127.
+Freeze the two output ends with the result and allow late recovery within
+them. The [policy check](../shellguard-client/tests/shikaku/README.md)
+describes the verified decision and its prerequisites.
+
 ## What belongs in the core?
 
 This is an alternative to [the architecture and protocol RFCs in #14][rfc].

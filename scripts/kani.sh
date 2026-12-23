@@ -49,6 +49,10 @@ verify libraries '{
 }' cargo kani --lib --no-default-features \
     -p shellguard-protocol -p shellguard-server -Z stubbing
 
+verify workflow '{
+    "workflow::proofs::success_matches_shikaku": 6
+}' cargo kani --lib --no-default-features -p shellguard-client --harness success_matches_shikaku
+
 verify resume '{
     "signals::resume::proofs::shikaku_matches_resume_transition": 5
 }' cargo kani --lib --no-default-features --features terminal \
