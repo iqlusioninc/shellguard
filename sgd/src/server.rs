@@ -19,7 +19,7 @@
 //! separate record of whether a single operation may have been dispatched.
 
 mod jobs;
-pub(crate) use jobs::ReaderPolicy;
+pub(crate) use jobs::{ObserverSlot, ReaderPolicy};
 
 use crate::{
     exec::Job,
@@ -178,14 +178,25 @@ impl Sessions {
         started && self.empty() && (self.jobs.is_none() || self.reaper.spent())
     }
 
+    fn handover_states(&self) -> Vec<Active<'_>> {
+        let mut out = Vec::with_capacity(2);
+        if let Some(active) = self.active.as_ref().filter(|a| a.validity.live()) {
+            out.push(Active {
+                id: active.scope.id,
+                binding: active.binding,
+                epoch: active.scope.epoch,
+                key: &active.key,
+            });
+        }
+        if let Some(observer) = self.observer_handover_state() {
+            out.push(observer);
+        }
+        out
+    }
+
+    #[cfg(test)]
     fn handover_state(&self) -> Option<Active<'_>> {
-        let active = self.active.as_ref().filter(|a| a.validity.live())?;
-        Some(Active {
-            id: active.scope.id,
-            binding: active.binding,
-            epoch: active.scope.epoch,
-            key: &active.key,
-        })
+        self.handover_states().into_iter().next()
     }
 
     /// Apply a verified handover only if the predecessor is still live.
@@ -201,8 +212,11 @@ impl Sessions {
         epoch: u64,
         to: ReplyPath,
     ) -> bool {
+        if self.active.as_ref().is_some_and(|a| a.scope.id != id) {
+            return self.commit_observer_handover(id, from, epoch, to);
+        }
         let Some(active) = self.active.as_mut() else {
-            return false;
+            return self.commit_observer_handover(id, from, epoch, to);
         };
         let Some(next) = epoch.checked_add(1) else {
             return false;
@@ -270,11 +284,19 @@ impl Sessions {
         }
     }
 
+    #[cfg(test)]
     fn unconfirmed(&self) -> Option<Id> {
         self.active
             .as_ref()
             .filter(|a| !a.confirmed)
             .map(|a| a.scope.id)
+    }
+
+    fn is_unconfirmed(&self, id: Id) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| !a.confirmed && a.scope.id == id)
+            || self.unconfirmed_observer() == Some(id)
     }
 
     /// Project recency order into stable, one-based slot numbers.
@@ -319,6 +341,12 @@ impl Sessions {
         let (id, number) = match reply {
             Admission::Status(receipt) => {
                 return Some(Msg::Login(attempt, self.status_reply(receipt)));
+            }
+            Admission::ObserveGap(receipt) => {
+                return Some(Msg::Login(attempt, self.observe_gap_reply(receipt)));
+            }
+            Admission::ObserverWelcome(id) => {
+                return self.observer_welcome_message(binding, attempt, id);
             }
             Admission::Reply(result) => return Some(Msg::Login(attempt, result)),
             Admission::Welcome(id, number) => (id, number),
@@ -684,6 +712,9 @@ impl Sessions {
     /// binding before mutating a job, even if the message is a duplicate.
     fn receive(&mut self, link: &mut ServerLink, binding: ReplyPath, msg: Msg<'_>) -> Result<()> {
         self.expire(SystemTime::now());
+        if let Msg::Observe(scope, message) = msg {
+            return self.observe_receive(link, binding, scope, message);
+        }
         let scope = match msg {
             Msg::Detach(scope)
                 if self.detached.as_ref().is_some_and(|d| {
@@ -855,8 +886,8 @@ pub fn serve(
     user: &str,
     mut sessions: Sessions,
 ) -> Result<()> {
-    let mut handshake = Handshake::default();
-    let mut moves = Handover::default();
+    let mut handshake = Handshake::new(&link);
+    let mut moves = Handover::new(&link);
     let mut started = false;
     let decode = if sessions.jobs.is_some() {
         shellguard_protocol::parse_jobs
@@ -874,6 +905,7 @@ pub fn serve(
             sessions.finish(&mut link)?;
         }
         sessions.poll_job(&mut link)?;
+        sessions.poll_observer(&mut link)?;
 
         // The verifier can propose a move. Only this thread can commit
         // it. A successful move can retire an outstanding Welcome.
@@ -882,7 +914,7 @@ pub fn serve(
         {
             moves.confirm(&mut link, mv)?;
         }
-        handshake.expire(sessions.unconfirmed());
+        handshake.expire(|id| sessions.is_unconfirmed(id));
 
         // Once the last job closes, service final ACK retries for the
         // remaining receipt lifetime. Never commit another grant while draining.
@@ -914,7 +946,8 @@ pub fn serve(
                     binding.send(&mut link, Msg::Pong(id))?;
                 }
                 Msg::MoveHello(..) | Msg::MovePart(..) => {
-                    moves.receive(&mut link, binding, msg, sessions.handover_state())?;
+                    let states = sessions.handover_states();
+                    moves.receive(&mut link, binding, msg, &states)?;
                 }
                 Msg::Hello(..) | Msg::Proof(..) | Msg::ProofPart(..) => {
                     if sessions.draining(started) {
@@ -922,7 +955,7 @@ pub fn serve(
                     }
                     // Recheck after an earlier packet in this same batch
                     // acknowledged, detached, or closed the attachment.
-                    handshake.expire(sessions.unconfirmed());
+                    handshake.expire(|id| sessions.is_unconfirmed(id));
                     handshake.receive(
                         &mut link,
                         &authority,

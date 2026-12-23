@@ -30,6 +30,7 @@
 //!
 //! [spec]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#uncertain-handover
 
+use crate::VERIFY_INTERVAL;
 use alloc::vec::Vec;
 use anyhow::Result;
 use core::time::Duration;
@@ -39,7 +40,6 @@ use shellguard_protocol::{
 };
 
 const WINDOW: Duration = Duration::from_secs(30);
-const INTERVAL: Duration = Duration::from_millis(100);
 
 /// The current attachment with a live grant. The host retains its key.
 #[derive(Clone, Copy)]
@@ -95,6 +95,11 @@ pub struct Proof<B>(Commit<B>);
 pub struct Verified<B>(Commit<B>);
 
 impl<B: Copy> Proof<B> {
+    /// Attachment ID named in the unverified claim header.
+    pub fn id(&self) -> Id {
+        self.0.id
+    }
+
     /// Map local paths to their authenticated handshake hashes.
     /// These are the bindings captured when the proof arrived. Looking up
     /// the latest handshake here could select a different transport.
@@ -127,12 +132,13 @@ pub enum Action<B> {
     Verify(Proof<B>),
 }
 
-/// One outstanding challenge, one in-flight proof, and the most recent
-/// committed move. A newer offer can arrive during verification.
+/// One outstanding challenge, one in-flight proof, and up to two recent
+/// committed moves (one per concurrent attachment). A newer offer can arrive
+/// during verification.
 pub struct Handover<B> {
     pending: Option<Offer<B>>,
     verifying: Option<Offer<B>>,
-    last: Option<(Duration, Commit<B>)>,
+    last: [Option<(Duration, Commit<B>)>; 2],
     next_check: Duration,
 }
 
@@ -141,7 +147,7 @@ impl<B> Default for Handover<B> {
         Self {
             pending: None,
             verifying: None,
-            last: None,
+            last: [None, None],
             next_check: Duration::ZERO,
         }
     }
@@ -157,12 +163,13 @@ impl<B: Copy + Eq> Handover<B> {
         {
             self.pending = None;
         }
-        if self
-            .last
-            .as_ref()
-            .is_some_and(|(at, _)| now.saturating_sub(*at) >= WINDOW)
-        {
-            self.last = None;
+        for slot in &mut self.last {
+            if slot
+                .as_ref()
+                .is_some_and(|(at, _)| now.saturating_sub(*at) >= WINDOW)
+            {
+                *slot = None;
+            }
         }
     }
 
@@ -207,18 +214,48 @@ impl<B: Copy + Eq> Handover<B> {
         msg: Msg<'_>,
         active: Active<B>,
     ) -> Option<Action<B>> {
+        self.proof_any(now, target, msg, &[active])
+    }
+
+    /// Process a MovePart against one or more live attachments (e.g. owner
+    /// and observer), matching by the claim's attachment ID. The caller still
+    /// verifies the MAC with that exact attachment's key before committing.
+    pub fn proof_any(
+        &mut self,
+        now: Duration,
+        target: B,
+        msg: Msg<'_>,
+        active: &[Active<B>],
+    ) -> Option<Action<B>> {
+        self.proof_with_capacity(now, target, msg, active, true)
+    }
+
+    /// Like [Self::proof_any], sharing a verifier with other peers. At capacity,
+    /// keep the offer intact and still permit retries of a lost ACK.
+    pub fn proof_with_capacity(
+        &mut self,
+        now: Duration,
+        target: B,
+        msg: Msg<'_>,
+        active: &[Active<B>],
+        available: bool,
+    ) -> Option<Action<B>> {
         self.expire(now);
         let Msg::MovePart(attempt, total, index, bytes) = msg else {
             return None;
         };
         let proof = accept(total, index, bytes)?;
-
+        let (id, _) = proof.split_first_chunk::<16>()?;
+        let active = active.iter().copied().find(|a| &a.id == id)?;
         if active.binding == target {
             // Only the exact proof on the still-live successor can recover
             // a lost ACK. Repeating the move would advance the epoch twice.
-            let (_, last) = self.last.as_ref()?;
-            if last.id == active.id
-                && last.to == target
+            let (_, last) = self
+                .last
+                .iter()
+                .flatten()
+                .find(|(_, c)| c.id == active.id)?;
+            if last.to == target
                 && last.epoch.checked_add(1) == Some(active.epoch)
                 && last.attempt == attempt
                 && last.proof == proof
@@ -233,6 +270,7 @@ impl<B: Copy + Eq> Handover<B> {
         let p = self.pending.as_ref()?;
         if p.attempt != attempt
             || p.target != target
+            || !available
             || self.verifying.is_some()
             || now < self.next_check
         {
@@ -242,7 +280,7 @@ impl<B: Copy + Eq> Handover<B> {
         // Consuming an offer on dispatch would reveal a live attachment
         // to a peer repeating MoveHello after an invalid proof.
         self.verifying = Some(*p);
-        self.next_check = now.saturating_add(INTERVAL);
+        self.next_check = now.saturating_add(VERIFY_INTERVAL);
         Some(Action::Verify(Proof(Commit {
             id: active.id,
             from: active.binding,
@@ -271,7 +309,22 @@ impl<B: Copy + Eq> Handover<B> {
         if self.pending.as_ref().is_some_and(|p| p.matches(&commit)) {
             self.pending = None;
         }
-        let (_, receipt) = self.last.insert((now, commit));
+        let slot = if let Some(pos) = self
+            .last
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|(_, c)| c.id == commit.id))
+        {
+            pos
+        } else if let Some(pos) = self.last.iter().position(Option::is_none) {
+            pos
+        } else if self.last[0].as_ref().map(|(at, _)| *at)
+            <= self.last[1].as_ref().map(|(at, _)| *at)
+        {
+            0
+        } else {
+            1
+        };
+        let (_, receipt) = self.last[slot].insert((now, commit));
         receipt.acknowledgement()
     }
 }
@@ -325,6 +378,11 @@ mod tests {
     fn repeated_ack_requires_the_live_successor_and_the_complete_same_proof() -> Result<()> {
         let (mut moves, key, mut bytes) = fixture()?;
         assert!(moves.proof(START, 3, part(&bytes), ORIGINAL).is_none());
+        assert!(
+            moves
+                .proof_with_capacity(START, 2, part(&bytes), &[ORIGINAL], false)
+                .is_none()
+        );
         let Some(Action::Verify(proof)) = moves.proof(START, 2, part(&bytes), ORIGINAL) else {
             panic!("expected proof");
         };
@@ -357,7 +415,7 @@ mod tests {
             assert!(moves.proof(START, 2, msg, MOVED).is_none());
         }
         assert!(matches!(
-            moves.proof(START, 2, part(&bytes), MOVED),
+            moves.proof_with_capacity(START, 2, part(&bytes), &[MOVED], false),
             Some(Action::Retry(Msg::Moved(ATTEMPT, NONCE, 6)))
         ));
         bytes[88] ^= 1;
@@ -373,12 +431,17 @@ mod tests {
         let Some(Action::Verify(proof)) = moves.proof(START, 2, part(&bytes), ORIGINAL) else {
             panic!("expected proof");
         };
-        assert!(moves.proof(INTERVAL, 2, part(&bytes), ORIGINAL).is_none());
+        assert!(
+            moves
+                .proof(VERIFY_INTERVAL, 2, part(&bytes), ORIGINAL)
+                .is_none()
+        );
         let rejected = proof.verify(&key, |_| [9; 32]).ok();
-        assert!(moves.finish(INTERVAL, rejected).is_none());
-        let reply = moves.challenge(INTERVAL, ATTEMPT, 2, || panic!("lost challenge"))?;
+        assert!(moves.finish(VERIFY_INTERVAL, rejected).is_none());
+        let reply = moves.challenge(VERIFY_INTERVAL, ATTEMPT, 2, || panic!("lost challenge"))?;
         assert!(matches!(reply, Msg::MoveChallenge(ATTEMPT, NONCE)));
-        let Some(Action::Verify(proof)) = moves.proof(INTERVAL, 2, part(&bytes), ORIGINAL) else {
+        let Some(Action::Verify(proof)) = moves.proof(VERIFY_INTERVAL, 2, part(&bytes), ORIGINAL)
+        else {
             panic!("expected proof");
         };
         let verified = proof.verify(&key, |b| [b; 32])?;

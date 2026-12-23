@@ -20,22 +20,25 @@
 //!
 //! [design]: https://github.com/iqlusioninc/shellguard/blob/main/docs/JOBS.md
 
-use super::{Job, Sessions, Shell, Terminal};
+use super::{CloseReceipt, Job, Sessions, Shell, Terminal};
 use crate::{
-    handshake::{Admission, OwnerRequest, StatusAnswer, StatusQuery},
+    ObserverConfig,
+    handshake::{Admission, ObserverRequest, OwnerRequest, StatusAnswer, StatusQuery, Validity},
     pipe_worker,
     reply::{ReplyPath, ServerLink},
 };
 use anyhow::{Context, Result, ensure};
 use shellguard_protocol::{
-    Id, LoginReply, Msg, SessionRequest,
+    Delivery, Id, LoginReply, Msg, Scope, SessionRequest,
     auth::Owner,
-    jobs::{JobRef, Reply, Request, State},
+    handover::HandoverKey,
+    jobs::{JobRef, OBSERVE_SLOT, ObserveMessage, Reply, Request, State},
     keys::random,
 };
 use shellguard_server::{
-    jobs::{Decision, Plan, StatusReceipt, Stop, Window},
+    jobs::{Decision, ObserveGapReceipt, ObserverPolicy, Plan, StatusReceipt, Stop, Window},
     login::Time,
+    pipe::{ObserveOpen, ObserveReceipt, Observer},
     session::Session,
 };
 use std::{
@@ -51,7 +54,17 @@ use std::{
 struct Reader {
     subject: Owner,
     lifetime: Duration,
-    revoked: Arc<AtomicBool>,
+}
+
+pub(super) struct ObserverAttachment {
+    scope: Scope,
+    binding: ReplyPath,
+    key: Arc<HandoverKey>,
+    validity: Validity,
+    confirmed: bool,
+    job: JobRef,
+    contact: Instant,
+    cursor: Observer,
 }
 
 /// Keep a reserved command here until a signed start consumes its argv.
@@ -60,6 +73,10 @@ struct Reader {
 pub(super) struct Jobs {
     window: Option<Window<Owner, ReplyPath>>,
     reader: Option<Reader>,
+    observer: Option<ObserverConfig>,
+    revoked: Option<Arc<AtomicBool>>,
+    pub(super) observer_active: Option<ObserverAttachment>,
+    observer_closed: Option<(JobRef, CloseReceipt)>,
     pub(super) input_blocked: bool,
     // An inert command cannot receive any ordinary pipe input.
     reserved: Option<Job>,
@@ -67,11 +84,36 @@ pub(super) struct Jobs {
 }
 
 impl Jobs {
+    fn is_revoked(&self) -> bool {
+        self.revoked
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
     fn policy(&self) -> Option<ReaderPolicy<'_>> {
+        self.reader.as_ref()?;
         Some(ReaderPolicy {
             window: self.window.as_ref()?,
-            revoked: &self.reader.as_ref()?.revoked,
+            revoked: self.revoked.as_deref()?,
         })
+    }
+
+    fn observer_close_ack(&self, scope: Scope, binding: ReplyPath) -> Option<u64> {
+        let (job, receipt) = self.observer_closed.as_ref()?;
+        let ack = receipt.ack(scope, binding, Instant::now())?;
+        self.observer_live(*job).then_some(ack)
+    }
+
+    fn observer_live(&self, job: JobRef) -> bool {
+        if self.is_revoked() || self.observer.is_none() {
+            return false;
+        }
+        let Ok(now) = pipe_worker::now() else {
+            return false;
+        };
+        self.window
+            .as_ref()
+            .is_some_and(|w| w.observer_live(job, now))
     }
 }
 
@@ -123,6 +165,76 @@ impl<F: FnOnce() -> bool> StatusReader<'_, F> {
     }
 }
 
+/// A verified observer can open its own cursor but cannot select a
+/// different job, acknowledge owner output or start a command.
+pub(crate) struct ObserverSlot<'a> {
+    window: &'a mut Window<Owner, ReplyPath>,
+    revoked: &'a AtomicBool,
+    command: &'a Job,
+    active: &'a mut Option<ObserverAttachment>,
+}
+
+impl ObserverSlot<'_> {
+    pub(crate) fn admit(self, grant: ObserverRequest) -> Result<Admission> {
+        let denied = Admission::Reply(LoginReply::Denied);
+        if self.revoked.load(Ordering::SeqCst) || !grant.validity.live() {
+            return Ok(denied);
+        }
+        let Ok(now) = pipe_worker::now() else {
+            return Ok(denied);
+        };
+        let (job, offsets) = (grant.job, grant.offsets);
+        let window = self.window;
+        // A preview discloses no occupancy and commits no reader state.
+        let Some(floor) =
+            window.observer_floor(&grant.subject, job, now, || self.command.observe_ends())
+        else {
+            return Ok(denied);
+        };
+        if let Some(active) = &*self.active
+            && active.validity.live()
+            && !active.cursor.has_gap()
+            && active.contact.elapsed() < super::QUIET
+        {
+            return Ok(Admission::Reply(LoginReply::Busy));
+        }
+        let cursor = match self.command.observe_open(floor, offsets) {
+            ObserveOpen::Ready(cursor) => *cursor,
+            ObserveOpen::Forbidden => return Ok(denied),
+            ObserveOpen::Gap(avail) => {
+                return Ok(window
+                    .observe_gap_receipt(job, avail, now)
+                    .map_or(denied, Admission::ObserveGap));
+            }
+            ObserveOpen::Unavailable => return Ok(Admission::Reply(LoginReply::Unavailable)),
+        };
+        let id = random()?;
+        let key = Arc::new(HandoverKey::generate()?);
+        // There is no polling between preview and commit. Recheck both
+        // clocks and the revocation flag after the last fallible setup step.
+        let Ok(commit) = pipe_worker::now() else {
+            return Ok(denied);
+        };
+        if self.revoked.load(Ordering::SeqCst) || !grant.validity.live() {
+            return Ok(denied);
+        }
+        if window.authorize_observe(&grant.subject, job, commit, || floor) != Some(floor) {
+            return Ok(denied);
+        }
+        *self.active = Some(ObserverAttachment {
+            scope: Scope { id, epoch: 0 },
+            binding: grant.binding(),
+            key,
+            validity: grant.validity,
+            confirmed: false,
+            job,
+            contact: Instant::now(),
+            cursor,
+        });
+        Ok(Admission::ObserverWelcome(id))
+    }
+}
+
 fn answer(reply: Reply) -> Result<Admission> {
     Ok(Admission::Reply(LoginReply::Jobs(reply)))
 }
@@ -139,13 +251,19 @@ impl Sessions {
                 policy.owner.is_some_and(|owner| owner != subject),
                 "invalid status enrollment"
             );
+            jobs.reader = Some(Reader { subject, lifetime });
+        }
+        if let Some(observer) = policy.observer {
+            ensure!(
+                policy.owner.is_some_and(|owner| owner != observer.subject),
+                "invalid observer enrollment"
+            );
+            jobs.observer = Some(observer);
+        }
+        if jobs.reader.is_some() || jobs.observer.is_some() {
             let revoked = Arc::new(AtomicBool::new(false));
             signal_hook::flag::register(nix::libc::SIGUSR1, revoked.clone())?;
-            jobs.reader = Some(Reader {
-                subject,
-                lifetime,
-                revoked,
-            });
+            jobs.revoked = Some(revoked);
         }
         // Pin before even the first Window. Revocation never removes this pin.
         self.subject = policy.owner;
@@ -174,20 +292,253 @@ impl Sessions {
             .map_or(LoginReply::Denied, LoginReply::Jobs)
     }
 
+    pub(super) fn observe_gap_reply(&self, receipt: ObserveGapReceipt) -> LoginReply {
+        let Some(jobs) = self.jobs.as_ref() else {
+            return LoginReply::Denied;
+        };
+        if jobs.is_revoked() || jobs.observer.is_none() {
+            return LoginReply::Denied;
+        }
+        let Ok(now) = pipe_worker::now() else {
+            return LoginReply::Denied;
+        };
+        jobs.window
+            .as_ref()
+            .and_then(|w| w.resolve_observe_gap(receipt, now))
+            .filter(|_| !jobs.is_revoked())
+            .map_or(LoginReply::Denied, LoginReply::Jobs)
+    }
+
+    /// Lend the dispatcher one observer slot and an immutable command.
+    pub(crate) fn observer_slot(&mut self) -> Option<ObserverSlot<'_>> {
+        let jobs = self.jobs.as_mut()?;
+        jobs.observer.as_ref()?;
+        Some(ObserverSlot {
+            window: jobs.window.as_mut()?,
+            revoked: jobs.revoked.as_deref()?,
+            command: self.job.as_ref()?,
+            active: &mut jobs.observer_active,
+        })
+    }
+
+    pub(super) fn observer_welcome_message(
+        &self,
+        binding: ReplyPath,
+        attempt: Id,
+        id: Id,
+    ) -> Option<Msg<'_>> {
+        let jobs = self.jobs.as_ref()?;
+        let active = jobs.observer_active.as_ref()?;
+        if active.confirmed
+            || active.binding != binding
+            || active.scope != (Scope { id, epoch: 0 })
+            || !active.validity.live()
+            || !jobs.observer_live(active.job)
+        {
+            return None;
+        }
+        Some(Msg::Welcome(
+            attempt,
+            id,
+            OBSERVE_SLOT,
+            active.key.welcome_bytes(),
+        ))
+    }
+
+    pub(super) fn unconfirmed_observer(&self) -> Option<Id> {
+        let jobs = self.jobs.as_ref()?;
+        let active = jobs.observer_active.as_ref()?;
+        (!active.confirmed && active.validity.live() && jobs.observer_live(active.job))
+            .then_some(active.scope.id)
+    }
+
+    pub(super) fn observer_handover_state(&self) -> Option<super::Active<'_>> {
+        let jobs = self.jobs.as_ref()?;
+        let active = jobs.observer_active.as_ref()?;
+        if !active.validity.live() || !jobs.observer_live(active.job) {
+            return None;
+        }
+        Some(super::Active {
+            id: active.scope.id,
+            binding: active.binding,
+            epoch: active.scope.epoch,
+            key: &active.key,
+        })
+    }
+
+    pub(super) fn commit_observer_handover(
+        &mut self,
+        id: Id,
+        from: ReplyPath,
+        epoch: u64,
+        to: ReplyPath,
+    ) -> bool {
+        let Some(jobs) = self.jobs.as_mut() else {
+            return false;
+        };
+        let Some(job) = jobs.observer_active.as_ref().map(|a| a.job) else {
+            return false;
+        };
+        if !jobs.observer_live(job) {
+            jobs.observer_active = None;
+            return false;
+        }
+        let Some(active) = jobs.observer_active.as_mut() else {
+            return false;
+        };
+        let Some(next) = epoch.checked_add(1) else {
+            return false;
+        };
+        if from == to
+            || active.scope.id != id
+            || active.binding != from
+            || active.scope.epoch != epoch
+            || !active.validity.live()
+        {
+            return false;
+        }
+        active.scope.epoch = next;
+        active.binding = to;
+        active.confirmed = true;
+        active.cursor.resend();
+        true
+    }
+
+    pub(super) fn observe_receive(
+        &mut self,
+        link: &mut ServerLink,
+        binding: ReplyPath,
+        scope: Scope,
+        msg: ObserveMessage<'_>,
+    ) -> Result<()> {
+        let Some(jobs) = self.jobs.as_mut() else {
+            binding.send(link, Msg::Unavailable(scope))?;
+            return Ok(());
+        };
+        let alive = jobs
+            .observer_active
+            .as_ref()
+            .is_some_and(|a| a.validity.live() && jobs.observer_live(a.job));
+        if !alive {
+            jobs.observer_active = None;
+        }
+        let Some(active) = jobs
+            .observer_active
+            .as_mut()
+            .filter(|a| a.scope == scope && a.binding == binding)
+        else {
+            let reply = jobs
+                .observer_close_ack(scope, binding)
+                .map_or(Msg::Unavailable(scope), |accepted| {
+                    Msg::Closed(scope, accepted)
+                });
+            binding.send(link, reply)?;
+            return Ok(());
+        };
+        let Some(command) = &self.job else {
+            jobs.observer_active = None;
+            binding.send(link, Msg::Unavailable(scope))?;
+            return Ok(());
+        };
+        match command.observe_receive(&mut active.cursor, msg) {
+            ObserveReceipt::Contact => {
+                active.confirmed = true;
+                active.contact = Instant::now();
+            }
+            ObserveReceipt::Ignored => {}
+            ObserveReceipt::Leave => {
+                let departed = jobs.observer_active.take().expect("active observer");
+                if departed.validity.live() && jobs.observer_live(departed.job) {
+                    jobs.observer_closed = Some((
+                        departed.job,
+                        CloseReceipt {
+                            scope: departed.scope,
+                            binding: departed.binding,
+                            validity: departed.validity,
+                            accepted: 0,
+                            at: Instant::now(),
+                        },
+                    ));
+                    departed
+                        .binding
+                        .send(link, Msg::Closed(departed.scope, 0))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn poll_observer(&mut self, link: &mut ServerLink) -> Result<()> {
+        self.poll_observer_with(pipe_worker::now, |path, message| {
+            Ok(matches!(path.send(link, message)?, Delivery::Sent(_)))
+        })
+    }
+
+    fn poll_observer_with(
+        &mut self,
+        now: impl Fn() -> Result<Duration>,
+        mut send: impl FnMut(ReplyPath, Msg<'_>) -> Result<bool>,
+    ) -> Result<()> {
+        let Some(jobs) = self.jobs.as_mut() else {
+            return Ok(());
+        };
+        if jobs.observer_closed.as_ref().is_some_and(|(job, r)| {
+            r.at.elapsed() >= super::CLOSE_WINDOW || !r.validity.live() || !jobs.observer_live(*job)
+        }) {
+            jobs.observer_closed = None;
+        }
+        let Some(job_ref) = jobs.observer_active.as_ref().map(|a| a.job) else {
+            return Ok(());
+        };
+        let Some(command) = &self.job else {
+            jobs.observer_active = None;
+            return Ok(());
+        };
+        let valid = jobs.observer_live(job_ref)
+            && jobs
+                .observer_active
+                .as_ref()
+                .is_some_and(|a| a.validity.live());
+        if !valid {
+            jobs.observer_active = None;
+            return Ok(());
+        }
+        let Some(active) = jobs.observer_active.as_mut() else {
+            return Ok(());
+        };
+        if !active.confirmed || active.contact.elapsed() >= super::QUIET {
+            return Ok(());
+        }
+        let scope = active.scope;
+        let binding = active.binding;
+        let validity = &active.validity;
+        let (Some(window), Some(revoked)) = (&jobs.window, &jobs.revoked) else {
+            return Ok(());
+        };
+        // A single poll can offer a status and two bursts of frames.
+        // Check the grant immediately before each individual release.
+        command.observe_send(&mut active.cursor, |message| {
+            Ok(validity.live()
+                && now().is_ok_and(|at| window.observer_live(job_ref, at))
+                && !revoked.load(Ordering::SeqCst)
+                && send(binding, Msg::Observe(scope, message))?)
+        })
+    }
+
     pub(super) fn expire_jobs(&mut self) -> Result<bool> {
         let Some(jobs) = &mut self.jobs else {
             return Ok(false);
         };
         // Retire local policy even before the first Window. The delivery
         // check also observes signals received within a packet batch.
-        if jobs
-            .reader
-            .as_ref()
-            .is_some_and(|r| r.revoked.load(Ordering::SeqCst))
-        {
+        if jobs.is_revoked() {
             jobs.reader = None;
+            jobs.observer = None;
+            jobs.observer_active = None;
+            jobs.observer_closed = None;
             if let Some(window) = &mut jobs.window {
                 window.revoke_status();
+                window.revoke_observer();
             }
         }
 
@@ -198,6 +549,7 @@ impl Sessions {
             && window.expire(pipe_worker::now()?)
         {
             jobs.reserved = None;
+            jobs.observer_active = None;
             jobs.retired = Some(Instant::now());
         }
         Ok(jobs
@@ -206,11 +558,12 @@ impl Sessions {
     }
 
     pub(super) fn retire_operation(&mut self) {
-        if let Some(jobs) = &mut self.jobs
-            && let Some(window) = &mut jobs.window
-        {
-            window.retire();
-            jobs.retired.get_or_insert_with(Instant::now);
+        if let Some(jobs) = &mut self.jobs {
+            jobs.observer_active = None;
+            if let Some(window) = &mut jobs.window {
+                window.retire();
+                jobs.retired.get_or_insert_with(Instant::now);
+            }
         }
     }
 
@@ -259,17 +612,16 @@ impl Sessions {
         // cannot recreate a missing history or allocate a new worker.
         if request == Request::Window && jobs.window.as_ref().is_none_or(|w| w.replaceable(now)) {
             let id = random()?;
-            jobs.window = Some(match &jobs.reader {
-                Some(reader) => Window::with_status_reader(
-                    grant.owner,
-                    id,
-                    now,
-                    reader.subject,
-                    reader.lifetime,
-                )
-                .context("invalid reader policy")?,
-                None => Window::new(grant.owner, id, now),
+            let status = jobs.reader.as_ref().map(|r| (r.subject, r.lifetime));
+            let observer = jobs.observer.map(|o| ObserverPolicy {
+                subject: o.subject,
+                lifetime: o.lifetime,
+                live_only: o.live_only,
             });
+            jobs.window = Some(
+                Window::with_readers(grant.owner, id, now, status, observer)
+                    .context("invalid reader policy")?,
+            );
         }
 
         let Some(window) = jobs.window.as_mut() else {
@@ -280,8 +632,8 @@ impl Sessions {
         };
 
         match request {
-            // Only the separate, immutable path can produce a reader receipt.
-            Request::Status(_) => Ok(Admission::Reply(LoginReply::Denied)),
+            // Only the separate, immutable paths can produce reader receipts.
+            Request::Status(_) | Request::Observe(..) => Ok(Admission::Reply(LoginReply::Denied)),
             Request::Window => Ok(Admission::Reply(guard.window(now))),
             Request::Lookup(op) => answer(guard.lookup(op, now)),
             Request::Inspect(job) => {
@@ -341,7 +693,13 @@ impl Sessions {
 
                 // Check the absolute deadline against the provisioned
                 // monitor while the worker slot is still unspent.
-                let reservation = Job::staged(grant.owner, spec, self.reaper.clone())?;
+                let observe_bytes = jobs.observer.map_or(0, |o| o.max_bytes);
+                let reservation = Job::staged_with_observer_log(
+                    grant.owner,
+                    spec,
+                    self.reaper.clone(),
+                    observe_bytes,
+                )?;
                 #[cfg(target_os = "linux")]
                 if !reservation.fits_slot() {
                     return answer(Reply::DeadlineRefused);
@@ -440,7 +798,7 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handshake::{OwnerGrant, Validity};
+    use crate::handshake::{ObserverGrant, OwnerGrant};
     use shellguard_protocol::jobs::OperationId;
 
     fn login(s: &mut Sessions, req: Request) -> Result<Admission> {
@@ -501,20 +859,10 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn a_late_reader_cancel_cannot_release_a_successor_or_its_result() -> Result<()> {
-        use shellguard_protocol::{
-            Scope,
-            pipe::{Command, Exit, Message},
-        };
+    fn start_command(s: &mut Sessions, args: &[&[u8]]) -> Result<JobRef> {
+        use shellguard_protocol::pipe::Command;
 
-        if nix::unistd::Uid::effective().is_root() {
-            return Ok(());
-        }
-        let mut s = Sessions::default();
-        s.enable_jobs(Default::default())?;
-        let Admission::Reply(LoginReply::Jobs(Reply::Window(window))) =
-            login(&mut s, Request::Window)?
+        let Admission::Reply(LoginReply::Jobs(Reply::Window(window))) = login(s, Request::Window)?
         else {
             panic!("window")
         };
@@ -522,14 +870,14 @@ mod tests {
             window,
             nonce: [1; 16],
         };
-        let (spec, bytes) = Command::encode_bytes("demo".parse().unwrap(), &[b"/dev/null"], 60)?;
+        let (spec, bytes) = Command::encode_bytes("demo".parse().unwrap(), args, 60)?;
         let Admission::Reply(LoginReply::Jobs(Reply::Known(job))) =
-            login(&mut s, Request::Reserve(op, spec))?
+            login(s, Request::Reserve(op, spec))?
         else {
             panic!("reservation")
         };
         let stage = Request::Stage(job, 0, spec.length, spec.digest);
-        let Admission::Reply(LoginReply::Jobs(Reply::Upload(_, upload, 1))) = login(&mut s, stage)?
+        let Admission::Reply(LoginReply::Jobs(Reply::Upload(_, upload, 1))) = login(s, stage)?
         else {
             panic!("upload")
         };
@@ -543,7 +891,146 @@ mod tests {
             window.part(time, path, job, upload, (0, &bytes), || Some([7; 16])),
             Some(spec.length)
         );
-        login(&mut s, Request::Start(job, [7; 16]))?;
+        login(s, Request::Start(job, [7; 16]))?;
+        Ok(job)
+    }
+
+    fn observer_session() -> Result<(Sessions, JobRef, ReplyPath, Scope)> {
+        let mut s = Sessions::default();
+        let observer = Owner::Sha256([2; 32]);
+        s.enable_jobs(crate::JobPolicy {
+            owner: Some(Owner::Sha256([1; 32])),
+            observer: Some(ObserverConfig {
+                subject: observer,
+                lifetime: Duration::from_secs(300),
+                live_only: false,
+                max_bytes: 960,
+            }),
+            reader: None,
+        })?;
+        let job = start_command(&mut s, &[b"/bin/sh", b"-c", b"printf out; printf err >&2"])?;
+        let command = s.job.as_mut().unwrap();
+        let start = Instant::now();
+        while !command.complete() {
+            ensure!(
+                start.elapsed() < Duration::from_secs(5),
+                "waiting for command"
+            );
+            command.poll(None);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(command.observe_ends(), [3, 3]);
+        let binding = ReplyPath::fixture(4);
+        ObserverGrant::fixture(observer, job, binding).join(s.observer_slot().unwrap())?;
+        let id = s.unconfirmed_observer().context("observer refused")?;
+        let scope = Scope { id, epoch: 0 };
+        Ok((s, job, binding, scope))
+    }
+
+    #[test]
+    fn revocation_invalidates_a_cached_observer_close_within_the_batch() -> Result<()> {
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(());
+        }
+        let (mut s, _, binding, scope) = observer_session()?;
+        let mut link = super::super::tests::test_link()?;
+        s.observe_receive(&mut link, binding, scope, ObserveMessage::Leave)?;
+        let jobs = s.jobs.as_ref().unwrap();
+        assert_eq!(jobs.observer_close_ack(scope, binding), Some(0));
+        jobs.revoked.as_ref().unwrap().store(true, Ordering::SeqCst);
+        assert_eq!(jobs.observer_close_ack(scope, binding), None);
+        Ok(())
+    }
+
+    #[test]
+    fn observer_access_can_end_between_status_and_output() -> Result<()> {
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(());
+        }
+        interrupt_observer_burst(false)?;
+        interrupt_observer_burst(true)
+    }
+
+    fn interrupt_observer_burst(revoke: bool) -> Result<()> {
+        use shellguard_protocol::pipe::{Message, Output};
+        use std::cell::Cell;
+
+        let (mut s, job, binding, scope) = observer_session()?;
+        let mut link = super::super::tests::test_link()?;
+        s.observe_receive(&mut link, binding, scope, ObserveMessage::Poll([0, 0]))?;
+
+        // Without interruption both outputs would follow the status.
+        // Decline the sends to keep all three pending for the next poll.
+        let mut pending = Vec::new();
+        s.poll_observer_with(pipe_worker::now, |_, message| {
+            if let Msg::Observe(_, ObserveMessage::Output(stream, ..)) = message {
+                pending.push(stream);
+            }
+            Ok(false)
+        })?;
+        assert_eq!(pending, [Output::Stdout, Output::Stderr]);
+
+        // Cross the grant deadline or set SIGUSR1's one-way flag immediately
+        // after sending the status. No further frame can be released.
+        let revoked = s.jobs.as_ref().unwrap().revoked.clone().unwrap();
+        let now = Cell::new(pipe_worker::now()?);
+        let mut status = false;
+        s.poll_observer_with(
+            || Ok(now.get()),
+            |path, message| {
+                assert!(path == binding);
+                assert!(
+                    matches!(message, Msg::Observe(s, ObserveMessage::Status(_)) if s == scope)
+                );
+                assert!(!status);
+                status = true;
+                if revoke {
+                    revoked.store(true, Ordering::SeqCst);
+                } else {
+                    now.set(Duration::MAX);
+                }
+                Ok(true)
+            },
+        )?;
+        assert!(status);
+
+        // Revocation leaves the primary reader's bytes available.
+        s.expire_jobs()?;
+        assert!(matches!(
+            login(&mut s, Request::Recover(job, [None; 2]))?,
+            Admission::Welcome(_, 0)
+        ));
+        let mut seen = Vec::new();
+        s.job.as_mut().unwrap().send(|m| {
+            if let Message::Output(stream, _, bytes) = m {
+                seen.push((stream, bytes.to_vec()));
+            }
+            Ok(true)
+        })?;
+        assert_eq!(
+            seen,
+            [
+                (Output::Stdout, b"out".to_vec()),
+                (Output::Stderr, b"err".to_vec())
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_late_reader_cancel_cannot_release_a_successor_or_its_result() -> Result<()> {
+        use shellguard_protocol::{
+            Scope,
+            pipe::{Exit, Message},
+        };
+
+        if nix::unistd::Uid::effective().is_root() {
+            return Ok(());
+        }
+        let mut s = Sessions::default();
+        s.enable_jobs(Default::default())?;
+        let job = start_command(&mut s, &[b"/dev/null"])?;
+        let path = ReplyPath::fixture(3);
         let before = s.job.as_ref().unwrap().inspection();
         assert!(
             matches!(before, State::Command(status, _, _, None) if status.exit == Some(Exit::LaunchFailed))

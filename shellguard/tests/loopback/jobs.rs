@@ -876,3 +876,506 @@ fn stop_freezes_the_prefix_and_only_discard_relinquishes_unread_results() -> Res
     }
     Ok(())
 }
+
+fn observer_pins(p: &Pair) -> Result<(String, String)> {
+    let keygen = |args: &[&str]| run(&p.client, "ssh-keygen", args);
+    let pin = |file: &str| -> Result<String> {
+        Ok(keygen(&["-E", "sha256", "-lf", file])?
+            .split_whitespace()
+            .nth(1)
+            .context("fingerprint")?
+            .to_owned())
+    };
+    let user = account()?;
+    let owner_fp = pin(&format!("{}.pub", p.key))?;
+    keygen(&["-q", "-t", "ed25519", "-N", "", "-f", "observer"])?;
+    keygen(&[
+        "-q",
+        "-s",
+        "../server/user_ca",
+        "-I",
+        "obs",
+        "-n",
+        &format!("shellguard-observe:{user}"),
+        "-O",
+        "clear",
+        "-V",
+        "-1m:+5m",
+        "observer.pub",
+    ])?;
+    let observer_fp = pin("observer.pub")?;
+    Ok((owner_fp, observer_fp))
+}
+
+#[test]
+fn output_observer_is_scoped_independent_and_revocable() -> Result<()> {
+    if Uid::effective().is_root() || Command::new("ssh-keygen").arg("-?").output().is_err() {
+        return Ok(());
+    }
+    let p = Pair::with_identity(&Identity::Ed25519)?;
+    let keygen = |args: &[&str]| run(&p.client, "ssh-keygen", args);
+    let user = account()?;
+    let (owner_fp, observer_fp) = observer_pins(&p)?;
+    for suffix in ["", ".pub"] {
+        fs::copy(
+            p.client.join(format!("observer{suffix}")),
+            p.client.join(format!("observer-full{suffix}")),
+        )?;
+    }
+    keygen(&[
+        "-q",
+        "-s",
+        "../server/user_ca",
+        "-I",
+        "obs-full",
+        "-n",
+        &user,
+        "-V",
+        "-1m:+5m",
+        "observer-full.pub",
+    ])?;
+    keygen(&["-q", "-t", "ed25519", "-N", "", "-f", "status-only"])?;
+    keygen(&[
+        "-q",
+        "-s",
+        "../server/user_ca",
+        "-I",
+        "status-only",
+        "-n",
+        &format!("shellguard-status:{user}"),
+        "-O",
+        "clear",
+        "-V",
+        "-1m:+5m",
+        "status-only.pub",
+    ])?;
+
+    let mut daemon = Command::new(support::server());
+    daemon.args([
+        "--jobs",
+        "--job-owner",
+        &owner_fp,
+        "--output-observer",
+        &observer_fp,
+        "--observe-seconds",
+        "300",
+    ]);
+    let (daemon, addr) = p.start_with(daemon)?;
+    let wrong = "00".repeat(16);
+    p.reject(&addr, "observer", &["prepare"], "denied")?;
+    p.reject(&addr, "observer", &["observe", &wrong], "refused")?;
+
+    let op = p.jobs(&addr, &["prepare"])?;
+    let job = p.jobs(
+        &addr,
+        &[
+            "submit",
+            &op,
+            "--job",
+            "obs-demo",
+            "--",
+            "sh",
+            "-c",
+            "printf hello; printf err >&2; exit 7",
+        ],
+    )?;
+    assert_eq!(p.jobs(&addr, &["start", &job])?, job);
+    p.inspect_until(&addr, &job, |s| {
+        s["exit"] == serde_json::json!({"kind":"code","value":7})
+            && s["stdout"]["eof"] == 5
+            && s["stderr"]["eof"] == 3
+    })?;
+
+    // Privilege escalation rejections.
+    for args in [
+        &["inspect", &job][..],
+        &["status", &job],
+        &["recover", &job],
+        &["stop", &job],
+        &["discard", &job],
+    ] {
+        p.reject(&addr, "observer", args, "refused")
+            .or_else(|_| p.reject(&addr, "observer", args, "denied"))?;
+    }
+    p.reject(&addr, "observer-full", &["observe", &job], "refused")?;
+    p.reject(&addr, "status-only", &["observe", &job], "refused")?;
+    p.reject(&addr, p.key, &["observe", &job], "refused")?;
+
+    // Observer reads full stdout/stderr independently without retiring the job.
+    let obs = p
+        .jobs_client(&addr, "observer")
+        .args(["observe", &job, "--log-file", "obs.log"])
+        .output()?;
+    assert!(obs.status.success(), "{obs:?}");
+    assert_eq!(obs.stdout, b"hello");
+    assert_eq!(obs.stderr, b"err");
+
+    // Failed local sink (/dev/full) leaves job and owner output intact.
+    #[cfg(target_os = "linux")]
+    {
+        let full = fs::OpenOptions::new().write(true).open("/dev/full")?;
+        let failed = p
+            .jobs_client(&addr, "observer")
+            .args(["observe", &job])
+            .stdout(full)
+            .output()?;
+        ensure!(!failed.status.success(), "{failed:?}");
+    }
+
+    // Revoke with SIGUSR1: observer is denied immediately, owner still recovers.
+    nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(daemon.0.process_id().context("daemon PID")?.try_into()?),
+        nix::sys::signal::Signal::SIGUSR1,
+    )?;
+    p.reject(&addr, "observer", &["observe", &job], "refused")?;
+    let out = p
+        .jobs_client(&addr, p.key)
+        .args(["recover", &job, "--log-file", "owner.log"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert_eq!(out.stdout, b"hello");
+    assert_eq!(out.stderr, b"err");
+    Ok(())
+}
+
+#[test]
+fn output_observer_enforces_live_floor_rekey_and_retention_gaps() -> Result<()> {
+    if Uid::effective().is_root() || Command::new("ssh-keygen").arg("-?").output().is_err() {
+        return Ok(());
+    }
+    let p = Pair::with_identity(&Identity::Ed25519)?;
+    let (owner_fp, observer_fp) = observer_pins(&p)?;
+    let user = account()?;
+
+    // Part A: bounded FIFO retention (960 B) without --observe-live.
+    let mut daemon_a = Command::new(support::server());
+    daemon_a.args([
+        "--jobs",
+        "--job-owner",
+        &owner_fp,
+        "--output-observer",
+        &observer_fp,
+        "--observe-seconds",
+        "300",
+        "--observe-bytes",
+        "960",
+    ]);
+    let (daemon_a, addr_a) = p.start_with(daemon_a)?;
+    let op_a = p.jobs(&addr_a, &["prepare"])?;
+    let job_a = p.jobs(
+        &addr_a,
+        &[
+            "submit",
+            &op_a,
+            "--job",
+            "gap-demo",
+            "--",
+            "sh",
+            "-c",
+            "i=0; while [ $i -lt 200 ]; do printf 0123456789; i=$((i+1)); done",
+        ],
+    )?;
+    assert_eq!(p.jobs(&addr_a, &["start", &job_a])?, job_a);
+    p.inspect_until(&addr_a, &job_a, |s| {
+        s["stdout"]["end"] == 2000 && s["stdout"]["eof"] == 2000
+    })?;
+    let gap_out = p
+        .jobs_client(&addr_a, "observer")
+        .args(["observe", &job_a, "--stdout-offset", "0"])
+        .output()?;
+    ensure!(!gap_out.status.success(), "{gap_out:?}");
+    let stderr = String::from_utf8_lossy(&gap_out.stderr);
+    let avail: u64 = stderr
+        .split("stdout=")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .context("missing available offset in gap error")?
+        .parse()?;
+    ensure!(
+        avail > 0 && avail < 2000,
+        "unexpected avail={avail}: {stderr}"
+    );
+
+    // Re-subscribe at the exact reported offset and read the remaining tail.
+    let tail = p
+        .jobs_client(&addr_a, "observer")
+        .args(["observe", &job_a, "--stdout-offset", &avail.to_string()])
+        .output()?;
+    ensure!(tail.status.success(), "{tail:?}");
+    assert_eq!(tail.stdout.len(), (2000 - avail) as usize);
+
+    // Owner still recovers all 2,000 bytes intact.
+    let full_a = p
+        .jobs_client(&addr_a, p.key)
+        .args(["recover", &job_a])
+        .output()?;
+    assert_eq!(full_a.status.code(), Some(0), "{full_a:?}");
+    assert_eq!(full_a.stdout.len(), 2000);
+    drop(daemon_a);
+
+    // Part B: live-only join floor + WireGuard rekey mid-stream.
+    let mut daemon_b = Command::new(support::server());
+    daemon_b.args([
+        "--jobs",
+        "--job-owner",
+        &owner_fp,
+        "--output-observer",
+        &observer_fp,
+        "--observe-seconds",
+        "300",
+        "--observe-live",
+        "--observe-bytes",
+        "4096",
+    ]);
+    let (_daemon_b, addr_b) = p.start_with(daemon_b)?;
+    let op_b = p.jobs(&addr_b, &["prepare"])?;
+    let gate = p.server.join("gate");
+    let job_b = p.jobs(
+        &addr_b,
+        &[
+            "submit",
+            &op_b,
+            "--job",
+            "live-demo",
+            "--",
+            "sh",
+            "-c",
+            "printf 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'; while [ ! -f gate ]; do sleep 0.02; done; printf 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'",
+        ],
+    )?;
+    assert_eq!(p.jobs(&addr_b, &["start", &job_b])?, job_b);
+    p.inspect_until(&addr_b, &job_b, |s| s["stdout"]["end"] == 50)?;
+
+    // Open live observer via Link to latch floor at 50 and perform a real rekey.
+    let mut link = Link::new(
+        UdpSocket::bind(LOCAL)?,
+        Some(addr_b.parse()?),
+        keys::secret(&p.client)?,
+        keys::peer(&p.client)?,
+    )?;
+    let obs_signer = Signer::load(
+        &p.client.join("observer"),
+        &p.client.join("observer-cert.pub"),
+    )?;
+    let job_ref: JobRef = job_b.parse().unwrap();
+    let login = Login::new(
+        keys::random()?,
+        (0, 0),
+        SessionRequest::Jobs(Request::Observe(job_ref, [None, None])),
+        Duration::ZERO,
+    )?;
+    let Some(Admission::Attached {
+        binding: bind_a,
+        session: obs_id,
+        number: shellguard_protocol::jobs::OBSERVE_SLOT,
+        key: obs_key,
+    }) = exchange(
+        &mut link,
+        login,
+        &obs_signer,
+        &user,
+        &AtomicBool::new(false),
+    )?
+    else {
+        anyhow::bail!("expected observer welcome");
+    };
+    let mut obs = shellguard_client::jobs::Observer::new([None, None]);
+    let scope_a = shellguard_protocol::Scope {
+        id: obs_id,
+        epoch: 0,
+    };
+    // Confirm the attachment with an initial poll and await initial status.
+    obs.pump(Duration::ZERO, |m| {
+        Ok(matches!(
+            Msg::Observe(scope_a, m).send_on(&mut link, bind_a)?,
+            Delivery::Sent(_)
+        ))
+    })?;
+    let wait_start = Instant::now();
+    while !obs.outputs_ready() {
+        ensure!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "observer initial status timeout"
+        );
+        link.tick()?;
+        if let Some((path, bytes)) = link.recv()?
+            && path == bind_a
+            && let Some(Msg::Observe(s, m)) = parse_jobs(&bytes)
+            && s == scope_a
+        {
+            obs.receive(m)?;
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+
+    // Rekey and perform handover on the live observer attachment.
+    let bind_b = rekey(&mut link, bind_a)?;
+    let move_attempt = keys::random()?;
+    let move_start = Instant::now();
+    Msg::MoveHello(move_attempt).send_on(&mut link, bind_b)?;
+    let mut nonce = None;
+    while nonce.is_none() {
+        ensure!(
+            move_start.elapsed() < Duration::from_secs(5),
+            "move challenge timeout"
+        );
+        link.tick()?;
+        if let Some((path, bytes)) = link.recv()?
+            && path == bind_b
+            && let Some(Msg::MoveChallenge(id, n)) = parse_jobs(&bytes)
+            && id == move_attempt
+        {
+            nonce = Some(n);
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    let proof = shellguard_protocol::handover::Claim {
+        id: obs_id,
+        from: shellguard_protocol::handover::Point {
+            binding: bind_a,
+            epoch: 0,
+        },
+        alternate: None,
+    }
+    .sign(&obs_key, move_attempt, nonce.unwrap(), bind_b)?;
+    Msg::MovePart(move_attempt, proof.len() as u16, 0, &proof).send_on(&mut link, bind_b)?;
+    let mut moved = false;
+    while !moved {
+        ensure!(
+            move_start.elapsed() < Duration::from_secs(5),
+            "moved ack timeout"
+        );
+        link.tick()?;
+        if let Some((path, bytes)) = link.recv()?
+            && path == bind_b
+            && let Some(Msg::Moved(id, _, 1)) = parse_jobs(&bytes)
+            && id == move_attempt
+        {
+            moved = true;
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    let scope_b = shellguard_protocol::Scope {
+        id: obs_id,
+        epoch: 1,
+    };
+    obs.resend();
+
+    // Release the second 50-byte chunk after handover!
+    fs::write(&gate, b"go")?;
+    let mut collected = Vec::new();
+    let collect_start = Instant::now();
+    while obs.finished().is_none() {
+        ensure!(
+            collect_start.elapsed() < Duration::from_secs(10),
+            "observer live stream timeout"
+        );
+        link.tick()?;
+        if let Some((path, bytes)) = link.recv()?
+            && path == bind_b
+            && let Some(Msg::Observe(s, m)) = parse_jobs(&bytes)
+            && s == scope_b
+        {
+            obs.receive(m)?;
+        }
+        let mut wrote = 0usize;
+        obs.queue_output(pipe::Output::Stdout, |chunk| {
+            collected.extend_from_slice(chunk);
+            wrote += chunk.len();
+            Ok(true)
+        })?;
+        if wrote > 0 {
+            obs.written(pipe::Output::Stdout, wrote)?;
+        }
+        obs.pump(collect_start.elapsed(), |m| {
+            Ok(matches!(
+                Msg::Observe(scope_b, m).send_on(&mut link, bind_b)?,
+                Delivery::Sent(_)
+            ))
+        })?;
+        thread::sleep(Duration::from_millis(3));
+    }
+    // Live-only observer saw ONLY the B's after byte 50!
+    assert_eq!(collected, vec![b'B'; 50]);
+    Msg::Observe(scope_b, shellguard_protocol::jobs::ObserveMessage::Leave)
+        .send_on(&mut link, bind_b)?;
+
+    // Fresh login requesting offset 0 is refused even though [0, 50) is retained.
+    p.reject(
+        &addr_b,
+        "observer",
+        &["observe", &job_b, "--stdout-offset", "0"],
+        "refused",
+    )?;
+    // Owner still collects all 100 bytes (50 A's + 50 B's).
+    let full_b = p
+        .jobs_client(&addr_b, p.key)
+        .args(["recover", &job_b])
+        .output()?;
+    assert_eq!(full_b.status.code(), Some(0), "{full_b:?}");
+    let mut expected = vec![b'A'; 50];
+    expected.extend([b'B'; 50]);
+    assert_eq!(full_b.stdout, expected);
+    Ok(())
+}
+
+#[test]
+fn refused_observer_join_preserves_the_first_live_cutoff() -> Result<()> {
+    if Uid::effective().is_root() || Command::new("ssh-keygen").arg("-?").output().is_err() {
+        return Ok(());
+    }
+    let p = Pair::with_identity(&Identity::Ed25519)?;
+    let (owner_fp, observer_fp) = observer_pins(&p)?;
+    // Reject an offset on one stream after both have collected data.
+    let mut daemon = Command::new(support::server());
+    daemon.args([
+        "--jobs",
+        "--job-owner",
+        &owner_fp,
+        "--output-observer",
+        &observer_fp,
+        "--observe-seconds",
+        "300",
+        "--observe-live",
+    ]);
+    let (_daemon, addr) = p.start_with(daemon)?;
+    let op = p.jobs(&addr, &["prepare"])?;
+    let job = p.jobs(
+        &addr,
+        &[
+            "submit",
+            &op,
+            "--job",
+            "live-demo",
+            "--",
+            "sh",
+            "-c",
+            "printf first; printf err >&2; while [ ! -f gate ]; do sleep 0.02; done; printf second; printf more >&2",
+        ],
+    )?;
+    assert_eq!(p.jobs(&addr, &["start", &job])?, job);
+    p.inspect_until(&addr, &job, |s| {
+        s["stdout"]["end"] == 5 && s["stderr"]["end"] == 3
+    })?;
+    p.reject(
+        &addr,
+        "observer",
+        &["observe", &job, "--stderr-offset", "0"],
+        "observer login refused",
+    )?;
+    // Neither stream can be read back at the first successful admission.
+    fs::write(p.server.join("gate"), b"")?;
+    p.inspect_until(&addr, &job, |s| {
+        s["stdout"]["eof"] == 11 && s["stderr"]["eof"] == 7
+    })?;
+    let actual = p
+        .jobs_client(&addr, "observer")
+        .args(["observe", &job, "--log-file", "observer.log"])
+        .output()?;
+    ensure!(actual.status.success(), "{actual:?}");
+    assert!(
+        actual.stdout.is_empty() && actual.stderr.is_empty(),
+        "{actual:?}"
+    );
+    Ok(())
+}

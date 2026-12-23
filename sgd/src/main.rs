@@ -8,7 +8,7 @@
 //!
 //! # Follow the first keystroke
 //!
-//! 1. [Startup](fn@main) selects one Unix account, a paired device, and a
+//! 1. [Startup](fn@main) selects one Unix account, paired devices, and a
 //!    trusted user CA. In [the event loop](server::serve), a successful
 //!    ping demonstrates a working transport. Opening a shell takes a
 //!    [separate, signed request](handshake).
@@ -49,6 +49,7 @@ mod server;
 #[cfg(target_os = "linux")]
 mod slot;
 mod terminal;
+mod verifier;
 mod worker;
 
 use std::{
@@ -90,6 +91,22 @@ struct Cli {
     /// Status grant lifetime from job claim, in seconds (1..=86400).
     #[arg(long, requires = "status_reader", value_parser = clap::value_parser!(u32).range(1..=86400))]
     status_seconds: Option<u32>,
+    /// Allow this distinct certified key to observe job output read-only.
+    #[arg(long, requires_all = ["jobs", "observe_seconds"], value_name = "FINGERPRINT")]
+    output_observer: Option<Owner>,
+    /// Output observer grant lifetime from job claim, in seconds (1..=86400).
+    #[arg(long, requires = "output_observer", value_parser = clap::value_parser!(u32).range(1..=86400))]
+    observe_seconds: Option<u32>,
+    /// Only expose output collected by the listener after the first successful join.
+    #[arg(long, requires = "output_observer")]
+    observe_live: bool,
+    /// Bounded FIFO retention per output stream for the observer (960..=1048576).
+    #[arg(long, requires = "output_observer", default_value_t = 65536, value_parser = clap::value_parser!(u32).range(960..=1_048_576))]
+    observe_bytes: u32,
+    /// Additional pinned peer WireGuard public key files (up to 15 extra peers).
+    /// All devices share the same account and login policy. Unavailable with privsep.
+    #[arg(long = "extra-peer", value_name = "PATH")]
+    extra_peer: Vec<PathBuf>,
     /// Accept OSC 7577 resume hints for this exact program ID. Repeat to
     /// allow more IDs. Ordinary PTYs only. This never launches a program.
     #[arg(long, value_name = "ID", value_parser = resume_id)]
@@ -239,6 +256,14 @@ fn restrict_exec(required: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ObserverConfig {
+    subject: Owner,
+    lifetime: Duration,
+    live_only: bool,
+    max_bytes: usize,
+}
+
 /// Local enrollment for the experimental jobs listener.
 ///
 /// The owner may operate the job. A separately enrolled reader has a
@@ -249,6 +274,7 @@ fn restrict_exec(required: bool) -> Result<()> {
 struct JobPolicy {
     owner: Option<Owner>,
     reader: Option<(Owner, Duration)>,
+    observer: Option<ObserverConfig>,
 }
 
 impl Cli {
@@ -265,7 +291,9 @@ impl Cli {
             }
             _ => {
                 ensure!(
-                    self.job_owner.is_none() && self.status_reader.is_none(),
+                    self.job_owner.is_none()
+                        && self.status_reader.is_none()
+                        && self.output_observer.is_none(),
                     "job policy requires a listener"
                 );
                 None
@@ -286,7 +314,42 @@ impl Cli {
         } else {
             None
         };
-        Ok(JobPolicy { owner, reader })
+        let observer = if let Some(subject) = self.output_observer {
+            let pin = owner.context("--output-observer requires --job-owner")?;
+            ensure!(
+                subject.is_sha256() && subject != pin,
+                "expected a distinct SHA256 observer fingerprint"
+            );
+            let seconds = self.observe_seconds.context("missing observer lifetime")?;
+            Some(ObserverConfig {
+                subject,
+                lifetime: Duration::from_secs(seconds.into()),
+                live_only: self.observe_live,
+                max_bytes: self.observe_bytes as usize,
+            })
+        } else {
+            None
+        };
+        Ok(JobPolicy {
+            owner,
+            reader,
+            observer,
+        })
+    }
+
+    fn validate_extra_peer(&self) -> Result<()> {
+        if !self.extra_peer.is_empty() {
+            ensure!(
+                self.command.is_none(),
+                "--extra-peer requires an ordinary listener"
+            );
+            ensure!(
+                self.extra_peer.len() < shellguard_protocol::MAX_PEERS,
+                "too many --extra-peer entries (max {})",
+                shellguard_protocol::MAX_PEERS - 1
+            );
+        }
+        Ok(())
     }
 }
 
@@ -299,6 +362,7 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     cli.validate_resume_allow()?;
     let policy = cli.job_policy()?;
+    cli.validate_extra_peer()?;
 
     // Apply the local execution policy even when a helper was invoked
     // directly. In privsep the listener and monitor keep their restriction
@@ -383,11 +447,20 @@ fn main() -> Result<()> {
 
     if cli.jobs {
         let reader = policy.reader;
+        let observer = policy.observer;
         sessions.enable_jobs(policy)?;
         if let Some((_, lifetime)) = reader {
             eprintln!(
                 "sgd: status reader enabled for {}s from claim, SIGUSR1 revokes",
                 lifetime.as_secs()
+            );
+        }
+        if let Some(obs) = observer {
+            eprintln!(
+                "sgd: output observer enabled for {}s from claim (live_only={}, retain={}B), SIGUSR1 revokes",
+                obs.lifetime.as_secs(),
+                obs.live_only,
+                obs.max_bytes
             );
         }
         eprintln!("sgd: experimental jobs listener, one operation per instance");
@@ -399,13 +472,22 @@ fn main() -> Result<()> {
     let authority = Authority::load(&cli.user_ca.unwrap_or_else(|| dir.join("user_ca.pub")))?;
     let socket = UdpSocket::bind(cli.listen).with_context(|| format!("bind {}", cli.listen))?;
     let bound = socket.local_addr()?;
-    let link = Link::new_with_protocol(
-        socket,
-        None,
-        keys::secret(&dir)?,
-        keys::peer(&dir)?,
-        protocol,
-    )?;
+    let secret = keys::secret(&dir)?;
+    let mut peers = vec![keys::peer(&dir)?];
+    for path in &cli.extra_peer {
+        let key = keys::peer_file(path)?;
+        ensure!(
+            !peers.contains(&key),
+            "duplicate peer key in {}",
+            path.display()
+        );
+        peers.push(key);
+    }
+    let link = if peers.len() == 1 {
+        Link::new_with_protocol(socket, None, secret, peers[0], protocol)?
+    } else {
+        Link::new_server_with_peers(socket, secret, &peers, protocol)?
+    };
 
     #[cfg(target_os = "linux")]
     eprintln!(
@@ -433,9 +515,84 @@ fn handshake_selection() {
     assert!(hybrid.is_err());
 }
 
+#[test]
+fn extra_peer_is_repeatable() {
+    let cli = Cli::try_parse_from([
+        "sgd",
+        "--extra-peer",
+        "/etc/shellguard/peer-b.pub",
+        "--extra-peer",
+        "/etc/shellguard/peer-c.pub",
+    ])
+    .unwrap();
+    assert_eq!(
+        cli.extra_peer,
+        vec![
+            PathBuf::from("/etc/shellguard/peer-b.pub"),
+            PathBuf::from("/etc/shellguard/peer-c.pub"),
+        ]
+    );
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_observer_requires_explicit_scoped_enrollment() {
+        let owner = Owner::Sha256([1; 32]).to_string();
+        let observer = Owner::Sha256([3; 32]).to_string();
+        let args = [
+            "sgd",
+            "--jobs",
+            "--output-observer",
+            &observer,
+            "--observe-seconds",
+            "60",
+        ];
+        let parse =
+            |extra: &[&str]| Cli::try_parse_from(args.iter().copied().chain(extra.iter().copied()));
+        assert!(parse(&[]).unwrap().job_policy().is_err());
+        assert!(
+            parse(&["--job-owner", &observer])
+                .unwrap()
+                .job_policy()
+                .is_err()
+        );
+        let ok = parse(&[
+            "--job-owner",
+            &owner,
+            "--observe-live",
+            "--observe-bytes",
+            "4096",
+        ])
+        .unwrap()
+        .job_policy()
+        .unwrap();
+        let cfg = ok.observer.unwrap();
+        assert!(cfg.live_only);
+        assert_eq!(cfg.max_bytes, 4096);
+        assert_eq!(cfg.lifetime, Duration::from_secs(60));
+        assert!(
+            Cli::try_parse_from(args.iter().copied().chain([
+                "--job-owner",
+                &owner,
+                "--observe-bytes",
+                "959"
+            ]))
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "sgd",
+                "--output-observer",
+                &observer,
+                "--observe-seconds",
+                "60"
+            ])
+            .is_err()
+        );
+    }
 
     #[test]
     fn resume_hints_require_explicit_local_ids_and_an_ordinary_listener() {
@@ -612,5 +769,63 @@ mod tests {
                 .unwrap()
                 .no_new_privs
         );
+    }
+
+    #[test]
+    fn extra_peer_rejected_on_privsep_and_helpers() {
+        let subject = Owner::Sha256([1; 32]).to_string();
+
+        // Permitted on ordinary listener
+        let ordinary = Cli::try_parse_from(["sgd", "--extra-peer", "/etc/sg/b.pub"]).unwrap();
+        assert!(ordinary.validate_extra_peer().is_ok());
+
+        // Privsep enrollment authorizes a single device.
+        let privsep = Cli::try_parse_from([
+            "sgd",
+            "--extra-peer",
+            "/etc/sg/b.pub",
+            "privsep",
+            "--login",
+            "alice",
+            "--subject",
+            &subject,
+            "--tty-gid",
+            "42",
+            "--monitor",
+            "watcher",
+        ])
+        .unwrap();
+        assert!(privsep.validate_extra_peer().is_err());
+
+        // Rejected on all non-listener subcommands
+        let helpers: &[&[&str]] = &[
+            &["init"],
+            &["slot-worker", "--listener", "guard", "--tty-gid", "42"],
+            &["slot-monitor", "--listener", "guard", "--max-seconds", "60"],
+            &[
+                "pty-worker",
+                "--interactive",
+                "--valid-after",
+                "1",
+                "--valid-before",
+                "2",
+            ],
+            &["pipe-worker"],
+            &["pipe-exec"],
+        ];
+        for sub in helpers {
+            let cli = Cli::try_parse_from(
+                ["sgd", "--extra-peer", "/etc/sg/b.pub"]
+                    .into_iter()
+                    .chain(sub.iter().copied()),
+            )
+            .unwrap();
+            let err = cli.validate_extra_peer().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("--extra-peer requires an ordinary listener"),
+                "unexpected error for {sub:?}: {err}"
+            );
+        }
     }
 }

@@ -13,3 +13,7 @@ pub mod login;
 pub mod pipe;
 #[cfg(feature = "terminal")]
 pub mod session;
+
+/// Minimum time between verification starts across peers, independently
+/// for login signatures and handover proofs.
+pub const VERIFY_INTERVAL: core::time::Duration = core::time::Duration::from_millis(100);

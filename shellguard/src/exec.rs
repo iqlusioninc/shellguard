@@ -29,13 +29,14 @@ use nix::{
     poll::{PollFd, PollFlags, poll},
     unistd::read,
 };
-use shellguard_client::pipe::Streams;
+use shellguard_client::{jobs::Observer, pipe::Streams};
 use shellguard_protocol::{
     Delivery, Hash, Link, LoginReply, MAX_INPUT, Msg, Scope, SessionRequest,
     auth::Identity,
     handover::Point,
+    jobs::{JobRef, OBSERVE_SLOT, ObserveMessage, Reply, Request},
     keys::random,
-    parse,
+    parse, parse_jobs,
     pipe::{Exit, Message, OUTPUTS, Output, WINDOW},
 };
 use std::{
@@ -120,6 +121,35 @@ impl Sink {
         // A full queue leaves the frame at the head of this stream.
         // The next poll can still drain the other stream and service stdin.
         streams.queue_output(stream, |bytes| {
+            match queue.try_send(Zeroizing::new(bytes.to_vec())) {
+                Ok(()) => Ok(true),
+                Err(TrySendError::Full(_)) => Ok(false),
+                Err(TrySendError::Disconnected(_)) => bail!("output pipe closed"),
+            }
+        })
+    }
+
+    fn for_observer(stderr: impl AsFd) -> Result<[Self; 2]> {
+        // Diagnostics can follow remote stderr EOF, including a retention
+        // gap on stdout. Only stdout may release its standard descriptor.
+        Ok([Self::new(io::stdout(), true)?, Self::new(stderr, false)?])
+    }
+
+    fn pump_observer(&mut self, observer: &mut Observer, stream: Output) -> Result<()> {
+        let Some(queue) = &self.queue else {
+            return Ok(());
+        };
+        for result in self.writes.try_iter() {
+            observer.written(stream, result?)?;
+        }
+        if observer.output_closed(stream) {
+            self.queue = None;
+            if self.release_stdio {
+                rustix::stdio::dup2_stdout(File::create("/dev/null")?)?;
+            }
+            return Ok(());
+        }
+        observer.queue_output(stream, |bytes| {
             match queue.try_send(Zeroizing::new(bytes.to_vec())) {
                 Ok(()) => Ok(true),
                 Err(TrySendError::Full(_)) => Ok(false),
@@ -373,6 +403,164 @@ pub fn run(
     }
 }
 
+/// Stream command output read-only with a dedicated observer certificate.
+/// Interrupts or local sink failures send `Leave` without affecting the job.
+pub fn observe(
+    mut link: Link,
+    user: &str,
+    identity: Identity,
+    job: JobRef,
+    offsets: [Option<u64>; 2],
+    mut remote_stderr: Option<File>,
+) -> Result<i32> {
+    let shutdown = Shutdown::listen()?;
+    let stdin = io::stdin();
+    let background = nix::unistd::tcgetpgrp(&stdin).is_ok_and(|pg| pg != nix::unistd::getpgrp());
+    let _tty = (stdin.is_terminal() && !background)
+        .then(|| client::Tty::enter(stdin.as_fd()))
+        .transpose()?;
+    let request = SessionRequest::Jobs(Request::Observe(job, offsets));
+    let mut observer = Observer::new(offsets);
+    let mut sinks: Option<[Sink; 2]> = None;
+    let (binding, session, key) =
+        match client::authenticate(&mut link, user, &identity, (0, 0), request, Some(&shutdown))? {
+            Admission::Attached {
+                binding,
+                session,
+                key,
+                number: OBSERVE_SLOT,
+            } => (binding, session, key),
+            Admission::Jobs {
+                reply: Reply::ObserveGap(_, [stdout, stderr]),
+                ..
+            } => {
+                bail!("requested offset evicted (first available: stdout={stdout} stderr={stderr})")
+            }
+            Admission::Reply(LoginReply::Busy) => bail!("another observer is already attached"),
+            Admission::Reply(LoginReply::Unavailable) => {
+                bail!("job or requested observer offsets unavailable")
+            }
+            _ => bail!("observer login refused"),
+        };
+    drop(identity);
+    let mut approved = Point { binding, epoch: 0 };
+    let start = Instant::now();
+    let mut last_reply = start;
+    loop {
+        let scope = Scope {
+            id: session,
+            epoch: approved.epoch,
+        };
+        link.tick()?;
+        let now = Instant::now();
+        for _ in 0..64 {
+            let Some((received, packet)) = link.recv()? else {
+                break;
+            };
+            if received != approved.binding || link.sending_binding() != Some(approved.binding) {
+                continue;
+            }
+            match parse_jobs(&packet) {
+                Some(Msg::Observe(s, message)) if s == scope => {
+                    if let Err(error) = observer.receive(message) {
+                        leave_observer(&mut link, approved.binding, scope);
+                        return Err(error);
+                    }
+                    if sinks.is_none() && observer.outputs_ready() {
+                        sinks = Some(match remote_stderr.take() {
+                            Some(pipe) => Sink::for_observer(pipe)?,
+                            None => Sink::for_observer(io::stderr())?,
+                        });
+                    }
+                    last_reply = now;
+                }
+                Some(Msg::Unavailable(s)) if s == scope => {
+                    bail!("observer attachment expired or revoked")
+                }
+                _ => {}
+            }
+        }
+        let progress = shutdown.check().and_then(|_| {
+            if let Some(sinks) = &mut sinks {
+                for (sink, stream) in sinks.iter_mut().zip(OUTPUTS) {
+                    sink.pump_observer(&mut observer, stream)?;
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = progress {
+            leave_observer(&mut link, approved.binding, scope);
+            return Err(error).context("observer interrupted");
+        }
+        if let Some(gap) = observer.gap() {
+            leave_observer(&mut link, approved.binding, scope);
+            let out = gap[0].map_or_else(|| "none".into(), |n| n.to_string());
+            let err = gap[1].map_or_else(|| "none".into(), |n| n.to_string());
+            bail!("observer fell behind retention (first available: stdout={out} stderr={err})");
+        }
+        if let Some(truncated) = observer.finished() {
+            leave_observer(&mut link, approved.binding, scope);
+            if truncated {
+                bail!("observed output may be incomplete (job stopped or failed)");
+            }
+            return Ok(0);
+        }
+        ensure!(
+            last_reply.elapsed() < Duration::from_secs(60),
+            "no reply for 60 seconds"
+        );
+        let elapsed = now.duration_since(start);
+        let Some(local) = link.sending_binding() else {
+            if observer.ping_due(elapsed) {
+                Msg::Ping(random()?).send_on(&mut link, approved.binding)?;
+            }
+            thread::sleep(TURN);
+            continue;
+        };
+        if local != approved.binding {
+            approved = continuity::handover(&mut link, session, approved, local, &key, &shutdown)?;
+            observer.resend();
+            continue;
+        }
+        observer.pump(elapsed, |message| {
+            let msg = Msg::Observe(scope, message);
+            Ok(matches!(msg.send_on(&mut link, local)?, Delivery::Sent(_)))
+        })?;
+        thread::sleep(TURN);
+    }
+}
+
+fn leave_observer(link: &mut Link, binding: Hash, scope: Scope) {
+    let start = Instant::now();
+    let mut next = start;
+    let msg = Msg::Observe(scope, ObserveMessage::Leave);
+    while start.elapsed() < Duration::from_millis(750) {
+        if link.tick().is_err() {
+            break;
+        }
+        if Instant::now() >= next {
+            if !matches!(
+                msg.send_on(link, binding),
+                Ok(Delivery::Sent(_) | Delivery::Retry)
+            ) {
+                break;
+            }
+            next = Instant::now() + RETRY;
+        }
+        match link.recv() {
+            Ok(Some((source, data)))
+                if source == binding
+                    && link.sending_binding() == Some(binding)
+                    && matches!(parse_jobs(&data), Some(Msg::Closed(s, _)) if s == scope) =>
+            {
+                break;
+            }
+            Err(_) => break,
+            _ => thread::sleep(TURN),
+        }
+    }
+}
+
 /// Retry the final receipt briefly. Losing it cannot invalidate a result
 /// for which we already have both complete streams and the exit reason.
 fn close(link: &mut Link, binding: Hash, scope: Scope, message: Message<'_>) {
@@ -408,6 +596,14 @@ fn close(link: &mut Link, binding: Hash, scope: Scope, message: Message<'_>) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn observer_keeps_redirected_stderr_for_diagnostics() -> anyhow::Result<()> {
+        let (_, writer) = nix::unistd::pipe()?;
+        let [_, stderr] = super::Sink::for_observer(writer)?;
+        assert!(!stderr.release_stdio);
+        Ok(())
+    }
+
     #[test]
     fn escape_controls_only_on_terminal_destinations() {
         assert_eq!(

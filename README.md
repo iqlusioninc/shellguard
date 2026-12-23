@@ -21,7 +21,7 @@ or [browse the documentation by topic](docs/README.md).
 
 ## Before you try it
 
-ShellGuard pairs one WireGuard peer with one unprivileged Unix account.
+By default, ShellGuard pairs one WireGuard peer with one unprivileged Unix account.
 **Only use disposable keys, a dedicated test CA, and an isolated test account.**
 By default the shell shares the daemon's UID and can read its keys. Certificate
 expiry ends live access. The job can survive for a fresh login. The default
@@ -238,6 +238,7 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg sessions [-i KEY] [-p PORT] [USER@]HOST[:PORT]` | Authenticate and list sessions without opening a PTY. |
 | `sg jobs HOST ACTION` | [Submit, inspect or recover one operation](#recover-one-operation) on a dedicated listener. |
 | `sg jobs -i KEY HOST status JOB [--json]` | [Read lifecycle status](#grant-status-access) with a separately enrolled key. |
+| `sg jobs -i KEY HOST observe JOB` | [Follow stdout and stderr](#grant-output-observation) using a read-only observer key. |
 | `sgd --jobs` | Opt in to the one-operation experiment. Place `--jobs` before `privsep` when using a managed slot. |
 | `sgd init` | Create server keys and print the public key. |
 | `sgd [--listen IP:PORT]` | Listen as the current account until the last job closes. The default is `127.0.0.1:51821`. |
@@ -258,8 +259,16 @@ Prefer `init` or `genkey --output` for key files. Redirection opens or
 truncates a file before `sg` runs. The client refuses to print private keys
 to a terminal or a regular file with group or other permissions.
 
-When loading `private.key`, `peer.pub`, and the CA pin, both the file and
-the directories traversed must belong to root or the effective user.
+An ordinary listener can pair up to 15 additional devices. Repeat
+`sgd --extra-peer PATH` once per additional WireGuard public key file.
+Each device needs a distinct key. All devices share the **same account,
+CA, and user authorization policy**. A device used for discovery can also
+request any other operation with the appropriate user credentials. Only
+enroll devices trusted for that policy. Linux `sgd privsep` rejects
+`--extra-peer` and retains its single device pin.
+
+For `private.key`, `peer.pub`, additional pins, and the CA pin, the file
+and all directories traversed must belong to root or the effective user.
 They must have no group or other write bits. A root-owned sticky directory
 such as `/tmp` can occur above the containing directory. Use regular files,
 physical paths without symlinks or `..`, and owner-only private keys.
@@ -470,17 +479,56 @@ operations, see the ready token, read output, attach or change a job.
 The grant lasts 1 to 86,400 seconds from the first successful shell claim
 or command reservation. Queries and certificate renewal never reset it.
 Each query also requires a valid certificate. Send `SIGUSR1` **only to a
-listener configured with a status reader** to revoke access for the rest
-of that process, including cached replies. The owner keeps the job.
+listener configured with a status reader or an output observer**. It
+revokes both grants, including access to cached replies, for the rest
+of that process. The owner keeps the job.
 Remove `--status-reader` and `--status-seconds` before restarting to
 prevent a grant on a future job. Keep `--job-owner` or `privsep --subject`
 to preserve the owner pin.
 
-This experiment uses separate SSH keys on **one trusted paired device**.
-Use them in sequence. Do not copy the device private key to another user
-or put the owner's credentials in the reader's reach. A second client
-can disrupt transport to an active driver. There is no simultaneous
-viewer or separate peer routing yet.
+Use separate SSH keys. Keep the owner's credentials out of the reader's
+reach. On a single paired device, use the clients in sequence because they
+can displace each other's transport. For separate devices, use distinct
+device pins and remember that both devices share the listener's login policy.
+Status access does not grant access to output.
+
+### Grant output observation
+
+A jobs listener can also enroll a dedicated signing key to stream a
+command's stdout and stderr read-only with its own independent cursor and
+retention window. On the CA host, issue a certificate with exactly one
+principal and no extensions:
+
+```sh
+ssh-keygen -s user_ca -I build-observer -n shellguard-observe:alice -O clear -V +10m observer.pub
+```
+
+Place `observer-cert.pub` next to the observer's private key. Verify its
+public key fingerprint with `ssh-keygen -E sha256 -lf observer.pub`.
+On the listener host, set `observer` to that `SHA256:...` fingerprint.
+It must differ from the owner's fingerprint.
+
+Start the jobs listener with `--job-owner "$owner"`, `--output-observer "$observer"`,
+and `--observe-seconds 300`. Add `--observe-live` to latch a floor at the
+observer's first successful admission. Only bytes collected by the
+listener after that cutoff are available, even after rekey. Data already
+written by the child can still be waiting in an OS pipe when the owner
+window is full. This policy cannot enforce a cutoff by child write time.
+
+Set `--observe-bytes` (default `65536`, range
+`960..=1048576`) to bound the per-stream FIFO buffer retained for the
+observer without applying backpressure to the child process or the owner.
+
+```sh
+sg jobs -i ./observer alice@host observe "$job"
+```
+
+Pass `--stdout-offset` and `--stderr-offset` to resume at explicit byte
+offsets. If retention overtakes a slow observer or an explicit offset has
+been evicted, the observer fails explicitly and reports the first
+available offsets instead of skipping bytes silently. Send `SIGUSR1` to
+revoke observer and status access (including cached replies) without
+affecting the owner, the running job, or primary retained output.
 
 ### Stopping and collecting
 
@@ -534,8 +582,8 @@ See the [security limits](docs/DESIGN.md#one-operation-per-listener) and
 
 ## Detach, resume, and expiry
 
-An ordinary listener keeps up to four shells for its Unix account and
-paired peer. A privsep listener can retain just one.
+An ordinary listener keeps up to four shells across all paired devices for
+its Unix account. A privsep listener can retain just one.
 The client prints a shell number on each login. Press Ctrl-] by itself to
 detach when input is acknowledged. The client retries a lost detach receipt.
 If detach is unconfirmed, run `sg sessions HOST` to check whether the job

@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use crate::{
-    handshake::{Admission, LoginDelivery, OwnerGrant, StatusAnswer, StatusQuery},
+    handshake::{Admission, LoginDelivery, ObserverGrant, OwnerGrant, StatusAnswer, StatusQuery},
     reply::ServerLink,
     server::Sessions,
 };
@@ -17,4 +17,12 @@ fn reader(sessions: &Sessions, query: StatusQuery) -> Option<StatusAnswer> {
 
 fn deliver(sessions: &Sessions, link: &mut ServerLink, reply: LoginDelivery) -> anyhow::Result<()> {
     sessions.send_login(link, reply)
+}
+
+
+fn observe(sessions: &mut Sessions, grant: ObserverGrant) -> anyhow::Result<()> {
+    if let Some(slot) = sessions.observer_slot() {
+        let _answer = grant.join(slot)?;
+    }
+    Ok(())
 }

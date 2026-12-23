@@ -135,6 +135,21 @@ struct StatusReader<O> {
     lifetime: Duration,
 }
 
+/// Fixed host policy for one independent read-only output observer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ObserverPolicy<O> {
+    pub subject: O,
+    pub lifetime: Duration,
+    pub live_only: bool,
+}
+
+struct ObserverGrant<O> {
+    subject: O,
+    lifetime: Duration,
+    live_only: bool,
+    floor: Option<[u64; 2]>,
+}
+
 /// Opaque snapshot for the login cache. Resolve it against the same
 /// window and live grant before the first send and on every retry.
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -142,6 +157,21 @@ pub struct StatusReceipt {
     window: Id,
     pub(crate) job: JobRef,
     summary: Summary,
+}
+
+/// Opaque gap snapshot for the login cache. Resolve it against the same
+/// window and live observer grant before the first send and on every retry.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub struct ObserveGapReceipt {
+    window: Id,
+    pub(crate) job: JobRef,
+    available: [u64; 2],
+}
+
+impl core::fmt::Debug for ObserveGapReceipt {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("ObserveGapReceipt { .. }")
+    }
 }
 
 // Formatting an Admission must not disclose the snapshot or its selectors,
@@ -161,6 +191,7 @@ impl core::fmt::Debug for StatusReceipt {
 pub struct Window<O, B> {
     owner: O,
     reader: Option<StatusReader<O>>,
+    observer: Option<ObserverGrant<O>>,
     id: Id,
     until: Duration,
     record: Option<Record<B>>,
@@ -180,6 +211,7 @@ impl<O: Eq, B: Eq> Window<O, B> {
         Self {
             owner,
             reader: None,
+            observer: None,
             id,
             until: now.saturating_add(ADMISSION),
             record: None,
@@ -197,11 +229,44 @@ impl<O: Eq, B: Eq> Window<O, B> {
         subject: O,
         lifetime: Duration,
     ) -> Option<Self> {
-        if subject == owner || lifetime.is_zero() {
-            return None;
-        }
+        Self::with_readers(owner, id, now, Some((subject, lifetime)), None)
+    }
+
+    /// Enroll distinct status and/or output observer subjects at window creation.
+    /// Grants never replace or extend within a window.
+    pub fn with_readers(
+        owner: O,
+        id: Id,
+        now: Duration,
+        status: Option<(O, Duration)>,
+        observer: Option<ObserverPolicy<O>>,
+    ) -> Option<Self> {
+        let reader = match status {
+            Some((subject, lifetime)) => {
+                if subject == owner || lifetime.is_zero() {
+                    return None;
+                }
+                Some(StatusReader { subject, lifetime })
+            }
+            None => None,
+        };
+        let observer = match observer {
+            Some(policy) => {
+                if policy.subject == owner || policy.lifetime.is_zero() {
+                    return None;
+                }
+                Some(ObserverGrant {
+                    subject: policy.subject,
+                    lifetime: policy.lifetime,
+                    live_only: policy.live_only,
+                    floor: None,
+                })
+            }
+            None => None,
+        };
         Some(Self {
-            reader: Some(StatusReader { subject, lifetime }),
+            reader,
+            observer,
             ..Self::new(owner, id, now)
         })
     }
@@ -209,6 +274,96 @@ impl<O: Eq, B: Eq> Window<O, B> {
     /// Revoke permanently, including outstanding status receipts.
     pub fn revoke_status(&mut self) {
         self.reader = None;
+    }
+
+    /// Revoke the output observer grant permanently for this window.
+    pub fn revoke_observer(&mut self) {
+        self.observer = None;
+    }
+
+    /// True while the enrolled observer grant is active for this exact job.
+    pub fn observer_live(&self, job: JobRef, now: Duration) -> bool {
+        let Some(observer) = &self.observer else {
+            return false;
+        };
+        let Some(record) = &self.record else {
+            return false;
+        };
+        record.job == job
+            && matches!(record.phase, Phase::Spent(Some(_)))
+            && now
+                .checked_sub(record.claimed)
+                .is_some_and(|elapsed| elapsed < observer.lifetime)
+    }
+
+    /// Check whether `subject` holds a live observer grant for `job` without
+    /// latching any live-only floor.
+    pub fn is_observer(&self, subject: &O, job: JobRef, now: Duration) -> bool {
+        self.observer_live(job, now)
+            && self
+                .observer
+                .as_ref()
+                .is_some_and(|o| subject == &o.subject)
+    }
+
+    /// Build a cacheable gap receipt bound to this window and job.
+    pub fn observe_gap_receipt(
+        &self,
+        job: JobRef,
+        available: [u64; 2],
+        now: Duration,
+    ) -> Option<ObserveGapReceipt> {
+        self.observer_live(job, now).then_some(ObserveGapReceipt {
+            window: self.id,
+            job,
+            available,
+        })
+    }
+
+    /// Recheck the window and live observer grant before sending or retrying
+    /// a cached gap response.
+    pub fn resolve_observe_gap(&self, receipt: ObserveGapReceipt, now: Duration) -> Option<Reply> {
+        if self.id != receipt.window || !self.observer_live(receipt.job, now) {
+            return None;
+        }
+        Some(Reply::ObserveGap(receipt.job, receipt.available))
+    }
+
+    /// Preview the floor used to validate both streams. A refused request
+    /// must leave the first successful admission free to choose a later floor.
+    pub fn observer_floor(
+        &self,
+        subject: &O,
+        job: JobRef,
+        now: Duration,
+        ends: impl FnOnce() -> [u64; 2],
+    ) -> Option<[u64; 2]> {
+        if !self.is_observer(subject, job, now) {
+            return None;
+        }
+        let observer = self.observer.as_ref()?;
+        Some(if observer.live_only {
+            observer.floor.unwrap_or_else(ends)
+        } else {
+            [0, 0]
+        })
+    }
+
+    /// Commit the live-only floor after validating the requested offsets
+    /// and preparing the attachment. Supply the ends used for the preview.
+    pub fn authorize_observe(
+        &mut self,
+        subject: &O,
+        job: JobRef,
+        now: Duration,
+        ends: impl FnOnce() -> [u64; 2],
+    ) -> Option<[u64; 2]> {
+        let floor = self.observer_floor(subject, job, now, ends)?;
+        let observer = self.observer.as_mut()?;
+        if observer.live_only {
+            observer.floor = Some(floor);
+        }
+        Some(floor)
     }
 
     fn readable(&self, job: JobRef, now: Duration) -> Option<&Record<B>> {

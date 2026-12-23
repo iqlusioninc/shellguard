@@ -25,7 +25,7 @@ pub use session::*;
 pub use transport::Link;
 #[cfg(feature = "test-driver")]
 pub use transport::TestAction;
-pub use transport::{HandshakeProtocol, MAX_DATAGRAM, Packet, Peer, Timestamp};
+pub use transport::{HandshakeProtocol, MAX_DATAGRAM, MAX_PEERS, Packet, Peer, Timestamp};
 
 #[cfg(feature = "std")]
 use anyhow::{Context, Result};

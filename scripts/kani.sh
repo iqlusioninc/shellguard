@@ -45,7 +45,8 @@ verify libraries '{
     "login::proofs::shikaku::retry_step_preserves_the_original_decision": 9,
     "login::proofs::status_does_not_change_owner_recovery": 7,
     "login::proofs::welcome_requires_current_certificate_when_recorded": 2,
-    "login::proofs::welcome_retry_requires_the_original_live_exchange": 2
+    "login::proofs::welcome_retry_requires_the_original_live_exchange": 2,
+    "login::proofs::observer_welcome_retry_requires_the_original_live_exchange": 2
 }' cargo kani --lib --no-default-features \
     -p shellguard-protocol -p shellguard-server -Z stubbing
 

@@ -1,9 +1,12 @@
-//! Compare status disclosures with a policy that sees only generated
+//! Compare status and observer disclosures with a policy that sees only generated
 //! events. Synthetic proof bytes stand for a successful verifier result.
 //!
 //! Fixture: shikaku-lang/shikaku at d0ff4f376c352276aa1caa31b7198a6e54f8210221b7cf6471360d10c08bb13e.
 //! From its lean directory: lake env lean --run Main.lean compile ../examples/status.shikaku status.shk
 //! Compare with lean/Shikaku/Status.lean (program, cost, decision_iff).
+
+#[path = "shikaku/peer_slots.rs"]
+mod peer_slots;
 
 use shellguard_protocol::{
     Id, LoginReply, MAX_PAYLOAD, Msg, SessionRequest,
@@ -17,6 +20,9 @@ use shellguard_server::{
 };
 use shikaku::{Facts, Program};
 use std::{sync::LazyLock, time::Duration};
+
+#[path = "shikaku/observer.rs"]
+mod observer;
 
 static STATUS: LazyLock<Program<'static>> =
     LazyLock::new(|| Program::validate(include_bytes!("shikaku/status.shk")).unwrap());
@@ -59,12 +65,23 @@ const FIRST: Sample = Sample {
 };
 
 fn allowed(owner: u64, subject: u64, job: JobRef, lifetime: u64, t: Sample) -> bool {
+    grant_allowed(READER, owner, subject, job, lifetime, t)
+}
+
+fn grant_allowed(
+    reader: u64,
+    owner: u64,
+    subject: u64,
+    job: JobRef,
+    lifetime: u64,
+    t: Sample,
+) -> bool {
     // Follow the entry table in status.shikaku. An error is a broken
     // fixture, never a denial that could make the comparison pass.
     let facts = Facts {
         flags: &[t.bound, t.revoked],
         words: &[
-            READER, owner, subject, FROM, t.unix, UNTIL, CLAIM, lifetime, t.elapsed,
+            reader, owner, subject, FROM, t.unix, UNTIL, CLAIM, lifetime, t.elapsed,
         ],
         ids: &[job.0, JOB.0, t.window, WINDOW],
     };
@@ -170,10 +187,10 @@ fn receive_after_expiry_check(
     login.receive(now, path, (bytes, parse_jobs(bytes).unwrap()))
 }
 
-fn record_at(window: &Window<u64, u8>, recorded: Time) -> (Login<u8>, Admission) {
+fn verified(request: Request) -> (Login<u8>, shellguard_server::login::Decision<u8>) {
     let mut login = Login::default();
     let now = clock(ADMIT, Some(FROM));
-    let query = SessionRequest::Jobs(Request::Status(JOB));
+    let query = SessionRequest::Jobs(request);
     let hello = Msg::Hello(ATTEMPT, 0, 0, query);
     let Some(Action::Challenge(offer)) = receive(&mut login, now, PATH, hello) else {
         panic!("missing challenge");
@@ -184,8 +201,13 @@ fn record_at(window: &Window<u64, u8>, recorded: Time) -> (Login<u8>, Admission)
         Some(Action::Verify(_))
     ));
     let decision = login.finish(now.elapsed).unwrap();
+    (login, decision)
+}
+
+fn record_at(window: &Window<u64, u8>, recorded: Time) -> (Login<u8>, Admission) {
+    let (mut login, decision) = verified(Request::Status(JOB));
     let pending = window
-        .status(&READER, JOB, now.elapsed, || unreachable!())
+        .status(&READER, JOB, ns(ADMIT), || unreachable!())
         .unwrap();
     let reply = login.record(
         recorded,
@@ -304,6 +326,13 @@ struct Step {
     revoke: bool,
 }
 
+fn retry(login: &mut Login<u8>, now: Time, change: Change) -> Option<Action<u8>> {
+    let path = if change == Path { 2 } else { PATH };
+    let attempt = if change == Attempt { [8; 16] } else { ATTEMPT };
+    let proof: &[u8] = if change == Packet { b"other" } else { b"proof" };
+    receive(login, now, path, Msg::Proof(attempt, proof))
+}
+
 fn check(lifetime: u64, steps: &[Step]) {
     let mut original = claimed(WINDOW, lifetime);
     // Reuse the job deliberately to isolate the window check.
@@ -358,11 +387,8 @@ fn check(lifetime: u64, steps: &[Step]) {
             None
         };
 
-        let path = if change == Path { 2 } else { PATH };
-        let attempt = if change == Attempt { [8; 16] } else { ATTEMPT };
-        let proof: &[u8] = if change == Packet { b"other" } else { b"proof" };
         let target = if change == Window { &other } else { &original };
-        let actual = match receive(&mut login, now, path, Msg::Proof(attempt, proof)) {
+        let actual = match retry(&mut login, now, change) {
             None => None,
             Some(Action::Retry(ATTEMPT, Admission::Status(r))) => Some(
                 target
