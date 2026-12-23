@@ -349,6 +349,20 @@ impl Streams {
         self.next = Duration::ZERO;
     }
 
+    /// Sample after [Self::pump] or [Self::ping_due] in the same clock.
+    /// With the approved sending binding, also allow for input retries
+    /// and unsent frames left over after a bounded turn. With no binding
+    /// only the probe timer can make progress.
+    pub fn deadline(&self, ready: bool) -> Duration {
+        if ready && !self.closed {
+            self.input
+                .deadline()
+                .map_or(self.next, |t| self.next.min(t))
+        } else {
+            self.next
+        }
+    }
+
     /// When the transport has no sending binding, use the next poll
     /// interval for a ping instead. Returns true when a ping is due.
     pub fn ping_due(&mut self, now: Duration) -> bool {
@@ -397,6 +411,27 @@ mod tests {
         Output::{Stderr, Stdout},
         WINDOW,
     };
+
+    #[test]
+    fn an_input_retry_wakes_before_the_poll_only_when_ready() -> Result<()> {
+        let (spec, header) = Command::encode_bytes("job".parse().unwrap(), &[b"cat"], 10)?;
+        let mut streams = Streams::new(SessionRequest::Exec(spec), header)?;
+        let now = Duration::from_secs(4);
+        assert!(streams.ping_due(now));
+        assert_eq!(streams.deadline(false), now + RETRY);
+        assert_eq!(streams.deadline(true), Duration::ZERO);
+        streams.pump(now, |_| Ok(true))?;
+        assert_eq!(streams.deadline(true), now + Duration::from_millis(150));
+        assert_eq!(streams.deadline(false), now + RETRY);
+        streams.receive(Message::Status(Status {
+            input: spec.length.into(),
+            ..Status::default()
+        }))?;
+        assert_eq!(streams.deadline(true), now + RETRY);
+        streams.resend();
+        assert_eq!(streams.deadline(true), Duration::ZERO);
+        Ok(())
+    }
 
     #[test]
     fn deferred_prefix_cannot_release_stdin() -> Result<()> {

@@ -23,25 +23,23 @@
 //!
 //! [guide]: https://github.com/iqlusioninc/shellguard/blob/main/docs/JOBS.md
 
-use crate::{
-    Destination,
-    client::{self, Admission, TURN},
-};
+use crate::Destination;
 use anyhow::{Result, bail};
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
-use shellguard_client::jobs::Upload;
+use shellguard::{
+    client::{jobs::Upload, login::Admission},
+    tokio::{Cancellation, Link},
+};
 use shellguard_protocol::{
-    Hash, Id, Link, LoginReply, SessionName, SessionRequest,
+    Hash, Id, LoginReply, SessionName, SessionRequest,
     auth::Identity,
     jobs::{JobRef, OperationId, Reply, Request, State, Summary, Termination, parse_id},
-    keys, parse_jobs, pipe,
+    keys, pipe,
 };
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    thread,
-    time::Instant,
 };
 use zeroize::Zeroizing;
 
@@ -145,10 +143,11 @@ struct Control {
     link: Link,
     user: String,
     identity: Identity,
+    stop: Cancellation,
 }
 
 impl Jobs {
-    pub(crate) fn run(self, dir: &Path) -> Result<()> {
+    pub(crate) async fn run(self, dir: &Path) -> Result<()> {
         // Attach and recover open live sessions. Give the terminal or pipe
         // driver the exact job reference and let it own the entire exchange,
         // including any later handover. Control replies need no such loop.
@@ -156,7 +155,8 @@ impl Jobs {
             Action::Attach { job } => {
                 return self
                     .destination
-                    .run(dir, SessionRequest::Jobs(Request::Attach(job)));
+                    .run(dir, SessionRequest::Jobs(Request::Attach(job)))
+                    .await;
             }
             Action::Recover {
                 job,
@@ -166,13 +166,10 @@ impl Jobs {
             } => {
                 let request =
                     SessionRequest::Jobs(Request::Recover(job, [stdout_offset, stderr_offset]));
-                return self.destination.run_pipe(
-                    dir,
-                    request,
-                    Vec::new(),
-                    log_file,
-                    "recovery failed",
-                );
+                return self
+                    .destination
+                    .run_pipe(dir, request, Vec::new(), log_file, "recovery failed")
+                    .await;
             }
             Action::Observe {
                 job,
@@ -180,21 +177,20 @@ impl Jobs {
                 stderr_offset,
                 log_file,
             } => {
-                return self.destination.run_observe(
-                    dir,
-                    job,
-                    [stdout_offset, stderr_offset],
-                    log_file,
-                );
+                return self
+                    .destination
+                    .run_observe(dir, job, [stdout_offset, stderr_offset], log_file)
+                    .await;
             }
             action => action,
         };
 
-        let (link, user, identity) = self.destination.open(dir)?;
+        let (link, user, identity) = self.destination.open(dir).await?;
         let mut control = Control {
             link,
             user,
             identity,
+            stop: Cancellation::default(),
         };
 
         // Restrict machine-readable output to queries. Owner inspection
@@ -210,8 +206,8 @@ impl Jobs {
         let request = match action {
             Action::Prepare => Request::Window,
             Action::Shell { op, name } => Request::Shell(op, name, 80, 24),
-            Action::Reserve(submission) => return control.submit(submission, false),
-            Action::Submit(submission) => return control.submit(submission, true),
+            Action::Reserve(submission) => return control.submit(submission, false).await,
+            Action::Submit(submission) => return control.submit(submission, true).await,
             Action::Lookup { op, .. } => Request::Lookup(op),
             Action::Inspect { job, .. } => Request::Inspect(job),
             Action::Status { job, .. } => Request::Status(job),
@@ -220,7 +216,9 @@ impl Jobs {
                 generation,
                 argv,
             } => {
-                control.stage(job, generation, Zeroizing::new(pipe::Command::argv(&argv)?))?;
+                control
+                    .stage(job, generation, Zeroizing::new(pipe::Command::argv(&argv)?))
+                    .await?;
                 println!("staged");
                 return Ok(());
             }
@@ -230,7 +228,7 @@ impl Jobs {
                 // after losing the reply. Never synthesize a new challenge.
                 let token = match ready {
                     Some(token) => token,
-                    None => match control.inspect(job)? {
+                    None => match control.inspect(job).await? {
                         State::Ready(token, _) => token,
                         State::Command(..) => {
                             bail!("start already decided, use recover {job} to collect the result")
@@ -252,7 +250,7 @@ impl Jobs {
             }
         };
 
-        let (_, reply) = control.request(request)?;
+        let (_, reply) = control.request(request).await?;
         if as_json {
             println!("{}", query_json(request, reply)?);
             return Ok(());
@@ -297,15 +295,18 @@ fn unexpected<T>(reply: Reply) -> Result<T> {
 impl Control {
     /// A staging upload must keep the binding that authorized it. Return
     /// that binding alongside the reply even when a query needs only the reply.
-    fn request(&mut self, request: Request) -> Result<(Hash, Reply)> {
-        match client::authenticate(
-            &mut self.link,
-            &self.user,
-            &self.identity,
-            (0, 0),
-            SessionRequest::Jobs(request),
-            None,
-        )? {
+    async fn request(&mut self, request: Request) -> Result<(Hash, Reply)> {
+        let result = self
+            .link
+            .control(
+                SessionRequest::Jobs(request),
+                &self.stop,
+                |binding, nonce, operation| {
+                    self.identity.sign(binding, nonce, &self.user, operation)
+                },
+            )
+            .await?;
+        match result {
             Admission::Jobs { binding, reply } => Ok((binding, reply)),
             Admission::Reply(LoginReply::Denied) => bail!("job request denied"),
             Admission::Reply(LoginReply::Busy) => bail!("listener busy"),
@@ -317,8 +318,8 @@ impl Control {
         }
     }
 
-    fn inspect(&mut self, job: JobRef) -> Result<State> {
-        match self.request(Request::Inspect(job))?.1 {
+    async fn inspect(&mut self, job: JobRef) -> Result<State> {
+        match self.request(Request::Inspect(job)).await?.1 {
             Reply::Status(actual, state) if actual == job => Ok(state),
             reply => unexpected(reply),
         }
@@ -326,7 +327,7 @@ impl Control {
 
     /// Reserve the exact plan. With `upload`, also drive it to Ready.
     /// Both paths print the same job reference for the same reservation.
-    fn submit(mut self, submission: Submission, upload: bool) -> Result<()> {
+    async fn submit(mut self, submission: Submission, upload: bool) -> Result<()> {
         let Submission {
             op,
             job: name,
@@ -338,7 +339,7 @@ impl Control {
         // empty arguments, separators, and non-UTF-8 bytes agree exactly.
         let (spec, bytes) = pipe::Command::encode(name, &argv, timeout)?;
         let bytes = Zeroizing::new(bytes);
-        let job = match self.request(Request::Reserve(op, spec))?.1 {
+        let job = match self.request(Request::Reserve(op, spec)).await?.1 {
             Reply::Known(job) => job,
             Reply::DeadlineRefused => bail!(
                 "command reservation unavailable, try a shorter --timeout (requested {}s)",
@@ -350,8 +351,8 @@ impl Control {
         if upload {
             // Reserve compares the entire intent even on a retry. Inspect
             // recovers a lost final ACK or the current upload generation.
-            match self.inspect(job)? {
-                State::Reserved(generation, _) => self.stage(job, generation, bytes)?,
+            match self.inspect(job).await? {
+                State::Reserved(generation, _) => self.stage(job, generation, bytes).await?,
                 State::Ready(..) => (),
                 _ => bail!("job already decided, inspect {job}"),
             }
@@ -363,14 +364,19 @@ impl Control {
     /// Send the argument vector on the binding that admitted this upload.
     /// After a rekey, inspect the reservation for a new generation or a
     /// completed plan. An upload has no attachment key for a handover.
-    fn stage(mut self, job: JobRef, generation: u32, bytes: Zeroizing<Vec<u8>>) -> Result<()> {
+    async fn stage(
+        mut self,
+        job: JobRef,
+        generation: u32,
+        bytes: Zeroizing<Vec<u8>>,
+    ) -> Result<()> {
         let request = Request::Stage(
             job,
             generation,
             bytes.len() as u32,
             pipe::Command::digest(&bytes),
         );
-        let (binding, reply) = self.request(request)?;
+        let (binding, reply) = self.request(request).await?;
         drop(self.identity);
 
         // An accepted Stage consumes generation g and returns g + 1.
@@ -385,22 +391,8 @@ impl Control {
             reply => return unexpected(reply),
         };
 
-        let mut upload = Upload::new(job, id, binding, bytes)?;
-        let link = &mut self.link;
-        let start = Instant::now();
-        loop {
-            link.tick()?;
-            upload.transmit(start.elapsed(), |binding, message| {
-                message.send_on(link, binding)
-            })?;
-            if let Some((received, packet)) = link.recv()?
-                && let Some(msg) = parse_jobs(&packet)
-                && upload.accept(start.elapsed(), received, link.sending_binding(), msg)?
-            {
-                return Ok(());
-            }
-            thread::sleep(TURN);
-        }
+        let upload = Upload::new(job, id, binding, bytes)?;
+        self.link.upload(upload, &self.stop).await
     }
 }
 

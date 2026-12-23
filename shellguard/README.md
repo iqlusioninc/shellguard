@@ -12,6 +12,54 @@ keeps the shell running and sends the current screen when you reconnect.
 **Experimental.** Use disposable keys, a dedicated test CA, and an isolated
 Unix account. The remote shell and daemon run under the same UID.
 
+## Embed a client
+
+Use the library on an existing Tokio runtime with I/O and timers enabled.
+The default `cli` feature builds `sg`. Disable it to omit command-line
+parsing and Unix terminal control.
+
+```toml
+shellguard = { version = "0.1.0-pre", default-features = false, features = ["tokio"] }
+```
+
+The library re-exports the state machines as `shellguard::client` and the
+wire types as `shellguard::protocol`. Use `shellguard::tokio::Link::initiator`
+with an unconnected Tokio UDP socket, approved address, device secret,
+peer pin and handshake protocol. Check that local approval still holds,
+then call `link.connect()?`. Construction alone sends nothing.
+
+Use the same drivers as `sg` on a task owned by the host.
+
+- `link.terminal` consumes the link. On `Decision::Attached(shell)`, call
+  `shell.run(&mut host).await`. Implement `terminal::Host` to supply ordered
+  key, resize and detach events. The driver delivers complete validated
+  repaints, activity hints and acknowledged sizes. A detach succeeds
+  only on receipt of the matching answer.
+- `link.command` handles execution or recovery. Implement `pipe::Host`
+  for stdin and `pipe::OutputHost` for separate stdout and stderr. Accept
+  whole frames into bounded queues. Report completed original bytes only
+  after the destination writes them. An observer uses `link.observe` and
+  only the output interface. Escape untrusted bytes before terminal display.
+- `link.control` borrows the link for a session list or a specific job
+  request. Match each answer against its permit before disclosing it or
+  authorizing a follow-up. Use `link.upload` for an admitted argument upload.
+
+Supply a signer that checks the exact operation on every invocation.
+A lookup, inspection or status request can require a fresh signature
+after rekey. The attachment runs without the signer. One task owns the
+link and completes handover before resuming application traffic.
+
+Keep callbacks short. Only readiness waits race the network and timers.
+Preserve pending events when a wait is cancelled. Give each operation
+a fresh `Cancellation` and signal a clone to wake the owner. Dropping a
+future cannot confirm whether a remote effect took place.
+
+For custom drivers, `Link::new` accepts an existing fresh `Peer`. Call
+`tick` and `try_recv` on each wake. Use `begin` for a fresh ping or hello,
+keep the receive binding with a reply and pass it to `send_on`. Supply
+the earliest application deadline to `wait`. The link also accounts for
+the transport timer.
+
 ## Install
 
 ```sh

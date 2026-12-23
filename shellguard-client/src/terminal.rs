@@ -61,6 +61,9 @@ use shellguard_protocol::{
 };
 use zeroize::Zeroizing;
 
+const IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+const DETACH_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Resizes share the sequence space and backpressure of keyboard input.
 pub enum Record {
     /// One read of 1 to [`MAX_INPUT`] bytes. The buffer is wiped on drop.
@@ -233,12 +236,24 @@ impl Terminal {
         Ok(event)
     }
 
+    /// Next wake in the clock used by [Self::poll]. Sample after processing
+    /// this turn. Only [Action::Ready] enables input retries. While waiting
+    /// for a binding, an overdue key must not keep the host awake.
+    pub fn deadline(&self, ready: bool) -> Duration {
+        let next = self.next_pull.min(self.last_reply.saturating_add(IDLE));
+        if ready && self.pending() {
+            next.min(self.next_input)
+        } else {
+            next
+        }
+    }
+
     /// Call after processing arrivals, including on turns without a packet.
     /// The client gives up after 24 hours without a qualifying reply.
     /// The server separately tracks keyboard activity and job lifetime.
     pub fn poll(&mut self, now: Duration, local: Option<Hash>) -> Result<Action> {
         ensure!(
-            now.saturating_sub(self.last_reply) < Duration::from_secs(24 * 60 * 60),
+            now.saturating_sub(self.last_reply) < IDLE,
             "session timed out"
         );
         Ok(match local {
@@ -352,16 +367,18 @@ pub struct Detach {
 const UNCONFIRMED: &str = "detach unconfirmed, check sg sessions before reconnecting";
 
 impl Detach {
+    /// Next retry or the end of the original receipt window.
+    pub fn deadline(&self) -> Duration {
+        self.next.min(self.start.saturating_add(DETACH_TIMEOUT))
+    }
+
     /// Retry for up to three seconds without moving the request.
     pub fn transmit(
         &mut self,
         now: Duration,
         send: impl FnOnce(Hash, Msg<'_>) -> Result<Delivery>,
     ) -> Result<()> {
-        ensure!(
-            now.saturating_sub(self.start) < Duration::from_secs(3),
-            UNCONFIRMED
-        );
+        ensure!(now.saturating_sub(self.start) < DETACH_TIMEOUT, UNCONFIRMED);
         if now >= self.next {
             ensure!(
                 send(self.binding, Msg::Detach(self.scope))? != Delivery::BindingChanged,
@@ -404,6 +421,46 @@ mod tests {
     const START: Duration = Duration::from_secs(7);
     const FIRST: Scope = Scope { id: ID, epoch: 0 };
     const NEXT: Scope = Scope { id: ID, epoch: 1 };
+
+    #[test]
+    fn only_an_approved_path_wakes_for_pending_input() -> Result<()> {
+        let mut shell = Terminal::new(ID, A, START);
+        shell.transmit(START, |_, _| Ok(Delivery::Sent(A)))?;
+        assert_eq!(shell.deadline(true), START + RETRY);
+        shell.queue(Record::Resize(90, 24))?;
+        assert_eq!(shell.deadline(true), Duration::ZERO);
+        assert_eq!(shell.deadline(false), START + RETRY);
+        shell.transmit(START, |_, _| Ok(Delivery::Sent(A)))?;
+        let later = START + RETRY - Duration::from_millis(1);
+        shell.accept(later, A, Some(A), Msg::Current(FIRST))?;
+        assert_eq!(shell.deadline(true), START + RETRY);
+        assert_eq!(shell.deadline(false), later + Duration::from_millis(50));
+        shell.accept(later, A, Some(A), Msg::Ack(FIRST, 1))?;
+        assert_eq!(shell.deadline(true), later);
+        shell.transmit(later, |_, _| Ok(Delivery::Sent(A)))?;
+        assert_eq!(shell.deadline(true), later + RETRY);
+        Ok(())
+    }
+
+    #[test]
+    fn retries_cannot_hide_terminal_or_detach_expiry() -> Result<()> {
+        let mut shell = Terminal::new(ID, A, START);
+        let idle = START + IDLE;
+        assert!(matches!(
+            shell.poll(idle - RETRY / 2, None)?,
+            Action::Probe(A)
+        ));
+        assert_eq!(shell.deadline(false), idle);
+        assert!(shell.poll(idle, None).is_err());
+
+        let mut detach = Terminal::new(ID, A, START).detach(START)?;
+        let end = START + DETACH_TIMEOUT;
+        assert_eq!(detach.deadline(), START);
+        detach.transmit(end - RETRY / 2, |_, _| Ok(Delivery::Retry))?;
+        assert_eq!(detach.deadline(), end);
+        assert!(detach.transmit(end, |_, _| unreachable!()).is_err());
+        Ok(())
+    }
 
     #[test]
     fn move_resets_the_viewer_without_releasing_input() -> Result<()> {

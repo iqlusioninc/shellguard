@@ -12,11 +12,11 @@
 //!    `-S build` names a new shell. Adding `-r` changes the signed request
 //!    to a resume. A missing shell makes that request fail.
 //! 2. [Open the destination](Destination::open). WireGuard authenticates
-//!    the paired device. [Login](client::authenticate) uses the user's
+//!    the paired device. [Login](shellguard::tokio::Link::terminal) uses the user's
 //!    key to sign a request for this operation on this encrypted channel.
 //! 3. [Drive the terminal](client::login). Send ordered keystrokes, pull
-//!    the latest screen, and [check the repaint](render) before displaying it.
-//!    A [handover](client::continuity) lets this same invocation continue
+//!    the latest screen, and [check the repaint](shellguard::render) before displaying it.
+//!    A [handover](shellguard_client::continuity) lets this same invocation continue
 //!    through a WireGuard rekey, including any unacknowledged input.
 //!
 //! # Which command do I need?
@@ -29,24 +29,23 @@
 //! | Collect exact bytes | `sg host -- cat report >copy` | [Pipes](exec) |
 //! | Identify one operation before submitting it | `sg jobs host prepare` | [Experimental jobs](jobs) |
 //!
-//! The [client library](shellguard_client) owns the protocol state. This
-//! binary supplies a clock, entropy, signing keys, UDP, and Unix I/O. Start
-//! with the library to build another client, or follow this adapter to see
-//! where each event and acknowledgment comes from.
+//! The [client library](shellguard_client) owns the protocol state. The
+//! [Tokio driver](shellguard::tokio) schedules that state machine for
+//! each connection. This binary supplies the pairing, local signing
+//! identity, destination and Unix I/O.
 //!
 //! [setup]: https://github.com/iqlusioninc/shellguard#try-it
 
 mod client;
 mod exec;
 mod jobs;
-mod render;
 
 use std::{
     env,
     ffi::OsString,
     fs::{File, OpenOptions},
     io,
-    net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     os::unix::process::CommandExt,
     os::{fd::AsFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
@@ -55,8 +54,9 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
+use shellguard::tokio::Link;
 use shellguard_protocol::{
-    HandshakeProtocol, Link, PORT, Selector, SessionName, SessionRequest, account, auth::Identity,
+    HandshakeProtocol, PORT, Selector, SessionName, SessionRequest, account, auth::Identity,
     config_dir, keys, pipe,
 };
 
@@ -151,7 +151,7 @@ impl Login {
         }
     }
 
-    fn run(self, dir: &Path) -> Result<()> {
+    async fn run(self, dir: &Path) -> Result<()> {
         // A recovery supplies two independent read positions and no program.
         // An interrupted caller can ask for the remaining result without
         // granting permission to run the original command again.
@@ -184,16 +184,18 @@ impl Login {
                 "--log-file requires a command or --recover"
             );
             let request = self.request()?;
-            return self.destination.run(dir, request);
+            return self.destination.run(dir, request).await;
         };
 
-        self.destination.run_pipe(
-            dir,
-            request,
-            header,
-            self.log_file,
-            format_args!("job {id}"),
-        )
+        self.destination
+            .run_pipe(
+                dir,
+                request,
+                header,
+                self.log_file,
+                format_args!("job {id}"),
+            )
+            .await
     }
 }
 
@@ -201,7 +203,7 @@ impl Destination {
     /// Run a command or collect its result. A successful exchange yields
     /// the remote status. A link failure and a remote program can both
     /// return 255, so the exit code alone cannot tell us whether a launch happened.
-    fn run_pipe(
+    async fn run_pipe(
         self,
         dir: &Path,
         request: SessionRequest,
@@ -210,9 +212,11 @@ impl Destination {
         description: impl std::fmt::Display,
     ) -> Result<()> {
         let remote_stderr = redirect_diagnostics(log_file)?;
-        let result = self.open(dir).and_then(|(link, user, identity)| {
-            exec::run(link, &user, identity, request, header, remote_stderr)
-        });
+        let result = async {
+            let (link, user, identity) = self.open(dir).await?;
+            exec::run(link, &user, identity, request, header, remote_stderr).await
+        }
+        .await;
         match result {
             Ok(code) => process::exit(code),
             Err(error) => {
@@ -222,7 +226,7 @@ impl Destination {
         }
     }
 
-    fn run_observe(
+    async fn run_observe(
         self,
         dir: &Path,
         job: shellguard_protocol::jobs::JobRef,
@@ -230,9 +234,11 @@ impl Destination {
         log_file: Option<PathBuf>,
     ) -> Result<()> {
         let remote_stderr = redirect_diagnostics(log_file)?;
-        let result = self.open(dir).and_then(|(link, user, identity)| {
-            exec::observe(link, &user, identity, job, offsets, remote_stderr)
-        });
+        let result = async {
+            let (link, user, identity) = self.open(dir).await?;
+            exec::observe(link, &user, identity, job, offsets, remote_stderr).await
+        }
+        .await;
         match result {
             Ok(code) => process::exit(code),
             Err(error) => {
@@ -242,15 +248,15 @@ impl Destination {
         }
     }
 
-    fn run(self, dir: &Path, request: SessionRequest) -> Result<()> {
-        let (link, user, identity) = self.open(dir)?;
-        client::login(link, &user, identity, request)
+    async fn run(self, dir: &Path, request: SessionRequest) -> Result<()> {
+        let (link, user, identity) = self.open(dir).await?;
+        client::login(link, &user, identity, request).await
     }
 
     /// Load the user's SSH signing identity and initiate the device handshake.
     /// The host and port select a UDP destination. The configured peer
     /// pin determines which device can complete the handshake there.
-    fn open(self, dir: &Path) -> Result<(Link, String, Identity)> {
+    async fn open(self, dir: &Path) -> Result<(Link, String, Identity)> {
         let target = self.target.context("missing host")?;
         let (user, host) = match target.rsplit_once('@') {
             Some((user, host)) => (user.to_owned(), host),
@@ -262,7 +268,7 @@ impl Destination {
         let (key, cert) = identity_paths(dir, self.identity, self.certificate);
         let identity = Identity::load(&key, &cert)?;
 
-        Ok((self.transport.connect(dir, addr)?, user, identity))
+        Ok((self.transport.connect(dir, addr).await?, user, identity))
     }
 }
 
@@ -299,7 +305,7 @@ enum Command {
         #[arg(long)]
         certificate: Option<PathBuf>,
         #[command(flatten)]
-        service: shellguard_network::Service,
+        service: shellguard::network::Service,
     },
     /// Create a local WireGuard key pair and print the public key.
     Init,
@@ -399,19 +405,23 @@ impl Transport {
         HandshakeProtocol::WireGuard
     }
 
-    fn connect(&self, dir: &Path, addr: SocketAddr) -> Result<Link> {
-        let socket = UdpSocket::bind(if addr.is_ipv4() {
+    async fn connect(&self, dir: &Path, addr: SocketAddr) -> Result<Link> {
+        let socket = tokio::net::UdpSocket::bind(if addr.is_ipv4() {
             "0.0.0.0:0"
         } else {
             "[::]:0"
-        })?;
-        Link::new_with_protocol(
+        })
+        .await?;
+        let mut link = Link::initiator(
             socket,
-            Some(addr),
+            addr,
             keys::secret(dir)?,
             keys::peer(dir)?,
             self.protocol(),
         )
+        .await?;
+        link.connect()?;
+        Ok(link)
     }
 }
 
@@ -444,6 +454,16 @@ impl Cli {
     }
 }
 
+// One runtime for the foreground client. Keep utilities, exec of sgd
+// and the dedicated Unix service outside it.
+fn drive(task: impl Future<Output = Result<()>>) -> Result<()> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()?
+        .block_on(task)
+}
+
 fn main() -> Result<()> {
     let cli = Cli::invocation(&env::args_os().collect::<Vec<_>>()).unwrap_or_else(|e| e.exit());
 
@@ -458,10 +478,12 @@ fn main() -> Result<()> {
     // Resolve a configuration directory only for a command that needs one.
     let dir = || config_dir(cli.config_dir);
     match cli.command {
-        None => cli.login.run(&dir()?),
-        Some(Command::Ssh(login)) => login.run(&dir()?),
-        Some(Command::Sessions(destination)) => destination.run(&dir()?, SessionRequest::List),
-        Some(Command::Jobs(jobs)) => jobs.run(&dir()?),
+        None => drive(cli.login.run(&dir()?)),
+        Some(Command::Ssh(login)) => drive(login.run(&dir()?)),
+        Some(Command::Sessions(destination)) => {
+            drive(destination.run(&dir()?, SessionRequest::List))
+        }
+        Some(Command::Jobs(jobs)) => drive(jobs.run(&dir()?)),
         #[cfg(feature = "network")]
         Some(Command::Network {
             transport,
@@ -480,11 +502,11 @@ fn main() -> Result<()> {
         Some(Command::Status) => keys::show(&dir()?),
         Some(Command::Ping { host, transport }) => {
             let addr = resolve(&host, None)?;
-            client::ping(
-                transport.connect(&dir()?, addr)?,
-                addr,
-                transport.protocol(),
-            )
+            let dir = dir()?;
+            drive(async {
+                let link = transport.connect(&dir, addr).await?;
+                client::ping(link, addr, transport.protocol()).await
+            })
         }
         Some(Command::Serve { args }) => {
             let daemon = env::current_exe()?.with_file_name("sgd");

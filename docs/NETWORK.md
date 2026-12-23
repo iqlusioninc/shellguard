@@ -2,12 +2,12 @@
 
 The experimental `network` feature adds `sg network` and `sgd network`.
 Both commands are off by default. A plain `cargo build` at the workspace
-root also omits the adapter, mio, and smoltcp. An explicit `--workspace` builds
-the adapter as a member. The commands still require the feature on their
-respective binaries.
+root gives `sg` the shared Tokio UDP driver and omits smoltcp and cap-std.
+An explicit `--workspace` builds the service library as a member. The
+commands still require the feature on their respective binaries.
 
 Use these commands in a dedicated, unprivileged test account with disposable
-keys. The [Unix adapter](../shellguard-network/src/lib.rs) terminates private
+keys. The [Unix adapter](../shellguard-network/src/service.rs) terminates private
 TCP in smoltcp. It never creates a TUN device, installs routes, opens a PTY,
 spawns a command, or accepts a remote hostname or path.
 
@@ -160,37 +160,75 @@ authentication where the identity of either process matters.
 
 ## How the service waits
 
-Follow a client writing to a local forward. The host kernel owns the
-loopback connection. [mio](https://docs.rs/mio/latest/mio/struct.Poll.html)
-wakes the [reactor](../shellguard-network/src/reactor.rs) when the host
-socket is readable. The [relay](../shellguard-network/src/forward.rs)
+The [host library](../shellguard/README.md#embed-a-client) and the
+Unix services use the same [Tokio UDP adapter](../shellguard-network/src/udp.rs).
+Tokio manages Mio on Unix. The host supplies its runtime for a library
+link. Each standalone service creates a current-thread runtime after
+checking its Unix identity. One task owns the transport and the grant.
+
+Consider a client writing to a local forward. Tokio wakes the owner when
+the host socket becomes readable. The [relay](../shellguard-network/src/forward.rs)
 copies only as much as the private TCP send buffer can hold. If that
-buffer fills, the relay remembers that the host may have more bytes.
+buffer fills, Tokio retains readiness until a read reports `WouldBlock`.
 An ACK carried by WireGuard can free space and restart the copy without
-a second notification from the host socket.
+another host notification.
 
-Inside the tunnel, [smoltcp](../shellguard-network/src/stack.rs) turns
-those bytes into IP packets. It owns TCP sequence numbers, retransmissions,
-congestion control, and half-close. A Tokio TCP socket would hand those
-decisions to the host kernel, which has no interface or route for this
-private network. Tokio could drive the outer sockets, but the service
-already has one owner and bounded work per turn. It needs a readiness
-selector and a timeout. Using mio directly keeps the pause for reciprocal
-handover in that same control flow.
+Inside the tunnel [smoltcp](../shellguard-network/src/stack.rs) runs
+entirely in memory. The owner supplies authenticated IP packets and the
+current time, polls the stack, then takes outbound packets and the next
+poll deadline. TCP owns retransmission, flow control, and half-close.
+The kernel has no interface or route for this network.
 
-After each turn, the owner asks smoltcp for its next poll time and
-WireGuard for its next transport deadline. It also considers the lease,
-certificate expiry, and the current operation's deadlines, including
-pending connects and handshake retries. It waits until the earliest of
-these or a descriptor becomes ready. SIGINT and SIGTERM set the cancellation
-flag and wake the selector through a local socket pair.
+The owner waits for UDP or host readiness, a file completion, cancellation,
+or the earliest transport, TCP, operation, or policy deadline. SIGINT and
+SIGTERM set the stop flag and wake the owner through a local socket pair.
+Each turn processes at most 32 datagrams, one accept, and one read and
+write per relay. A full burst schedules another turn.
 
-A turn handles at most 32 incoming datagrams, one accept, and one read
-and write per relay. When runnable work remains, a zero-timeout poll
-collects other events before the next turn. A handover pauses private
-TCP and host I/O. Only the transport, handover, and authorization clocks
-drive the pause. Host readiness remains recorded until the move succeeds
-or the service ends.
+Only readiness waits compete with other wakeups. A listener wake leaves
+the connection queued until the owner can accept under a live grant.
+A handover runs to completion or ends the service. No disk result or
+host wake can cancel an unfinished handover or renew the lease.
+
+## File operations
+
+The [file adapter](../shellguard-network/src/transfer/cap_async.rs)
+moves an open file and one reusable 16 KiB buffer through Tokio's
+blocking pool. The runtime permits one blocking worker. Waiting for
+each block before requesting another bounds memory and lets TCP apply
+backpressure. A forward issues no file work.
+
+The [driver](../shellguard-network/src/transfer/driver.rs) keeps one file
+future pinned across wakeups. It pumps the network and checks the stream
+and grant before issuing work and before using a result. The worker
+rechecks the certificate bounds, elapsed-time budget, and stop flag when
+it starts. The connection owner checks the binding, rejects a premature
+receipt before queuing more file data, and refuses excess data or a
+premature FIN while waiting for a write.
+
+The local operator chooses a path. After admission, the adapter checks
+each component relative to an open directory with `cap-std`. It refuses
+symlinks even if they stay inside the parent. Once opened, a source
+stays bound to that file. The destination stays bound to an open parent
+and one leaf name. Replacing an ancestor cannot redirect later blocks.
+Changing the source in place can still change the bytes read. Keep the
+parent private throughout the transfer. A process with the same UID or
+other write access could substitute the temporary directory entry.
+
+| Step | Authority held during the step |
+| --- | --- |
+| Read | `Source` reads the selected regular file and checks the agreed size and EOF. |
+| Select | `Target` can stage one private file in the checked parent. |
+| Write | `Staged` keeps the cleanup guard with the owner. The blocking write receives only the staging file and buffer. |
+| Publish | `Publication` installs one no-replace hard link. Only the connection owner can spend it, after exact length, flush, sender FIN, and a fresh grant check. |
+
+Cancellation stops the owner from accepting an outstanding result. A
+running filesystem call can still finish. In particular, a late write
+can finish on an unlinked inode. No background task commits a transfer.
+The final parent check, hard link, and best-effort unlink are synchronous
+and can delay the owner. A stop that races publication cannot undo the link.
+Only the existing publication reply and orderly close confirm success
+to the sender. Check the destination after an uncertain result.
 
 ## Private wire profile
 
@@ -310,6 +348,7 @@ are trusted with these secrets for this operation alone.
 ## Verification and limits
 
 ```sh
+cargo test --locked -p shellguard --no-default-features --features tokio --test tokio
 cargo test --locked -p shellguard-network
 cargo test --locked -p shellguard --all-features --test loopback network::
 cargo test --locked -p shellguard-protocol --features network network::proofs
@@ -331,7 +370,11 @@ a V0.1 input datagram on the same peer. They also exercise both real
 binaries, lose welcomes and move receipts, rekey after either an
 unconfirmed proof or a lost acknowledgment, and withhold one side's proof.
 A file test rekeys after the first 16 KiB reach disk and checks the final
-contents. There is no live PTY sharing this service listener.
+contents. The [async tests](../shellguard-network/src/transfer/tests.rs)
+exercise a lost handover receipt, a write finishing on an unlinked inode,
+lease expiry without a file wake, an early publication reply, and
+replacement of path names after selection.
+There is no live PTY sharing this service listener.
 
 Use one trusted authority domain per peer. A paired device can consume
 setup resources before service authorization. The process owns its keys

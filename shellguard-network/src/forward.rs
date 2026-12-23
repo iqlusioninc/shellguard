@@ -1,15 +1,22 @@
 //! Mirror a fixed loopback forward by swapping the two host roles.
-use super::{Clock, Reactor, Run, State, stack::LIMIT};
+use super::{Clock, Run, State, stack::LIMIT};
 use anyhow::{Context, Result, ensure};
-use mio::net::{TcpListener, TcpStream};
 use rustix::net::{self, AddressFamily, SocketType};
 use shellguard_protocol::network::{Dials, Endpoint};
 use smoltcp::{iface::SocketHandle, socket::tcp::Socket};
 use std::{
-    io::{self, ErrorKind, Read, Write},
-    net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4},
+    future::poll_fn,
+    io::{self, ErrorKind},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener},
     os::fd::OwnedFd,
+    sync::Arc,
+    task::{Context as TaskContext, Poll, Wake, Waker},
     time::{Duration, Instant},
+};
+use tokio::{
+    io::Interest,
+    net::{TcpListener as Listener, TcpStream},
+    sync::Notify,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -56,9 +63,9 @@ fn socket() -> io::Result<OwnedFd> {
 fn reserve(port: u16) -> io::Result<TcpListener> {
     let fd = socket()?;
     net::bind(&fd, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
-    let listener = std::net::TcpListener::from(fd);
+    let listener = TcpListener::from(fd);
     listener.set_nonblocking(true)?;
-    Ok(TcpListener::from_std(listener))
+    Ok(listener)
 }
 
 struct Relay {
@@ -105,14 +112,12 @@ impl Relay {
         sock: &mut Socket<'_>,
         clock: &Clock,
         connector: Option<(u16, &mut Dials)>,
-        reactor: &mut Reactor,
-        slot: usize,
-    ) -> Result<bool> {
+    ) -> Result<()> {
         match sock.state() {
-            State::Listen | State::SynSent | State::SynReceived => return Ok(false),
+            State::Listen | State::SynSent | State::SynReceived => return Ok(()),
             State::Closed => {
-                self.retired = true;
-                return Ok(false);
+                self.retire();
+                return Ok(());
             }
             _ => {}
         }
@@ -127,76 +132,72 @@ impl Relay {
             // tuple must never give the service a second backend dial.
             ensure!(dials.claim(source), "unavailable source port");
             let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, target);
+            // Start the dial under the grant check. The relay owns the
+            // in-flight socket across wakeups, timeouts, and handover.
+            let stream = std::net::TcpStream::from(socket()?);
+            stream.set_nonblocking(true)?;
             clock.check()?;
-            let mut stream = TcpStream::connect(addr.into())?;
-            self.pending = Some(Instant::now() + Duration::from_secs(5));
-            reactor.host(slot, &mut stream)?;
-            self.host = Some(stream);
+            match net::connect(&stream, &addr) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::INPROGRESS) => {
+                    self.pending = Some(Instant::now() + Duration::from_secs(5));
+                }
+                Err(e) => return Err(e.into()),
+            }
+            self.host = Some(TcpStream::from_std(stream)?);
         }
-        let ready = &mut reactor.hosts[slot];
-        let stream = self.host.as_mut().context("missing host stream")?;
+        let stream = self.host.as_ref().context("missing host stream")?;
         if let Some(deadline) = self.pending {
             ensure!(Instant::now() < deadline, "connect timed out");
             // Read SO_ERROR only after the kernel reports completion. A
             // writable socket can also mean the connection was refused.
-            if !ready.write {
-                return Ok(false);
-            }
-            if let Some(err) = stream.take_error()? {
-                return Err(err.into());
-            }
-            match stream.try_io(|| match stream.peer_addr() {
-                Err(e)
-                    if e.kind() == ErrorKind::NotConnected
-                        || e.raw_os_error()
-                            == Some(rustix::io::Errno::INPROGRESS.raw_os_error()) =>
-                {
-                    Err(ErrorKind::WouldBlock.into())
+            match stream.try_io(Interest::WRITABLE, || {
+                if let Some(err) = stream.take_error()? {
+                    return Err(err);
                 }
-                result => result,
+                match stream.peer_addr() {
+                    Err(e)
+                        if e.kind() == ErrorKind::NotConnected
+                            || e.raw_os_error()
+                                == Some(rustix::io::Errno::INPROGRESS.raw_os_error()) =>
+                    {
+                        Err(ErrorKind::WouldBlock.into())
+                    }
+                    result => result,
+                }
             }) {
                 Ok(_) => self.pending = None,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    ready.write = false;
-                    return Ok(false);
-                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
                 Err(e) => return Err(e.into()),
             }
         }
         // One nonblocking write and read per turn. Leave any unwritten
         // suffix in TCP's bounded receive window to propagate pressure.
-        let mut more = false;
-        if ready.write && sock.can_recv() {
+        if sock.can_recv() {
             clock.check()?;
-            sock.recv(|data| match stream.write(data) {
+            sock.recv(|data| match stream.try_write(data) {
                 Ok(0) => (0, Err(io::Error::from(ErrorKind::WriteZero))),
                 Ok(n) => (n, Ok(())),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    ready.write = false;
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                     (0, Ok(()))
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => (0, Ok(())),
                 Err(e) => (0, Err(e)),
             })??;
-            more |= ready.write && sock.can_recv();
         }
         if !sock.may_recv() && !self.write_closed {
             clock.check()?;
-            stream.shutdown(Shutdown::Write)?;
+            net::shutdown(stream, net::Shutdown::Write)?;
             self.write_closed = true;
         }
-        if ready.read && !self.read_closed && sock.can_send() {
+        if !self.read_closed && sock.can_send() {
             clock.check()?;
-            self.read_closed = sock.send(|space| match stream.read(space) {
+            self.read_closed = sock.send(|space| match stream.try_read(space) {
                 Ok(n) => (n, Ok(n == 0)),
-                Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    ready.read = false;
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                     (0, Ok(false))
                 }
-                Err(e) if e.kind() == ErrorKind::Interrupted => (0, Ok(false)),
                 Err(e) => (0, Err(e)),
             })??;
-            more |= ready.read && !self.read_closed && sock.can_send();
         }
         // In CLOSE-WAIT, defer LAST-ACK until the host has received
         // every byte preceding the FIN. Remember EOF across backpressure
@@ -205,9 +206,9 @@ impl Relay {
             sock.close();
         }
         if sock.state() == State::TimeWait && self.write_closed {
-            self.retired = true;
+            self.retire();
         }
-        Ok(more)
+        Ok(())
     }
 }
 
@@ -221,21 +222,61 @@ pub(super) fn live(run: &mut Run) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn serve(
+// poll_accept combines registering a waker with accepting a connection.
+// Poll it only on an authorized turn. A wake during a handover leaves a
+// permit for the owner, without accepting a connection in the meantime.
+#[derive(Default)]
+struct AcceptReady(Notify);
+
+impl Wake for AcceptReady {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+// The sole owner can register one waker per direction on every stream.
+// Only observe readiness here. Accepts and stream I/O must wait for step
+// to finish any handover and live to recheck the grant.
+#[derive(Default)]
+struct HostWait<'a> {
+    reads: [Option<&'a TcpStream>; LIMIT as usize],
+    writes: [Option<&'a TcpStream>; LIMIT as usize],
+    until: Option<Instant>,
+}
+
+impl HostWait<'_> {
+    async fn ready(&self) -> io::Result<()> {
+        poll_fn(|cx| {
+            for stream in self.reads.iter().flatten() {
+                if let Poll::Ready(result) = stream.poll_read_ready(cx) {
+                    return Poll::Ready(result);
+                }
+            }
+            for stream in self.writes.iter().flatten() {
+                if let Poll::Ready(result) = stream.poll_write_ready(cx) {
+                    return Poll::Ready(result);
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+pub(super) async fn serve(
     run: &mut Run,
     endpoint: Endpoint,
     ready_at: impl FnOnce(SocketAddr),
 ) -> Result<()> {
     run.check()?;
     ensure!(run.stream().state() == State::Established, "setup closed");
-    let (mut host, target) = match endpoint {
+    let (host, target) = match endpoint {
         Endpoint::Listen(port) => (Some(reserve(port)?), None),
         Endpoint::Connect(port) => (None, Some(port)),
     };
-    let listener = host.is_some();
-    run.write(b"ready")?;
+    run.write(b"ready").await?;
     let mut ready = [0; 5];
-    run.read(&mut ready)?;
+    run.read(&mut ready).await?;
     ensure!(&ready == b"ready", "setup failed");
     live(run)?;
 
@@ -243,47 +284,54 @@ pub(super) fn serve(
     // retransmit after both ends have processed the readiness exchange.
     let mut relays = Vec::with_capacity(usize::from(LIMIT));
     let mut dials = Dials::default();
-    run.stack.listener = Some(listener);
-    if let Some(socket) = &mut host {
-        net::listen(&*socket, i32::from(LIMIT))?;
-        run.reactor.listen(socket)?;
+    run.stack.listener = Some(host.is_some());
+    let mut host = if let Some(socket) = host {
+        live(run)?;
+        net::listen(&socket, i32::from(LIMIT))?;
+        let socket = Listener::from_std(socket)?;
         let addr = socket.local_addr()?;
         live(run)?;
         ready_at(addr);
+        Some(socket)
     } else {
         for index in 0..LIMIT {
             relays.push(Relay::new(run.stack.forward(index)?, None));
         }
-    }
+        None
+    };
 
+    let accept = Arc::new(AcceptReady::default());
+    let waker = Waker::from(accept.clone());
     loop {
-        run.step()?;
+        run.step().await?;
         live(run)?;
-        if let Some(socket) = &mut host
-            && run.reactor.accept
+        if let Some(socket) = &host
+            && let Poll::Ready(result) = socket.poll_accept(&mut TaskContext::from_waker(&waker))
         {
-            match socket.accept() {
-                Ok((mut stream, addr)) if addr.ip().is_loopback() => {
+            // A successful accept may leave more connections queued. The
+            // next turn either accepts one or arms the waker again.
+            accept.0.notify_one();
+            match result {
+                Ok((stream, addr)) if addr.ip().is_loopback() => {
                     live(run)?;
-                    run.reactor.host(relays.len(), &mut stream)?;
                     let handle = run.stack.forward(relays.len() as u16)?;
                     relays.push(Relay::new(handle, Some(stream)));
                     if relays.len() == usize::from(LIMIT) {
-                        run.reactor.remove(socket)?;
                         host = None;
                     }
                 }
                 Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::WouldBlock => run.reactor.accept = false,
                 Err(e)
                     if matches!(
                         e.kind(),
-                        ErrorKind::Interrupted | ErrorKind::ConnectionAborted
+                        ErrorKind::WouldBlock
+                            | ErrorKind::Interrupted
+                            | ErrorKind::ConnectionAborted
                     ) => {}
                 Err(e) => return Err(e.into()),
             }
         }
-        let mut more = host.is_some() && run.reactor.accept;
+        let mut wait = HostWait::default();
         for (slot, relay) in relays.iter_mut().enumerate() {
             if relay.retired {
                 continue;
@@ -291,34 +339,55 @@ pub(super) fn serve(
             live(run)?;
             let sock = run.stack.tcp(relay.handle);
             let connector = target.map(|port| (port, &mut dials));
-            match relay.pump(sock, &run.clock, connector, &mut run.reactor, slot) {
-                Ok(pending) => more |= pending,
-                Err(_) => {
-                    sock.abort();
-                    relay.retired = true;
-                }
+            if relay.pump(sock, &run.clock, connector).is_err() {
+                sock.abort();
+                relay.retire();
             }
             if relay.retired {
-                if let Some(stream) = &mut relay.host {
-                    run.reactor.remove(stream)?;
-                }
-                relay.retire();
                 run.check()?;
+                continue;
+            }
+            // Tokio retains readiness until WouldBlock, so only wait on
+            // directions where private TCP can actually make progress.
+            if let Some(deadline) = relay.pending {
+                wait.until = Some(wait.until.map_or(deadline, |at| at.min(deadline)));
+                wait.writes[slot] = relay.host.as_ref();
+            } else {
+                if !relay.read_closed && sock.can_send() {
+                    wait.reads[slot] = relay.host.as_ref();
+                }
+                if sock.can_recv() {
+                    wait.writes[slot] = relay.host.as_ref();
+                }
             }
         }
-        // Keep every relay's share bounded. If we stopped before draining
-        // a ready source, collect fresh events without sleeping first.
-        let until = if more {
-            Some(Instant::now())
-        } else {
-            relays
-                .iter()
-                .filter(|r| !r.retired)
-                .filter_map(|r| r.pending)
-                .min()
-        };
-        run.wait(until)?;
+        tokio::select! {
+            result = run.wait(wait.until) => result?,
+            result = wait.ready() => result?,
+            () = accept.0.notified(), if host.is_some() => {}
+        }
     }
+}
+
+#[tokio::test]
+async fn readiness_does_not_accept_a_connection() -> Result<()> {
+    let socket = reserve(0)?;
+    net::listen(&socket, 1)?;
+    let listener = Listener::from_std(socket)?;
+    let accept = Arc::new(AcceptReady::default());
+    let waker = Waker::from(accept.clone());
+    assert!(
+        listener
+            .poll_accept(&mut TaskContext::from_waker(&waker))
+            .is_pending()
+    );
+    let client = TcpStream::connect(listener.local_addr()?).await?;
+    // A competing transport wake or handover can delay the owner even
+    // after the readiness future completes. Only the owner may accept.
+    tokio::time::timeout(Duration::from_secs(2), accept.0.notified()).await?;
+    let (_stream, addr) = tokio::time::timeout(Duration::from_secs(2), listener.accept()).await??;
+    assert_eq!(addr, client.local_addr()?);
+    Ok(())
 }
 
 #[test]

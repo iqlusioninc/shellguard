@@ -31,7 +31,12 @@ jobs:
       - name: Keep private TCP services out of default builds
         run: |
           cargo tree --locked --edges normal,features --prefix none > "$RUNNER_TEMP/default-tree"
-          if grep -E '^(mio v|smoltcp v|shellguard-network v|shellguard-protocol feature "network")' "$RUNNER_TEMP/default-tree"; then
+          if grep -E '^(cap-std v|cap-fs-ext v|smoltcp v|shellguard-network feature "services"|shellguard-protocol feature "network")' "$RUNNER_TEMP/default-tree"; then
+            exit 1
+          fi
+          cargo tree --locked -p sgd -p shellguard-client -p shellguard-server \
+            --edges normal,features --prefix none > "$RUNNER_TEMP/core-tree"
+          if grep -E '^(tokio v|mio v|shellguard-network v)' "$RUNNER_TEMP/core-tree"; then
             exit 1
           fi
           cargo build --locked
@@ -41,6 +46,15 @@ jobs:
               exit 1
             fi
           done
+      - name: Check the Tokio library without CLI or service dependencies
+        run: |
+          cargo check --locked -p shellguard --lib --no-default-features --features tokio
+          cargo tree --locked -p shellguard --no-default-features --features tokio \
+            --edges normal,features --prefix none > "$RUNNER_TEMP/host-tree"
+          if grep -E '^(clap v|crossterm v|ssh-key v|smoltcp v|cap-std v|cap-fs-ext v|signal-hook v|shellguard-network feature "services")' "$RUNNER_TEMP/host-tree"; then
+            exit 1
+          fi
+          cargo test --locked -p shellguard --no-default-features --features tokio --test tokio
       - run: cargo check --workspace --all-features --all-targets --locked
       - run: cargo doc --workspace --all-features --no-deps --locked
       # Build the archives together before the new libraries are on crates.io.

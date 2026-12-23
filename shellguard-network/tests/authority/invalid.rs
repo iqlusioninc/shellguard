@@ -1,12 +1,11 @@
 //! Each marked line must produce its own primary rustc diagnostic.
 #![allow(dead_code, unused)]
 
-use crate::{Run, admission::Grant};
-use shellguard_protocol::{
-    auth::service::{DownloadGrant, ForwardGrant, UploadGrant},
-    network::Effect,
+use crate::service::{
+    Run,
+    admission::{Action, Grant},
 };
-use std::path::PathBuf;
+use shellguard_protocol::auth::service::{DownloadGrant, ForwardGrant, UploadGrant};
 
 fn substitute(proof: UploadGrant<'_>, forward: ForwardGrant<'_>) {
     let _: DownloadGrant<'_> = proof; //~ E0308
@@ -18,13 +17,35 @@ fn substitute(proof: UploadGrant<'_>, forward: ForwardGrant<'_>) {
     let _ = proof.into_parts(); //~ E0382
 }
 
-fn retarget(mut grant: Grant, run: Run, path: Option<PathBuf>, effect: Effect) {
+fn retarget(mut grant: Grant, run: Run, action: Action) {
     grant.run = run; //~ E0616
-    grant.path = path; //~ E0616
-    grant.effect = effect; //~ E0616
-    let _ = Grant { run, effect, path }; //~ E0451
+    grant.action = action; //~ E0616
+    let _ = Grant { run, action }; //~ E0451
     let _ = grant.into_run(); //~ E0599
     let _ = grant.clone(); //~ E0599
     let _ = grant.execute();
     let _ = grant.execute(); //~ E0382
+}
+
+use super::cap_async::{Publication, Source, Staged, Target};
+
+fn roles(source: Source, target: Target, stage: Staged, owner: Publication) {
+    let _ = source.file; //~ E0616
+    let _ = target.dir; //~ E0616
+    let _ = target.leaf; //~ E0616
+    let _ = stage.file; //~ E0616
+    let _ = stage.owner; //~ E0616
+    let _ = owner.0; //~ E0616
+    let _ = source.clone(); //~ E0599
+    let _ = target.clone(); //~ E0599
+    let _ = stage.commit(); //~ E0599
+    let _ = owner.clone(); //~ E0599
+    let _ = owner.commit();
+    let _ = owner.commit(); //~ E0382
+}
+
+fn stays_on_owner(stage: Staged, owner: Publication) {
+    fn worker<T: Send>(_: T) {}
+    worker(stage); //~ E0277
+    worker(owner); //~ E0277
 }
