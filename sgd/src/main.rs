@@ -81,7 +81,8 @@ struct Cli {
     #[arg(long)]
     jobs: bool,
     /// Pin the job owner's SHA256 fingerprint even before the first window.
-    /// Required with --status-reader in ordinary mode. Privsep uses --subject.
+    /// Required with --status-reader or --output-observer in ordinary mode.
+    /// Privsep uses --subject.
     #[arg(long, requires = "jobs", value_name = "FINGERPRINT")]
     job_owner: Option<Owner>,
     /// Allow this distinct certified key to read coarse job status only.
@@ -90,6 +91,18 @@ struct Cli {
     /// Status grant lifetime from job claim, in seconds (1..=86400).
     #[arg(long, requires = "status_reader", value_parser = clap::value_parser!(u32).range(1..=86400))]
     status_seconds: Option<u32>,
+    /// Allow this distinct certified key to observe job output read-only.
+    #[arg(long, requires_all = ["jobs", "observe_seconds"], value_name = "FINGERPRINT")]
+    output_observer: Option<Owner>,
+    /// Output observer grant lifetime from job claim, in seconds (1..=86400).
+    #[arg(long, requires = "output_observer", value_parser = clap::value_parser!(u32).range(1..=86400))]
+    observe_seconds: Option<u32>,
+    /// Only expose output collected by the listener after the first successful join.
+    #[arg(long, requires = "output_observer")]
+    observe_live: bool,
+    /// Bounded FIFO retention per output stream for the observer (960..=1048576).
+    #[arg(long, requires = "output_observer", default_value_t = 65536, value_parser = clap::value_parser!(u32).range(960..=1_048_576))]
+    observe_bytes: u32,
     /// Accept OSC 7577 resume hints for this exact program ID. Repeat to
     /// allow more IDs. Ordinary PTYs only. This never launches a program.
     #[arg(long, value_name = "ID", value_parser = resume_id)]
@@ -239,6 +252,14 @@ fn restrict_exec(required: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ObserverConfig {
+    subject: Owner,
+    lifetime: Duration,
+    live_only: bool,
+    max_bytes: usize,
+}
+
 /// Local enrollment for the experimental jobs listener.
 ///
 /// The owner may operate the job. A separately enrolled reader has a
@@ -249,6 +270,7 @@ fn restrict_exec(required: bool) -> Result<()> {
 struct JobPolicy {
     owner: Option<Owner>,
     reader: Option<(Owner, Duration)>,
+    observer: Option<ObserverConfig>,
 }
 
 impl Cli {
@@ -265,7 +287,9 @@ impl Cli {
             }
             _ => {
                 ensure!(
-                    self.job_owner.is_none() && self.status_reader.is_none(),
+                    self.job_owner.is_none()
+                        && self.status_reader.is_none()
+                        && self.output_observer.is_none(),
                     "job policy requires a listener"
                 );
                 None
@@ -286,7 +310,27 @@ impl Cli {
         } else {
             None
         };
-        Ok(JobPolicy { owner, reader })
+        let observer = if let Some(subject) = self.output_observer {
+            let pin = owner.context("--output-observer requires --job-owner")?;
+            ensure!(
+                subject.is_sha256() && subject != pin,
+                "expected a distinct SHA256 observer fingerprint"
+            );
+            let seconds = self.observe_seconds.context("missing observer lifetime")?;
+            Some(ObserverConfig {
+                subject,
+                lifetime: Duration::from_secs(seconds.into()),
+                live_only: self.observe_live,
+                max_bytes: self.observe_bytes as usize,
+            })
+        } else {
+            None
+        };
+        Ok(JobPolicy {
+            owner,
+            reader,
+            observer,
+        })
     }
 }
 
@@ -383,11 +427,20 @@ fn main() -> Result<()> {
 
     if cli.jobs {
         let reader = policy.reader;
+        let observer = policy.observer;
         sessions.enable_jobs(policy)?;
         if let Some((_, lifetime)) = reader {
             eprintln!(
                 "sgd: status reader enabled for {}s from claim, SIGUSR1 revokes",
                 lifetime.as_secs()
+            );
+        }
+        if let Some(obs) = observer {
+            eprintln!(
+                "sgd: output observer enabled for {}s from claim (live_only={}, retain={}B), SIGUSR1 revokes",
+                obs.lifetime.as_secs(),
+                obs.live_only,
+                obs.max_bytes
             );
         }
         eprintln!("sgd: experimental jobs listener, one operation per instance");
@@ -483,6 +536,62 @@ mod tests {
             let cli = Cli::try_parse_from(args.into_iter().chain(command.iter().copied())).unwrap();
             assert!(cli.validate_resume_allow().is_err());
         }
+    }
+
+    #[test]
+    fn output_observer_requires_explicit_scoped_enrollment() {
+        let owner = Owner::Sha256([1; 32]).to_string();
+        let observer = Owner::Sha256([3; 32]).to_string();
+        let args = [
+            "sgd",
+            "--jobs",
+            "--output-observer",
+            &observer,
+            "--observe-seconds",
+            "60",
+        ];
+        let parse =
+            |extra: &[&str]| Cli::try_parse_from(args.iter().copied().chain(extra.iter().copied()));
+        assert!(parse(&[]).unwrap().job_policy().is_err());
+        assert!(
+            parse(&["--job-owner", &observer])
+                .unwrap()
+                .job_policy()
+                .is_err()
+        );
+        let ok = parse(&[
+            "--job-owner",
+            &owner,
+            "--observe-live",
+            "--observe-bytes",
+            "4096",
+        ])
+        .unwrap()
+        .job_policy()
+        .unwrap();
+        let cfg = ok.observer.unwrap();
+        assert!(cfg.live_only);
+        assert_eq!(cfg.max_bytes, 4096);
+        assert_eq!(cfg.lifetime, Duration::from_secs(60));
+        assert!(
+            Cli::try_parse_from(args.iter().copied().chain([
+                "--job-owner",
+                &owner,
+                "--observe-bytes",
+                "959"
+            ]))
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "sgd",
+                "--output-observer",
+                &observer,
+                "--observe-seconds",
+                "60"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

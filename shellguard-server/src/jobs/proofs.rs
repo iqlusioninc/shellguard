@@ -290,3 +290,30 @@ fn shell_retry_cannot_reopen_a_claim_even_after_retirement() {
     );
     kani::cover!(op == OP && cols != 80, "changed intent");
 }
+
+// The cache proof begins just after a command has been dispatched. No
+// argument bytes, worker or execution result are needed to check release.
+impl Window<u64, u8> {
+    pub(crate) fn dispatched_for_observer(ttl: u64) -> (Self, Id, JobRef) {
+        let mut window = Self::with_readers(
+            1,
+            OP.window,
+            Duration::ZERO,
+            None,
+            Some(ObserverPolicy {
+                subject: 2,
+                lifetime: Duration::from_secs(ttl),
+                live_only: false,
+            }),
+        )
+        .unwrap();
+        window.record = Some(Record {
+            claimed: Duration::ZERO,
+            operation: OP,
+            job: JOB,
+            plan: command(2, 60),
+            phase: Phase::Spent(Some(TOKEN)),
+        });
+        (window, OP.window, JOB)
+    }
+}

@@ -128,7 +128,7 @@ fn first_release_and_immediate_retry() {
         unix: Some(unix),
     };
     let mut d = decision();
-    d.status = Some(JobRef(requested));
+    d.role = Role::Status(JobRef(requested));
     let mut cache = Login::default();
     let reply = Admission::Status(r);
     let first = cache.record(now, d, reply, Some(from..until));
@@ -197,12 +197,13 @@ fn check_cache(
 ) {
     assert!(cache.pending.is_none() && cache.verifying.is_none());
     assert!(cache.welcome.is_none() && cache.other.is_none());
+    assert!(cache.observer_welcome.is_none() && cache.observer_other.is_none());
     assert!(cache.next_check == Duration::ZERO);
     assert!(cache.status.is_some() == retained);
     if let Some(c) = &cache.status {
         assert!(c.at == at && c.validity.as_ref() == Some(&validity));
         assert!(c.decision.attempt() == ATTEMPT && c.decision.binding() == PATH);
-        assert!(c.decision.packet == PACKET && c.decision.status == Some(JOB));
+        assert!(c.decision.packet == PACKET && c.decision.role == Role::Status(JOB));
         assert!(c.reply == reply);
     }
 }
@@ -225,7 +226,7 @@ fn retry_step_preserves_the_original_decision() {
     let retained = kani::any();
     if retained {
         let mut d = decision();
-        d.status = Some(JOB);
+        d.role = Role::Status(JOB);
         let now = Time {
             elapsed: at,
             unix: Some(from),
@@ -321,5 +322,75 @@ fn retry_step_preserves_the_original_decision() {
             && now.elapsed == at
             && valid(now),
         "wrong path"
+    );
+}
+
+// An authenticated observer has just received a non-welcome decision.
+// The dispatch prerequisite is explicit in the fixture. Retirement, like
+// revocation, removes its permission to see even the old offset decision.
+#[kani::proof]
+#[kani::unwind(17)]
+fn observer_receipts_follow_the_live_grant() {
+    use crate::jobs::ObserverOutcome;
+    let ttl = kani::any::<u64>();
+    kani::assume(ttl > 0);
+    let (mut window, id, job) = Window::dispatched_for_observer(ttl);
+    let offsets = kani::any();
+    let (outcome, original) = if kani::any() {
+        (ObserverOutcome::Busy, LoginReply::Busy)
+    } else if kani::any() {
+        (ObserverOutcome::Unavailable, LoginReply::Unavailable)
+    } else {
+        (
+            ObserverOutcome::Gap(offsets),
+            LoginReply::Jobs(Reply::ObserveGap(job, offsets)),
+        )
+    };
+    let receipt = window
+        .observer_receipt(job, outcome, Duration::ZERO)
+        .unwrap();
+    assert!(window.resolve_observer(receipt, Duration::ZERO) == Some(original));
+    let revoked = kani::any();
+    let retired = kani::any();
+    if revoked {
+        window.revoke_observer();
+    }
+    if retired {
+        window.retire();
+    }
+    let now: Duration = kani::any();
+    // The cache already checked the exchange and certificate. Hold
+    // those facts true to isolate the grant at the final release.
+    let disclose = !retired
+        && allowed(
+            [true, revoked],
+            [2, 1, 2, 10, 10, 20, 0, ttl, now.as_secs()],
+            [job.0, job.0, id, id],
+        );
+    let released = window.resolve_observer(receipt, now);
+    assert!(released == disclose.then_some(original));
+    kani::cover!(
+        disclose && original == LoginReply::Busy,
+        "recover occupancy"
+    );
+    kani::cover!(
+        disclose && original == LoginReply::Unavailable,
+        "recover offset refusal"
+    );
+    kani::cover!(
+        disclose && matches!(original, LoginReply::Jobs(_)),
+        "recover gap"
+    );
+    kani::cover!(
+        revoked && !retired && now.as_secs() < ttl,
+        "revoked within lease"
+    );
+    kani::cover!(
+        !revoked && !retired && now.as_secs() == ttl,
+        "lease boundary"
+    );
+    kani::cover!(
+        !revoked && retired && now.as_secs() < ttl,
+        "retired within lease"
     );
 }

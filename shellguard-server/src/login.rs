@@ -60,7 +60,7 @@
 //!
 //! [spec]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#signed-message
 
-use crate::jobs::StatusReceipt;
+use crate::jobs::{ObserverReceipt, StatusReceipt};
 use alloc::vec::Vec;
 use core::{ops::Range, time::Duration};
 use shellguard_protocol::{
@@ -88,6 +88,10 @@ pub struct Time {
 pub enum Admission {
     /// Attachment identifier and slot, with slot zero reserved for commands.
     Welcome(Id, u8),
+    /// Read-only output observer attachment identifier.
+    ObserverWelcome(Id),
+    /// Resolve against the live observer grant at delivery, including retries.
+    Observer(ObserverReceipt),
     /// Resolve against the live reader grant at delivery, including retries.
     Status(StatusReceipt),
     /// A decision carrying no attachment key.
@@ -153,11 +157,18 @@ pub enum Action<B> {
     Verify(Proof<B>),
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Role {
+    Owner,
+    Status(JobRef),
+    Observe(JobRef),
+}
+
 /// The exact completing packet, retained across deferred verification.
 pub struct Decision<B> {
     exchange: Exchange<B>,
     packet: Vec<u8>,
-    status: Option<JobRef>,
+    role: Role,
 }
 
 impl<B: Copy> Decision<B> {
@@ -193,8 +204,9 @@ impl<B> Completion<B> {
     }
 }
 
-/// A bounded challenge, one verification, and three independent receipts.
-/// A denial or listing cannot evict an unconfirmed welcome.
+/// A bounded challenge, one verification, and independent receipts.
+/// A denial, listing, reader query, or observer result cannot evict an
+/// unconfirmed welcome from another role.
 ///
 /// The 15 seconds to **verify** start when the challenge is issued. The
 /// 15 seconds to **retry** start when the decision is recorded. A duplicate
@@ -206,6 +218,8 @@ pub struct Login<B> {
     other: Option<Completion<B>>,
     // A reader query, even a denial, must not displace the owner's reply.
     status: Option<Completion<B>>,
+    observer_welcome: Option<Completion<B>>,
+    observer_other: Option<Completion<B>>,
     next_check: Duration,
 }
 
@@ -217,6 +231,8 @@ impl<B> Default for Login<B> {
             welcome: None,
             other: None,
             status: None,
+            observer_welcome: None,
+            observer_other: None,
             next_check: Duration::ZERO,
         }
     }
@@ -228,6 +244,12 @@ impl<B: Copy + Eq> Login<B> {
     /// Pass the current unconfirmed attachment ID, or `None` after its first
     /// accepted session record, a handover, or retirement.
     pub fn expire(&mut self, now: Time, unconfirmed: Option<Id>) {
+        self.expire_with(now, |id| unconfirmed == Some(id));
+    }
+
+    /// Retire state checking each unconfirmed welcome against a predicate
+    /// so owner and observer welcomes expire independently.
+    pub fn expire_with(&mut self, now: Time, unconfirmed: impl Fn(Id) -> bool) {
         if self
             .pending
             .as_ref()
@@ -235,10 +257,16 @@ impl<B: Copy + Eq> Login<B> {
         {
             self.pending = None;
         }
-        for slot in [&mut self.welcome, &mut self.other, &mut self.status] {
+        for slot in [
+            &mut self.welcome,
+            &mut self.other,
+            &mut self.status,
+            &mut self.observer_welcome,
+            &mut self.observer_other,
+        ] {
             if slot.as_ref().is_some_and(|c| {
                 !c.live(now)
-                    || matches!(c.reply, Admission::Welcome(id, _) if unconfirmed != Some(id))
+                    || matches!(c.reply, Admission::Welcome(id, _) | Admission::ObserverWelcome(id) if !unconfirmed(id))
             }) {
                 *slot = None;
             }
@@ -284,6 +312,8 @@ impl<B: Copy + Eq> Login<B> {
             .iter()
             .chain(&self.other)
             .chain(&self.status)
+            .chain(&self.observer_welcome)
+            .chain(&self.observer_other)
             .find(|c| c.decision.exchange.attempt == attempt)
         {
             return (c.decision.exchange == exchange && c.decision.packet == packet && c.live(now))
@@ -345,9 +375,10 @@ impl<B: Copy + Eq> Login<B> {
             Decision {
                 exchange,
                 packet: packet.to_vec(),
-                status: match c.offer.request {
-                    SessionRequest::Jobs(Request::Status(job)) => Some(job),
-                    _ => None,
+                role: match c.offer.request {
+                    SessionRequest::Jobs(Request::Status(job)) => Role::Status(job),
+                    SessionRequest::Jobs(Request::Observe(job, _)) => Role::Observe(job),
+                    _ => Role::Owner,
                 },
             },
         ));
@@ -377,6 +408,8 @@ impl<B: Copy + Eq> Login<B> {
     /// Supply the verified certificate's half-open Unix interval in seconds.
     /// Resolve [`Admission::Welcome`] against the original live attachment and
     /// [`Admission::Status`] with [`crate::jobs::Window::resolve_status`].
+    /// Resolve [`Admission::Observer`] with [`crate::jobs::Window::resolve_observer`]
+    /// even when the snapshot reports a refused join.
     pub fn record(
         &mut self,
         now: Time,
@@ -387,12 +420,19 @@ impl<B: Copy + Eq> Login<B> {
         // Only an opaque receipt for the selected job may cross the reader
         // boundary. Never cache a pre-encoded summary as an ordinary result.
         let denied = Admission::Reply(LoginReply::Denied);
-        let reply = match (decision.status, reply) {
-            (Some(job), Admission::Status(snapshot)) if job == snapshot.job => reply,
-            (Some(_), _)
+        let reply = match (decision.role, reply) {
+            (Role::Status(job), Admission::Status(snapshot)) if job == snapshot.job => reply,
+            (Role::Status(_), _)
             | (_, Admission::Status(_))
             | (_, Admission::Reply(LoginReply::Jobs(Reply::Summary(..)))) => denied,
-            _ => reply,
+            (Role::Observe(_), Admission::ObserverWelcome(_)) => reply,
+            (Role::Observe(job), Admission::Observer(receipt)) if job == receipt.job => reply,
+            // Even Busy and Unavailable are grant-dependent for an observer.
+            (Role::Observe(_), _)
+            | (_, Admission::ObserverWelcome(_))
+            | (_, Admission::Observer(_))
+            | (_, Admission::Reply(LoginReply::Jobs(Reply::ObserveGap(..)))) => denied,
+            (Role::Owner, _) => reply,
         };
 
         let receipt = Completion {
@@ -402,7 +442,7 @@ impl<B: Copy + Eq> Login<B> {
             validity,
         };
         if !receipt.live(now) {
-            return if receipt.decision.status.is_some() {
+            return if matches!(receipt.decision.role, Role::Status(_) | Role::Observe(_)) {
                 denied
             } else {
                 Admission::Reply(LoginReply::Unavailable)
@@ -411,12 +451,14 @@ impl<B: Copy + Eq> Login<B> {
 
         // One slot per kind keeps a reader query independent of the
         // owner's decision, and a listing independent of a lost welcome.
-        if receipt.decision.status.is_some() {
-            self.status = Some(receipt);
-        } else if matches!(reply, Admission::Welcome(..)) {
-            self.welcome = Some(receipt);
-        } else {
-            self.other = Some(receipt);
+        match receipt.decision.role {
+            Role::Status(_) => self.status = Some(receipt),
+            Role::Observe(_) if matches!(reply, Admission::ObserverWelcome(_)) => {
+                self.observer_welcome = Some(receipt)
+            }
+            Role::Observe(_) => self.observer_other = Some(receipt),
+            Role::Owner if matches!(reply, Admission::Welcome(..)) => self.welcome = Some(receipt),
+            Role::Owner => self.other = Some(receipt),
         }
         reply
     }
@@ -537,7 +579,7 @@ mod tests {
                 attempt,
                 binding: 1,
             },
-            status: None,
+            role: Role::Owner,
             packet: Msg::Proof(attempt, b"proof")
                 .encode(&mut [0; MAX_PAYLOAD])
                 .unwrap()
@@ -607,7 +649,7 @@ mod tests {
         let known = Admission::Reply(LoginReply::Jobs(Reply::Known(job)));
         cache.record(NOW, decision(ATTEMPT), known, Some(10..20));
         let request = |target| Decision {
-            status: Some(target),
+            role: Role::Status(target),
             ..decision(ID)
         };
         let denied = Admission::Reply(LoginReply::Denied);
@@ -690,5 +732,118 @@ mod tests {
             Some(ID),
         );
         assert!(state.welcome.is_none() && state.other.is_none());
+    }
+
+    #[test]
+    fn observer_receipts_stay_isolated_and_cannot_be_forged() {
+        use crate::jobs::{Decision as Claim, ObserverPolicy, Plan, Window};
+        use shellguard_protocol::jobs::OperationId;
+        use shellguard_protocol::pipe::Command;
+
+        let mut w = Window::<u8, u8>::with_readers(
+            1,
+            ID,
+            Duration::ZERO,
+            None,
+            Some(ObserverPolicy {
+                subject: 3,
+                lifetime: LOGIN,
+                live_only: false,
+            }),
+        )
+        .unwrap();
+        let op = OperationId {
+            window: ID,
+            nonce: ATTEMPT,
+        };
+        let job = JobRef(ID);
+        let (spec, _) = Command::encode_bytes("obs".parse().unwrap(), &[b"true"], 60).unwrap();
+        assert!(matches!(
+            w.authorize(&1).unwrap().claim(
+                op,
+                job,
+                Plan::Command(spec),
+                Duration::ZERO,
+                Some(LOGIN),
+            ),
+            Claim::Proceed(())
+        ));
+        w.authorize(&1)
+            .unwrap()
+            .stage(
+                Duration::ZERO,
+                Request::Stage(job, 0, spec.length, spec.digest),
+                ID,
+                1,
+                0..100,
+            )
+            .unwrap();
+        w.part(NOW, 1, job, ID, (0, b"true\0"), || Some(ATTEMPT))
+            .unwrap();
+        assert!(matches!(
+            w.authorize(&1).unwrap().start(Duration::ZERO, job, ATTEMPT),
+            Claim::Proceed(_)
+        ));
+        let gap = Admission::Observer(
+            w.observer_receipt(
+                job,
+                crate::jobs::ObserverOutcome::Gap([5, 0]),
+                Duration::ZERO,
+            )
+            .unwrap(),
+        );
+        let raw_gap = Admission::Reply(LoginReply::Jobs(Reply::ObserveGap(job, [5, 0])));
+        let obs_welcome = Admission::ObserverWelcome([9; 16]);
+        let denied = Admission::Reply(LoginReply::Denied);
+
+        let mut cache = Login::default();
+        assert_eq!(
+            cache.record(NOW, decision(ATTEMPT), WELCOME, Some(10..20)),
+            WELCOME
+        );
+        // Owner cannot forge observer replies.
+        assert_eq!(
+            cache.record(NOW, decision([4; 16]), obs_welcome, Some(10..20)),
+            denied
+        );
+        assert_eq!(
+            cache.record(NOW, decision([5; 16]), gap, Some(10..20)),
+            denied
+        );
+        assert_eq!(
+            cache.record(NOW, decision([6; 16]), raw_gap, Some(10..20)),
+            denied
+        );
+
+        let obs_decision = |attempt| Decision {
+            role: Role::Observe(job),
+            ..decision(attempt)
+        };
+        for raw in [
+            raw_gap,
+            Admission::Reply(LoginReply::Busy),
+            Admission::Reply(LoginReply::Unavailable),
+        ] {
+            assert_eq!(
+                cache.record(NOW, obs_decision([7; 16]), raw, Some(10..20)),
+                denied
+            );
+        }
+        assert_eq!(
+            cache.record(NOW, obs_decision([8; 16]), WELCOME, Some(10..20)),
+            denied
+        );
+        assert_eq!(
+            cache.record(NOW, obs_decision([9; 16]), gap, Some(10..20)),
+            gap
+        );
+        assert_eq!(
+            cache.record(NOW, obs_decision([10; 16]), obs_welcome, Some(10..20)),
+            obs_welcome
+        );
+        // Owner welcome stays intact across observer welcome and gap receipts.
+        assert!(cache.welcome.is_some());
+        assert!(cache.observer_welcome.is_some());
+        assert!(cache.observer_other.is_some());
     }
 }
