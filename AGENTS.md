@@ -27,8 +27,19 @@
   `sg` and embedded clients. Keep local approval, credentials and device I/O
   with the host. Race readiness hints only. Recheck the binding and scope
   before input or disclosure. Never race an effect against a wakeup.
-  Share UDP readiness with `shellguard-network`. Check the library without
-  CLI or service features. Keep both endpoint state machines runtime-free.
+  Share datagram handling through `shellguard-network`. Check the library
+  without CLI or service features. Keep both endpoint state machines
+  runtime-free.
+- Prefer readiness notifications and explicit deadlines over periodic polling.
+  Sleep until something can make progress. Reschedule unfinished work
+  immediately when a processing budget is exhausted.
+- Keep one listener in charge of the peer, grants, jobs and outgoing
+  replies. Exercise local progress with a silent network, backpressure,
+  and cancellation of a pending wait. A transport adapter only handles
+  opaque datagrams.
+- Keep ambient file selection in the host. Pass `cap-async` one open
+  directory, one literal leaf and the original worker check. Keep final
+  publication and the live binding check together on the owner thread.
 - Keep the protocol and both endpoint libraries usable with `no_std` and
   `alloc`. Accept time, entropy, and I/O from the host. Test the pipes-only
   build and the `terminal` feature on a bare-metal target without the Unix

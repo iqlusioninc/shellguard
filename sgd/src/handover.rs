@@ -13,13 +13,16 @@
 //!    live predecessor again and advances the epoch. Only then may
 //!    [`Handover::confirm`] issue the acknowledgment.
 
-use crate::reply::{ReplyPath, ServerLink};
+use crate::{
+    reply::{ReplyPath, ServerLink},
+    verification::Pending,
+};
 use anyhow::Result;
 use shellguard_protocol::{Id, Msg, handover::HandoverKey, keys::random};
 use shellguard_server::handover::{self, Action};
 use std::{
     sync::Arc,
-    thread::{self, JoinHandle},
+    task::{Context, Poll},
     time::Instant,
 };
 
@@ -40,7 +43,7 @@ type Verified = handover::Verified<ReplyPath>;
 pub struct Handover {
     origin: Instant,
     moves: handover::Handover<ReplyPath>,
-    verifying: Option<JoinHandle<Option<Verified>>>,
+    verifying: Pending<Verified>,
 }
 
 impl Default for Handover {
@@ -48,7 +51,7 @@ impl Default for Handover {
         Self {
             origin: Instant::now(),
             moves: handover::Handover::default(),
-            verifying: None,
+            verifying: Pending::default(),
         }
     }
 }
@@ -98,17 +101,15 @@ impl Handover {
                     return Ok(());
                 };
                 let key = Arc::downgrade(owner.key);
-                let task = thread::Builder::new()
-                    .name("sgd-handover".into())
-                    .spawn(move || {
+                if self
+                    .verifying
+                    .start("sgd-handover", move || {
                         let key = key.upgrade()?;
                         proof.verify(&key, ReplyPath::hash).ok()
-                    });
-                match task {
-                    Ok(task) => self.verifying = Some(task),
-                    Err(_) => {
-                        self.moves.finish(self.origin.elapsed(), None);
-                    }
+                    })
+                    .is_err()
+                {
+                    self.moves.finish(self.origin.elapsed(), None);
                 }
             }
             None => {}
@@ -116,14 +117,19 @@ impl Handover {
         Ok(())
     }
 
+    pub fn deadline(&self) -> Option<Instant> {
+        self.origin.checked_add(self.moves.deadline()?)
+    }
+
+    pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.verifying.poll_ready(cx)
+    }
+
     /// Return a proposed move. The listener may still reject it if the
     /// original attachment changed while verification was in flight.
     pub fn poll(&mut self, link: &mut ServerLink) -> Option<Commit> {
         self.moves.expire(self.origin.elapsed());
-        if !self.verifying.as_ref().is_some_and(JoinHandle::is_finished) {
-            return None;
-        }
-        let verified = self.verifying.take()?.join().ok().flatten();
+        let verified = self.verifying.take()?;
         self.moves
             .finish(self.origin.elapsed(), verified)
             .filter(|mv| mv.to.is_current(link))

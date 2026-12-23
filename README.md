@@ -84,8 +84,9 @@ a MAC over delegated signatures.
 | Package | Output | Responsibilities | Release |
 | --- | --- | --- | --- |
 | [shellguard](shellguard/README.md) | `sg` and Rust library | Tokio client, command line, terminal display, and pipe I/O | [![shellguard](https://img.shields.io/crates/v/shellguard.svg)](https://crates.io/crates/shellguard) |
-| [sgd](sgd/README.md) | `sgd` | Unprivileged listener, PTYs, commands, and cleanup | [![sgd](https://img.shields.io/crates/v/sgd.svg)](https://crates.io/crates/sgd) |
-| [shellguard-network](docs/NETWORK.md) | Rust library | UDP readiness and optional Unix TCP and file services | Experimental |
+| [sgd](sgd/README.md) | `sgd` | Tokio listener, unprivileged workers, PTYs, commands, and cleanup | [![sgd](https://img.shields.io/crates/v/sgd.svg)](https://crates.io/crates/sgd) |
+| [shellguard-network](docs/NETWORK.md) | Rust library | Shared Tokio datagram driver and optional Unix TCP and file services | Experimental |
+| [cap-async](cap-async/README.md) | Rust library | Directory-relative file transfers with owner-controlled publication | Experimental |
 | [shellguard-client](shellguard-client/README.md) | [Rust library](https://docs.rs/shellguard-client) | Client login, handover, terminal input, and command streams | [![shellguard-client](https://img.shields.io/crates/v/shellguard-client.svg)](https://crates.io/crates/shellguard-client) |
 | [shellguard-server](shellguard-server/README.md) | [Rust library](https://docs.rs/shellguard-server) | Server admission, handover, session state, and command jobs | [![shellguard-server](https://img.shields.io/crates/v/shellguard-server.svg)](https://crates.io/crates/shellguard-server) |
 | [shellguard-protocol](shellguard-protocol/README.md) | [Rust library](https://docs.rs/shellguard-protocol) | WireGuard transport, SSH proofs, packet format, screens, and streams | [![shellguard-protocol](https://img.shields.io/crates/v/shellguard-protocol.svg)](https://crates.io/crates/shellguard-protocol) |
@@ -559,9 +560,12 @@ sg jobs -i ./observer alice@host observe "$job"
 ```
 
 Pass `--stdout-offset` and `--stderr-offset` to resume at explicit byte
-offsets. If retention overtakes a slow observer or an explicit offset has
-been evicted, the observer fails explicitly and reports the first
-available offsets instead of skipping bytes silently. Send `SIGUSR1` to
+offsets. If retention overtakes a slow observer, the client stops accepting
+new frames and drains both contiguous prefixes to the local writers. It
+reports the committed positions and the first available offsets separately.
+For example, a stdout gap at byte 100 and a committed stderr offset of 37
+leave stderr at 37. Skipping any missing bytes requires a new subscription.
+An evicted offset at login fails before either writer starts. Send `SIGUSR1` to
 revoke observer and status access (including cached replies) without
 affecting the owner, the running job, or primary retained output.
 

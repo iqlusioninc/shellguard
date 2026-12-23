@@ -1,0 +1,149 @@
+#![cfg(unix)]
+
+use anyhow::{Result, ensure};
+use cap_async::{Pool, Source, Target};
+use cap_std::fs::{Dir, MetadataExt};
+use std::{
+    ffi::OsString,
+    fs,
+    os::unix::{ffi::OsStringExt, fs::PermissionsExt},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Duration,
+};
+use tempfile::TempDir;
+use tokio::{runtime::Builder, sync::oneshot};
+
+fn private_dir() -> Result<(TempDir, Dir)> {
+    let temp = tempfile::tempdir()?;
+    let file = fs::File::open(temp.path())?;
+    file.set_permissions(fs::Permissions::from_mode(0o700))?;
+    Ok((temp, Dir::from_std_file(file)))
+}
+
+#[tokio::test]
+async fn selection_requires_one_literal_leaf() -> Result<()> {
+    let (_temp, dir) = private_dir()?;
+    // A missing file must not mask a failure to reject path syntax.
+    let pool = Pool::new(|| Ok(()))?;
+    for name in [
+        "", ".", "..", "/", "/in", "./in", "a/b", "a//b", "in/", "in/.", "../in", "in\0",
+    ] {
+        let source = Source::open(&pool, dir.try_clone()?, name.into(), 0).await;
+        let target = Target::open(&pool, dir.try_clone()?, name.into(), 0).await;
+        for error in [source.err(), target.err()] {
+            assert_eq!(
+                error.expect("accepted a path").to_string(),
+                "expected one filename"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn copy_blocks_and_publish_once_without_following_symlinks() -> Result<()> {
+    let (_temp, dir) = private_dir()?;
+    let pool = Pool::new(|| Ok(()))?;
+    let input = OsString::from_vec(vec![b'x', 0xff]);
+    let data = vec![42; 16_389];
+    let size = data.len() as u64;
+    dir.write(&input, &data)?;
+    dir.symlink(&input, "alias")?;
+    assert!(
+        Source::open(&pool, dir.try_clone()?, "alias".into(), size)
+            .await
+            .is_err()
+    );
+    let mut source = Source::open(&pool, dir.try_clone()?, input, size).await?;
+    let mut stage = Target::open(&pool, dir.try_clone()?, "out".into(), size)
+        .await?
+        .stage()
+        .await?;
+    while stage.remaining() > 0 {
+        source = source.read().await?;
+        stage.block().copy_from_slice(source.bytes());
+        stage = stage.write().await?;
+    }
+    assert!(source.read().await?.bytes().is_empty());
+    let ready = stage.finish().await?;
+    assert!(!dir.exists("out"));
+    ready.commit(|| Ok(()))?;
+    assert_eq!(dir.read("out")?, data);
+    assert_eq!(dir.metadata("out")?.mode() & 0o077, 0);
+
+    for name in ["out", "alias"] {
+        let ready = Target::open(&pool, dir.try_clone()?, name.into(), 0)
+            .await?
+            .stage()
+            .await?
+            .finish()
+            .await?;
+        assert!(ready.commit(|| Ok(())).is_err());
+        assert_eq!(dir.read(name)?, data);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn publication_requires_both_original_policy_and_owner() -> Result<()> {
+    let (_temp, dir) = private_dir()?;
+    for revoke in [true, false] {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let flag = stopped.clone();
+        let pool = Pool::new(move || {
+            ensure!(!flag.load(Ordering::SeqCst), "revoked");
+            Ok(())
+        })?;
+        let ready = Target::open(&pool, dir.try_clone()?, "out".into(), 0)
+            .await?
+            .stage()
+            .await?
+            .finish()
+            .await?;
+        drop(pool);
+        stopped.store(revoke, Ordering::SeqCst);
+        let err = ready.commit(|| anyhow::bail!("owner denied")).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            if revoke { "revoked" } else { "owner denied" }
+        );
+        assert_eq!(dir.entries()?.count(), 0);
+    }
+    Ok(())
+}
+
+#[test]
+fn dropping_a_queued_operation_aborts_it_before_start() -> Result<()> {
+    let runtime = Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .build()?;
+    runtime.block_on(async {
+        let pool = Pool::new(|| Ok(()))?;
+        let (entered, started) = oneshot::channel();
+        let (release, gate) = mpsc::channel();
+        let busy = tokio::task::spawn_blocking(move || {
+            entered.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(5))
+        });
+        started.await?;
+        let (issued, check) = mpsc::channel();
+        let queued = pool.blocking(move || {
+            issued.send(())?;
+            Ok(())
+        });
+        tokio::select! {
+            biased;
+            _ = queued => panic!("worker should be busy"),
+            () = std::future::ready(()) => {}
+        }
+        release.send(())?;
+        busy.await??;
+        pool.blocking(|| Ok(())).await?;
+        assert_eq!(check.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        Ok(())
+    })
+}

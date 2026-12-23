@@ -48,6 +48,7 @@ loops that run on Unix.
 
 | Follow one operation | Start on the client | Cross the wire | Finish on the server |
 | --- | --- | --- | --- |
+| Drive a Tokio listener | [Listener](../sgd/src/server.rs), [local wakes](../sgd/src/reactor.rs) | [Datagrams](../shellguard-network/src/udp.rs) | [Listener ownership](DESIGN.md#how-a-listener-wakes) |
 | Embed a Tokio client | [Link](../shellguard/src/tokio.rs), [terminal](../shellguard/src/tokio/terminal.rs), and [pipes](../shellguard/src/tokio/pipe.rs) | [UDP readiness](../shellguard-network/src/udp.rs) | [Host integration](../shellguard/README.md#embed-a-client) |
 | Pair devices and ping | [`sg` commands](../shellguard/src/main.rs) | [`Peer` and `Link`](../shellguard-protocol/src/transport.rs) | [Reply path](../sgd/src/reply.rs) |
 | Open a shell | [Login](../shellguard-client/src/login.rs) | [Signed proof](../shellguard-protocol/src/auth.rs) and [fragments](../shellguard-protocol/src/proof.rs) | [Decision](../shellguard-server/src/login.rs) and [admission](../sgd/src/handshake.rs) |

@@ -269,6 +269,37 @@ fn inherited_ignored_sigchld_preserves_the_real_exit_code() -> Result<()> {
 }
 
 #[test]
+fn inherited_blocked_sigchld_cannot_hide_exit_after_both_pipes_close() -> Result<()> {
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal};
+
+    if Uid::effective().is_root() {
+        return Ok(());
+    }
+    let pair = Pair::new()?;
+    let mut mask = SigSet::empty();
+    mask.add(Signal::SIGCHLD);
+    let original = mask.thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
+    let started = pair.start();
+    original.thread_set_mask()?;
+    let (_guard, addr) = started?;
+    // Close both pipes first. A supervisor waiting for control input
+    // alone would turn a normal exit into an expired command.
+    let result = pair
+        .client(&addr)
+        .args([
+            "--timeout",
+            "5",
+            "--",
+            "/bin/sh",
+            "-c",
+            "exec 1>&- 2>&-; sleep 0.1; exit 42",
+        ])
+        .output()?;
+    assert_eq!(result.status.code(), Some(42), "{result:?}");
+    Ok(())
+}
+
+#[test]
 fn pipe_does_not_inherit_the_listeners_controlling_terminal() -> Result<()> {
     if Uid::effective().is_root() {
         return Ok(());

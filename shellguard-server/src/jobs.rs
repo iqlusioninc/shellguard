@@ -108,6 +108,12 @@ struct Upload<B> {
     ready: Option<Id>,
 }
 
+impl<B> Upload<B> {
+    fn partial_deadline(&self) -> Option<Duration> {
+        self.ready.is_none().then_some(self.until)
+    }
+}
+
 enum Phase<B> {
     Staging {
         deadline: Duration,
@@ -454,6 +460,20 @@ impl<O: Eq, B: Eq> Window<O, B> {
         })
     }
 
+    /// Next instant when [`Self::expire`] can change staging state.
+    /// A partial upload can expire before its reservation. A ready plan
+    /// remains available until the reservation ends or is consumed.
+    pub fn deadline(&self) -> Option<Duration> {
+        let Phase::Staging {
+            deadline, upload, ..
+        } = &self.record.as_ref()?.phase
+        else {
+            return None;
+        };
+        let partial = upload.as_ref().and_then(Upload::partial_deadline);
+        Some(partial.map_or(*deadline, |at| at.min(*deadline)))
+    }
+
     /// Expiration can discard partial data without changing the generation.
     /// A complete plan survives the upload lease until start or job expiry.
     /// Returns `true` on the transition to cancelled so the host can release
@@ -470,7 +490,8 @@ impl<O: Eq, B: Eq> Window<O, B> {
             }
             if upload
                 .as_ref()
-                .is_some_and(|u| now >= u.until && u.ready.is_none())
+                .and_then(Upload::partial_deadline)
+                .is_some_and(|at| now >= at)
             {
                 *upload = None;
             }
@@ -832,6 +853,7 @@ mod tests {
     #[test]
     fn window_closure_preserves_discovery_and_retirement_fences_replay() {
         let mut w = Window::<_, u8>::new(1, OP.window, ZERO);
+        assert_eq!(w.deadline(), None);
         assert!(!w.replaceable(ADMISSION - Duration::from_millis(1)));
         assert!(w.replaceable(ADMISSION));
         assert!(w.authorize(&2).is_none());
@@ -912,6 +934,7 @@ mod tests {
             Some(4)
         );
         assert_eq!(stage(&mut w, spec, 2, UPLOAD_A), None);
+        assert_eq!(w.deadline(), Some(DEADLINE));
         assert!(!w.expire(ADMISSION));
         let mut g = w.authorize(&1).unwrap();
         assert_eq!(g.lookup(OP, ADMISSION), Reply::Known(JOB));
@@ -985,7 +1008,9 @@ mod tests {
             w.authorize(&1).unwrap().start(ZERO, JOB, READY),
             Decision::Reply(LoginReply::Unavailable)
         ));
-        w.expire(UPLOAD);
+        assert_eq!(w.deadline(), Some(UPLOAD));
+        assert!(!w.expire(UPLOAD));
+        assert_eq!(w.deadline(), Some(DEADLINE));
         let mut g = w.authorize(&1).unwrap();
         assert!(
             g.stage(
@@ -1005,11 +1030,35 @@ mod tests {
             w.part(later, 2, JOB, UPLOAD_B, (0, b"cat\0"), || Some(READY)),
             Some(4)
         );
+        assert_eq!(w.deadline(), Some(DEADLINE));
         assert!(w.expire(DEADLINE));
+        assert_eq!(w.deadline(), None);
         assert!(matches!(
             w.authorize(&1).unwrap().start(DEADLINE, JOB, READY),
             Decision::Reply(LoginReply::Unavailable)
         ));
+    }
+
+    #[test]
+    fn a_late_upload_cannot_extend_the_reservation() {
+        let (mut w, spec) = reserve();
+        let late = DEADLINE - Duration::from_secs(1);
+        assert!(
+            w.authorize(&1)
+                .unwrap()
+                .stage(
+                    late,
+                    Request::Stage(JOB, 0, spec.length, spec.digest),
+                    UPLOAD_A,
+                    1,
+                    10..15,
+                )
+                .is_some()
+        );
+        assert_eq!(w.deadline(), Some(DEADLINE));
+        assert!(!w.expire(late));
+        assert!(w.expire(DEADLINE));
+        assert_eq!(w.deadline(), None);
     }
 
     #[test]

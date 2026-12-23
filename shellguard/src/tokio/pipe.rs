@@ -136,15 +136,25 @@ impl Observation {
     /// On local interruption send only Leave. A gap never automatically
     /// advances either cursor or initiates a new login.
     pub async fn run(self, host: &mut impl OutputHost) -> Result<End> {
+        Ok(self.run_with_offsets(host).await?.0)
+    }
+
+    /// Return the next committed stdout and stderr offsets separately.
+    /// On a gap, wait for both contiguous prefixes to reach their local
+    /// sinks. The floors in [End::Gap] describe what the server retains.
+    /// Only the caller can decide whether to skip missing data in a new
+    /// subscription. On an error or cancellation, account for outstanding
+    /// writes in the host before reusing the destinations.
+    pub async fn run_with_offsets(self, host: &mut impl OutputHost) -> Result<(End, [u64; 2])> {
         let Observation(a, observer) = self;
         let result = drive(a, Flow::Reader(observer), host, |_, _, _| {
             bail!("observer has no input")
         })
         .await?;
-        let ResultKind::Observed(end) = result else {
+        let ResultKind::Observed(end, offsets) = result else {
             bail!("unexpected command result for observer");
         };
-        Ok(end)
+        Ok((end, offsets))
     }
 }
 
@@ -155,7 +165,7 @@ enum Flow {
 
 enum ResultKind {
     Exit(Exit),
-    Observed(End),
+    Observed(End, [u64; 2]),
 }
 
 impl Flow {
@@ -187,12 +197,9 @@ impl Flow {
                     msg @ (ObserveMessage::Status(_) | ObserveMessage::Output(..)),
                 )),
             ) if id == scope => {
-                let first = match &msg {
-                    ObserveMessage::Status(status) if !s.outputs_ready() => Some(status.base),
-                    _ => None,
-                };
+                let first = !s.outputs_ready();
                 s.receive(msg)?;
-                if let Some(base) = first {
+                if first && let Some(base) = s.committed() {
                     host.start(base)?;
                 }
             }
@@ -275,7 +282,7 @@ impl Flow {
                     End::Complete
                 };
                 (
-                    ResultKind::Observed(end),
+                    ResultKind::Observed(end, s.committed()?),
                     Msg::Observe(scope, ObserveMessage::Leave),
                 )
             }

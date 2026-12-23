@@ -2,17 +2,15 @@
 //! The adapter owns authorization and framing. The file layer has no
 //! transport, keys, or authority to send a receipt.
 
-mod cap_async;
 mod driver;
+mod select;
 #[cfg(test)]
 mod tests;
 
-use self::{
-    cap_async::{Source, Target},
-    driver::{Pool, drive},
-};
+use self::driver::drive;
 use super::{Run, State};
 use anyhow::{Result, ensure};
+use cap_async::Pool;
 use std::{
     path::Path,
     time::{Duration, Instant},
@@ -52,10 +50,10 @@ impl Body {
 
 pub(super) async fn send(run: &mut Run, path: &Path, size: u64) -> Result<()> {
     {
-        let pool = Pool::new(run);
-        let mut source = drive(run, Body::Sending, Source::open(&pool, path, size)).await?;
+        let pool = Pool::new(run.clock.check_on_start())?;
+        let mut source = drive(run, Body::Sending, select::source(&pool, path, size)).await?;
         loop {
-            source = drive(run, Body::Sending, source.read(&pool)).await?;
+            source = drive(run, Body::Sending, source.read()).await?;
             let mut data = source.bytes();
             if data.is_empty() {
                 break;
@@ -104,17 +102,22 @@ pub(super) async fn send(run: &mut Run, path: &Path, size: u64) -> Result<()> {
 
 pub(super) async fn publish(run: &mut Run, path: &Path, size: u64) -> Result<()> {
     let publication = {
-        let pool = Pool::new(run);
-        let target = drive(run, Body::Receiving(size), Target::open(&pool, path, size)).await?;
-        let mut stage = drive(run, Body::Receiving(size), target.stage(&pool)).await?;
+        let pool = Pool::new(run.clock.check_on_start())?;
+        let target = drive(
+            run,
+            Body::Receiving(size),
+            select::target(&pool, path, size),
+        )
+        .await?;
+        let mut stage = drive(run, Body::Receiving(size), target.stage()).await?;
         while stage.remaining() != 0 {
             let left = stage.remaining();
             let block = stage.block();
             run.read(block).await?;
             let remaining = left - block.len() as u64;
-            stage = drive(run, Body::Receiving(remaining), stage.write(&pool)).await?;
+            stage = drive(run, Body::Receiving(remaining), stage.write()).await?;
         }
-        drive(run, Body::Receiving(0), stage.finish(&pool)).await?
+        drive(run, Body::Receiving(0), stage.finish()).await?
     };
 
     // The final effect stays on the owner thread. Recheck the stream
@@ -129,9 +132,7 @@ pub(super) async fn publish(run: &mut Run, path: &Path, size: u64) -> Result<()>
         }
         run.wait(None).await?;
     }
-    publication.check_parent()?;
-    run.check()?;
-    publication.commit()
+    publication.commit(|| run.check())
 }
 
 pub(super) async fn receive(run: &mut Run, path: &Path, size: u64) -> Result<()> {

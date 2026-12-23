@@ -167,6 +167,23 @@ async fn a_full_udp_burst_reschedules_the_unread_tail() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn only_initial_setup_reports_a_local_mtu_refusal() -> Result<()> {
+    let udp = UdpSocket::bind("127.0.0.1:0").await?;
+    let dst = udp.local_addr()?;
+    udp.writable().await?;
+    // Exceed the IPv4 length field even on loopback, regardless of its MTU.
+    let packet = vec![0; 65_536];
+    let err = crate::udp::initiate(&udp, &packet, dst).unwrap_err();
+    assert_eq!(
+        err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
+        Some(libc::EMSGSIZE)
+    );
+    assert!(err.to_string().contains("path MTU"));
+    assert!(!send(&udp, &packet, dst)?);
+    Ok(())
+}
+
 #[test]
 fn udp_route_errors_are_loss_and_bad_configuration_is_fatal() {
     for kind in [

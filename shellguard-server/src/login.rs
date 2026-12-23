@@ -239,6 +239,27 @@ impl<B> Default for Login<B> {
 }
 
 impl<B: Copy + Eq> Login<B> {
+    /// Earliest monotonic expiry for [Self::expire_with], measured from
+    /// the origin of [Time::elapsed]. Certificate validity and confirmation
+    /// can retire receipts sooner. [Self::finish] checks in-flight proofs
+    /// on completion, so they do not schedule a wakeup.
+    pub fn deadline(&self) -> Option<Duration> {
+        self.receipts()
+            .map(|c| c.at)
+            .chain(self.pending.iter().map(|p| p.issued))
+            .min()?
+            .checked_add(LOGIN)
+    }
+
+    fn receipts(&self) -> impl Iterator<Item = &Completion<B>> {
+        self.welcome
+            .iter()
+            .chain(&self.other)
+            .chain(&self.status)
+            .chain(&self.observer_welcome)
+            .chain(&self.observer_other)
+    }
+
     /// Retire state on timeout and after every change to the attachment,
     /// including confirmation or teardown earlier in the same packet batch.
     /// Pass the current unconfirmed attachment ID, or `None` after its first
@@ -308,12 +329,7 @@ impl<B: Copy + Eq> Login<B> {
         // A retry can recover a lost decision while another proof is being
         // checked. Reusing the attempt with different bytes gets no reply.
         if let Some(c) = self
-            .welcome
-            .iter()
-            .chain(&self.other)
-            .chain(&self.status)
-            .chain(&self.observer_welcome)
-            .chain(&self.observer_other)
+            .receipts()
             .find(|c| c.decision.exchange.attempt == attempt)
         {
             return (c.decision.exchange == exchange && c.decision.packet == packet && c.live(now))
@@ -551,10 +567,12 @@ mod tests {
             receive(&mut state, late, 1, hello()),
             Some(Action::Send(_))
         ));
+        assert_eq!(state.deadline(), Some(LOGIN));
         assert!(matches!(
             receive(&mut state, late, 1, Msg::Proof(ATTEMPT, b"proof")),
             Some(Action::Verify(_))
         ));
+        assert_eq!(state.deadline(), None);
         assert!(state.finish(LOGIN).is_none());
         let expired = Time {
             elapsed: LOGIN,
@@ -585,6 +603,40 @@ mod tests {
                 .unwrap()
                 .to_vec(),
         }
+    }
+
+    #[test]
+    fn deadline_advances_through_independent_receipts_and_a_pending_challenge() {
+        let mut state = Login::default();
+        let job = JobRef(ID);
+        let denied = Admission::Reply(LoginReply::Denied);
+        let at = |elapsed| Time { elapsed, ..NOW };
+        let mut elapsed = Duration::ZERO;
+        for (attempt, role, reply) in [
+            (10, Role::Owner, WELCOME),
+            (11, Role::Owner, denied),
+            (12, Role::Status(job), denied),
+            (13, Role::Observe(job), Admission::ObserverWelcome([8; 16])),
+            (14, Role::Observe(job), denied),
+        ] {
+            let d = Decision {
+                role,
+                ..decision([attempt; 16])
+            };
+            assert_eq!(state.record(at(elapsed), d, reply, Some(10..20)), reply);
+            elapsed += VERIFY_INTERVAL;
+        }
+        let Some(Action::Challenge(offer)) = receive(&mut state, at(elapsed), 1, hello()) else {
+            panic!("expected challenge");
+        };
+        state.issued(offer, NONCE, elapsed);
+
+        for i in 0..=5 {
+            let end = LOGIN + VERIFY_INTERVAL * i;
+            assert_eq!(state.deadline(), Some(end));
+            state.expire_with(at(end), |_| true);
+        }
+        assert_eq!(state.deadline(), None);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 The experimental `network` feature adds `sg network` and `sgd network`.
 Both commands are off by default. A plain `cargo build` at the workspace
-root gives `sg` the shared Tokio UDP driver and omits smoltcp and cap-std.
+root gives both binaries the Tokio UDP driver and omits smoltcp and cap-std.
 An explicit `--workspace` builds the service library as a member. The
 commands still require the feature on their respective binaries.
 
@@ -192,8 +192,13 @@ host wake can cancel an unfinished handover or renew the lease.
 
 ## File operations
 
-The [file adapter](../shellguard-network/src/transfer/cap_async.rs)
-moves an open file and one reusable 16 KiB buffer through Tokio's
+The [host selector](../shellguard-network/src/transfer/select.rs) opens
+the approved directory. It passes that handle, a single filename and the
+agreed length to [cap-async](../cap-async/README.md). The library has no
+ShellGuard dependencies. Each file keeps its original policy check across
+all later operations, even if the caller drops its handle to the pool.
+
+The [file adapter](../cap-async/src/lib.rs) moves an open file and one reusable 16 KiB buffer through Tokio's
 blocking pool. The runtime permits one blocking worker. Waiting for
 each block before requesting another bounds memory and lets TCP apply
 backpressure. A forward issues no file work.

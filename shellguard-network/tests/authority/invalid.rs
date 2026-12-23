@@ -27,10 +27,12 @@ fn retarget(mut grant: Grant, run: Run, action: Action) {
     let _ = grant.execute(); //~ E0382
 }
 
-use super::cap_async::{Publication, Source, Staged, Target};
+use cap_async::{Publication, Source, Staged, Target};
 
 fn roles(source: Source, target: Target, stage: Staged, owner: Publication) {
+    let _ = source.pool; //~ E0616
     let _ = source.file; //~ E0616
+    let _ = target.pool; //~ E0616
     let _ = target.dir; //~ E0616
     let _ = target.leaf; //~ E0616
     let _ = stage.file; //~ E0616
@@ -40,8 +42,8 @@ fn roles(source: Source, target: Target, stage: Staged, owner: Publication) {
     let _ = target.clone(); //~ E0599
     let _ = stage.commit(); //~ E0599
     let _ = owner.clone(); //~ E0599
-    let _ = owner.commit();
-    let _ = owner.commit(); //~ E0382
+    let _ = owner.commit(|| Ok(()));
+    let _ = owner.commit(|| Ok(())); //~ E0382
 }
 
 fn stays_on_owner(stage: Staged, owner: Publication) {

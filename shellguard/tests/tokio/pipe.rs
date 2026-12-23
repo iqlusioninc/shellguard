@@ -10,7 +10,7 @@ use shellguard::{
     },
     tokio::{
         Cancellation, Decision, Link,
-        pipe::{Host, OutputHost},
+        pipe::{End, Host, OutputHost},
     },
 };
 use tokio::{sync::Notify, time::timeout};
@@ -211,6 +211,166 @@ async fn interrupted_observer_can_only_leave() -> Result<()> {
                     return reply(&mut peer, binding, Msg::Closed(SCOPE, 0));
                 }
                 _ => bail!("observer attempted an owner operation"),
+            }
+        }
+    };
+    timeout(LIMIT, async { tokio::try_join!(client, server) }).await??;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Drain {
+    blocked: Notify,
+    gap: Notify,
+    write: Notify,
+}
+
+struct GapWriter<'a> {
+    drain: &'a Drain,
+    queued: [usize; 2],
+    written: [usize; 2],
+    stderr_limit: usize,
+}
+
+impl OutputHost for GapWriter<'_> {
+    fn start(&mut self, base: [u64; 2]) -> Result<()> {
+        ensure!(base == [100, 200]);
+        Ok(())
+    }
+
+    fn enqueue(&mut self, stream: Output, bytes: &[u8]) -> Result<bool> {
+        let i = stream as usize;
+        match (stream, self.queued[i]) {
+            (Output::Stdout, 0) => ensure!(bytes == b"ok"),
+            (Output::Stderr, 0) => ensure!(bytes == b"abc"),
+            (Output::Stderr, 3) => {
+                ensure!(bytes == b"de");
+                if self.stderr_limit < 3 {
+                    self.drain.blocked.notify_one();
+                    return Ok(false);
+                }
+            }
+            _ => bail!("duplicate or post-gap output"),
+        }
+        self.queued[i] += bytes.len();
+        Ok(true)
+    }
+
+    fn completed(&mut self, stream: Output) -> Result<usize> {
+        let i = stream as usize;
+        let end = match stream {
+            Output::Stdout => self.queued[i],
+            Output::Stderr => self.queued[i].min(self.stderr_limit),
+        };
+        let n = end - self.written[i];
+        self.written[i] = end;
+        Ok(n)
+    }
+
+    fn close(&mut self, stream: Output) -> Result<()> {
+        ensure!(stream == Output::Stdout && self.written == [2, 1]);
+        self.drain.gap.notify_one();
+        Ok(())
+    }
+
+    async fn ready(&mut self, stdin: bool) -> Result<()> {
+        ensure!(!stdin);
+        self.drain.write.notified().await;
+        self.stderr_limit += 2;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn observer_gap_freezes_both_streams_and_drains_local_writes() -> Result<()> {
+    let (mut link, mut peer) = super::pair().await?;
+    link.connect()?;
+    let drain = Drain::default();
+    let gap = [Some(250), None];
+    let client = async {
+        let Decision::Attached(reader) = link
+            .observe(JOB, [None; 2], Cancellation::default(), |_, _, _| {
+                Ok(vec![1])
+            })
+            .await?
+        else {
+            bail!("observer refused");
+        };
+        let mut writer = GapWriter {
+            drain: &drain,
+            queued: [0; 2],
+            written: [0; 2],
+            stderr_limit: 1,
+        };
+        let result = reader.run_with_offsets(&mut writer).await?;
+        ensure!(writer.written == [2, 5]);
+        ensure!(result == (End::Gap(gap), [102, 205]));
+        Ok(())
+    };
+    let server = async {
+        let binding = admit(&mut peer, Request::Observe(JOB, [None; 2]), OBSERVE_SLOT).await?;
+        let mut sent_gap = false;
+        let mut released = false;
+        loop {
+            let (source, packet) = receive(&mut peer).await?;
+            ensure!(source == binding);
+            let Some(Msg::Observe(SCOPE, msg)) = parse_jobs(&packet) else {
+                bail!("unexpected observer operation");
+            };
+            match msg {
+                ObserveMessage::Poll([0, 0]) => {
+                    let status = ObserveStatus {
+                        base: [100, 200],
+                        ..ObserveStatus::default()
+                    };
+                    for msg in [
+                        ObserveMessage::Status(status),
+                        ObserveMessage::Output(Output::Stdout, 100, b"ok"),
+                        ObserveMessage::Output(Output::Stderr, 200, b"abc"),
+                        ObserveMessage::Output(Output::Stderr, 203, b"de"),
+                    ] {
+                        reply(&mut peer, binding, Msg::Observe(SCOPE, msg))?;
+                    }
+                }
+                ObserveMessage::Poll([100, 200] | [102, 200]) if !sent_gap => {}
+                ObserveMessage::Poll([102, 201]) => {
+                    if sent_gap {
+                        continue;
+                    }
+                    // "bc" is queued locally. "de" is contiguous but still
+                    // held by the receiver because the host applied backpressure.
+                    drain.blocked.notified().await;
+                    let status = ObserveStatus {
+                        base: [102, 201],
+                        gap,
+                        ..ObserveStatus::default()
+                    };
+                    reply(
+                        &mut peer,
+                        binding,
+                        Msg::Observe(SCOPE, ObserveMessage::Status(status)),
+                    )?;
+                    drain.gap.notified().await;
+                    // Both frames are contiguous, but arrived after the gap.
+                    for msg in [
+                        ObserveMessage::Output(Output::Stdout, 102, b"late"),
+                        ObserveMessage::Output(Output::Stderr, 205, b"late"),
+                    ] {
+                        reply(&mut peer, binding, Msg::Observe(SCOPE, msg))?;
+                    }
+                    sent_gap = true;
+                    drain.write.notify_one(); // Complete "bc" and allow "de" to queue.
+                }
+                ObserveMessage::Poll([102, 203]) if sent_gap => {
+                    if !released {
+                        released = true;
+                        drain.write.notify_one(); // Complete "de".
+                    }
+                }
+                ObserveMessage::Leave if released => {
+                    return reply(&mut peer, binding, Msg::Closed(SCOPE, 0));
+                }
+                _ => bail!("premature observer ACK or Leave"),
             }
         }
     };

@@ -13,6 +13,7 @@ each package.
 
 | Package settings | Release tag pattern |
 | --- | --- |
+| [cap-async](https://crates.io/crates/cap-async/settings/new-trusted-publisher) | `cap-async/v*` |
 | [shellguard-protocol](https://crates.io/crates/shellguard-protocol/settings/new-trusted-publisher) | `shellguard-protocol/v*` |
 | [shellguard-network](https://crates.io/crates/shellguard-network/settings/new-trusted-publisher) | `shellguard-network/v*` |
 | [shellguard-client](https://crates.io/crates/shellguard-client/settings/new-trusted-publisher) | `shellguard-client/v*` |
@@ -20,7 +21,7 @@ each package.
 | [shellguard](https://crates.io/crates/shellguard/settings/new-trusted-publisher) | `shellguard/v*` |
 | [sgd](https://crates.io/crates/sgd/settings/new-trusted-publisher) | `sgd/v*` |
 
-All six entries use the same values.
+All seven entries use the same values.
 
 | Field | Value |
 | --- | --- |
@@ -55,9 +56,11 @@ The following sequence uses `0.1.0-pre`.
    `cargo info --registry crates-io shellguard-client@0.1.0-pre` to succeed.
    The server's in-memory integration test uses this crate as a dev-dependency.
 4. Push `shellguard-server/v0.1.0-pre` and check it with `cargo info` as above.
-5. Publish `shellguard-network/v0.1.0-pre` after both portable endpoint crates.
+5. Publish `cap-async/v0.1.0-pre` and wait for Cargo to resolve it. This
+   library is independent and can also be released alongside the protocol.
+6. Publish `shellguard-network/v0.1.0-pre` after both portable endpoint crates.
    Check that Cargo can resolve it before tagging either binary, even with default features.
-6. Push `shellguard/v0.1.0-pre` and `sgd/v0.1.0-pre` from that commit.
+7. Push `shellguard/v0.1.0-pre` and `sgd/v0.1.0-pre` from that commit.
    These two can run in parallel.
 
 Check the daemon archive's manifest and lockfile when reviewing terminal

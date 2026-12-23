@@ -311,12 +311,13 @@ impl Run {
             () = tokio::time::sleep(lease.saturating_sub(clock.start.elapsed())) => anyhow::bail!("service lease expired"),
         }
         clock.check()?;
-        let emit = |p: &[u8], d| send(&udp, p, d);
         let client = remote.is_some();
         if client {
             clock.check()?;
-            peer.connect(emit)?;
+            // Surface a local MTU refusal on the initial handshake.
+            peer.connect(|p, d| crate::udp::initiate(&udp, p, d))?;
         }
+        let emit = |p: &[u8], d| send(&udp, p, d);
         // A V0.1 ping confirms the responder's keys. It grants no service
         // access. The private TCP handshake can retransmit a lost SYN.
         let nonce = keys::random()?;

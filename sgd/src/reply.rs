@@ -12,21 +12,42 @@
 //! cached decision can outlive our ability to deliver it on A.
 
 use anyhow::Result;
-use shellguard_protocol::{Delivery, Hash, Link, Msg, Packet};
+use shellguard_network::udp::{Datagram, Endpoint};
+use shellguard_protocol::{Delivery, Hash, Msg, Packet, Peer};
+use std::{io, time::Instant};
 
 /// The listener can drive timers and accept packets here. To reply it
 /// must also supply the path captured by [`Self::recv`].
-pub struct ServerLink(Link);
-
-impl From<Link> for ServerLink {
-    fn from(link: Link) -> Self {
-        Self(link)
-    }
+pub struct ServerLink {
+    endpoint: Endpoint,
+    deferred: bool,
 }
 
 impl ServerLink {
+    pub fn new(socket: impl Datagram, peer: Peer) -> Self {
+        Self {
+            endpoint: Endpoint::new(socket, peer),
+            deferred: false,
+        }
+    }
+
+    pub async fn wait(&mut self, until: Option<Instant>) -> io::Result<()> {
+        self.endpoint.wait_until(until).await
+    }
+
     pub fn tick(&mut self) -> Result<()> {
-        self.0.tick()
+        self.deferred = false;
+        self.endpoint.tick()
+    }
+
+    /// A stale binding or a full send queue can leave frames eligible
+    /// immediately. Back off failed sends until a timer or other wake.
+    pub fn next_attempt(&self, at: Instant) -> Instant {
+        if self.deferred {
+            at.max(Instant::now() + std::time::Duration::from_millis(50))
+        } else {
+            at
+        }
     }
 
     /// Keep authenticated plaintext and its handshake hash together.
@@ -34,8 +55,8 @@ impl ServerLink {
     /// yielding any application message for the current turn.
     pub fn recv(&mut self) -> Result<Option<(ReplyPath, Packet)>> {
         Ok(self
-            .0
-            .recv()?
+            .endpoint
+            .try_recv()?
             .map(|(hash, packet)| (ReplyPath(hash), packet)))
     }
 }
@@ -54,14 +75,16 @@ impl ReplyPath {
     /// Preflight before committing a login. The batch may change again
     /// before the actual send, so this cannot authorize a later packet.
     pub fn is_current(self, link: &mut ServerLink) -> bool {
-        link.0.can_reply_on(self.0)
+        link.endpoint.can_reply_on(self.0)
     }
 
     /// Restrict this message to the captured handshake. Even
     /// [`Delivery::Sent`] records only a successful local send. Each
     /// protocol decides what reply would establish remote acceptance.
     pub fn send(self, link: &mut ServerLink, message: Msg<'_>) -> Result<Delivery> {
-        message.send_on(&mut link.0, self.0)
+        let result = link.endpoint.send_on(self.0, &message)?;
+        link.deferred |= !matches!(result, Delivery::Sent(_));
+        Ok(result)
     }
 
     #[cfg(test)]

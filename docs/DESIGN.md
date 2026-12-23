@@ -130,6 +130,46 @@ listener remains responsible for checking the grant and attachment scope
 before forwarding a job message. The [privilege separation design](PRIVSEP.md)
 describes how the daemon provisions and supervises workers.
 
+### How a listener wakes
+
+The [listener](../sgd/src/server.rs) owns the WireGuard peer, authorization
+state and jobs on a current-thread Tokio runtime. It starts after Unix
+identity checks, privilege policy and any privsep enrollment. Workers and
+the independent monitor take their own entry points before runtime creation.
+
+An empty listener can wait for the first datagram without a periodic tick.
+Each turn processes expirations, drains local output, consumes completed
+verification and receives a bounded batch. Exhausting a datagram or PTY
+parser budget schedules another turn immediately, even if no more bytes
+arrive. When an output window fills, the listener stops watching that
+pipe until an acknowledgement frees space. An expired writer cannot
+use a pending writable notification to finish a command.
+
+Tokio waits on the transport, signals, verifier completions and the next
+deadline. For PTYs, pipes and the privsep status socket, one
+[blocking wait](../sgd/src/reactor.rs) watches all requested descriptors.
+Closing its private cancellation socket wakes it even if no job produced
+data. The owner joins the wait before changing any job. Linux also arms
+an absolute boot-time timer for a command or staging deadline, so time
+asleep counts. The wait performs no job I/O. A verifier sends its
+evidence once and the listener checks that the original request can
+still take effect.
+
+PTY and command workers register for SIGCHLD before checking the child
+and wait for a notification or cancellation on the control socket.
+A signal can refer to another child or a stop. Only the child owner
+collects the exit status. Linux command workers and the independent
+monitor each arm their own absolute timer. The monitor also schedules
+the next systemd watchdog heartbeat.
+
+A [datagram adapter](../shellguard-network/src/udp.rs) can supply a
+userspace return route in place of a kernel UDP socket. A future native
+Tailscale adapter would need to preserve source addresses, message
+boundaries, bounded buffering and wakeups. A tailnet address or identity
+cannot grant login, authorize a handover or select a different reply
+binding. The CLI still binds a UDP socket. There is no embedded Tailscale
+node in this implementation.
+
 ## Prototype trust model
 
 One `sgd` instance pairs one pinned WireGuard client with one preselected,

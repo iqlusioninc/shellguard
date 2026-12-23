@@ -69,7 +69,7 @@ pub(super) fn start(
     ensure!(ready == [READY], "command setup failed");
 
     // Do not commit a pending launch if the listener closed during setup.
-    ensure!(!cancelled(control, 0)?, "cancelled command");
+    ensure!(!cancelled(control)?, "cancelled command");
     launch.write_all(&[EXEC])?;
 
     // Only the helper's explicit refusal after EXEC establishes failure.

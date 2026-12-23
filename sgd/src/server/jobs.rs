@@ -529,6 +529,35 @@ impl Sessions {
         })
     }
 
+    pub(super) fn revocable(&self) -> bool {
+        self.jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.revoked.is_some())
+    }
+
+    pub(super) fn jobs_deadlines(&self, deadlines: &mut super::Deadlines, link: &ServerLink) {
+        let Some(jobs) = &self.jobs else { return };
+        if let Some(at) = jobs.window.as_ref().and_then(Window::deadline) {
+            deadlines.worker(at);
+        }
+        if let Some(at) = jobs.retired {
+            deadlines.add(at + Duration::from_secs(300));
+        }
+        if let Some((_, receipt)) = &jobs.observer_closed {
+            deadlines.add(receipt.at + super::CLOSE_WINDOW);
+            deadlines.certificate(&receipt.validity);
+        }
+        if let Some(active) = &jobs.observer_active {
+            deadlines.certificate(&active.validity);
+            if let Some(job) = &self.job
+                && active.confirmed
+                && active.contact.elapsed() < super::QUIET
+            {
+                deadlines.output(job.observer_deadline(&active.cursor), link);
+            }
+        }
+    }
+
     pub(super) fn expire_jobs(&mut self) -> Result<bool> {
         let Some(jobs) = &mut self.jobs else {
             return Ok(false);

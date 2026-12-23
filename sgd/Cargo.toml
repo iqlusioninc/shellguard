@@ -15,11 +15,12 @@ name = "sgd"
 path = "src/main.rs"
 
 [features]
-network = ["dep:shellguard-network"]
+network = ["shellguard-network/services"]
 ml-kem = ["shellguard-protocol/ml-kem"]
 
 [dependencies]
-shellguard-network = { workspace = true, optional = true, features = ["services"] }
+shellguard-network.workspace = true
+tokio = { workspace = true, features = ["net", "macros", "rt", "time", "sync"] }
 anyhow = { workspace = true, features = ["std"] }
 base16ct.workspace = true
 clap.workspace = true

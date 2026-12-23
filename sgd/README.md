@@ -10,6 +10,12 @@ over WireGuard, verifies an OpenSSH user certificate and login signature,
 and runs interactive shells in pseudoterminals or a command with three
 pipes. It keeps the screen up to date while the client is detached.
 
+One Tokio task drives a listener. Incoming UDP, terminal and pipe
+readiness, child status, verification results and deadlines all wake
+the same owner. A quiet peer can leave a build running without sending
+packets to keep its output moving. Worker launch and the independent
+Linux deadline monitor retain their separate process boundaries.
+
 **Experimental.** Use disposable keys, a dedicated test CA, and an isolated
 Unix account. The daemon refuses to run as root. In the default mode the
 shell shares the daemon's UID and can read its keys.

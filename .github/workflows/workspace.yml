@@ -31,14 +31,23 @@ jobs:
       - name: Keep private TCP services out of default builds
         run: |
           cargo tree --locked --edges normal,features --prefix none > "$RUNNER_TEMP/default-tree"
-          if grep -E '^(cap-std v|cap-fs-ext v|smoltcp v|shellguard-network feature "services"|shellguard-protocol feature "network")' "$RUNNER_TEMP/default-tree"; then
+          if grep -E '^(cap-async v|cap-std v|cap-fs-ext v|smoltcp v|shellguard-network feature "services"|shellguard-protocol feature "network")' "$RUNNER_TEMP/default-tree"; then
             exit 1
           fi
-          cargo tree --locked -p sgd -p shellguard-client -p shellguard-server \
+          cargo tree --locked -p shellguard-client -p shellguard-server \
             --edges normal,features --prefix none > "$RUNNER_TEMP/core-tree"
           if grep -E '^(tokio v|mio v|shellguard-network v)' "$RUNNER_TEMP/core-tree"; then
             exit 1
           fi
+          cargo tree --locked -p sgd --edges normal --prefix none > "$RUNNER_TEMP/daemon-tree"
+          if grep -E '^(shellguard v|shellguard-client v|cap-async v|smoltcp v)' "$RUNNER_TEMP/daemon-tree"; then
+            exit 1
+          fi
+          cargo tree --locked -p cap-async --edges normal --prefix none > "$RUNNER_TEMP/file-tree"
+          if grep -E '^(shellguard|sgd v)' "$RUNNER_TEMP/file-tree"; then
+            exit 1
+          fi
+          cargo test --locked -p cap-async
           cargo build --locked
           for bin in sg sgd; do
             target/debug/"$bin" --help > "$RUNNER_TEMP/$bin-help"

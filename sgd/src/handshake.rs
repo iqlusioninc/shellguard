@@ -19,6 +19,7 @@ pub(crate) use credential::{
 use crate::{
     reply::{ReplyPath, ServerLink},
     server::Sessions,
+    verification::Pending,
 };
 use anyhow::Result;
 use shellguard_protocol::{
@@ -30,7 +31,7 @@ pub(crate) use shellguard_server::login::Admission;
 use shellguard_server::login::{Action, Login, Time};
 use std::{
     ops::Range,
-    thread::{self, JoinHandle},
+    task::{Context, Poll},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -78,7 +79,7 @@ impl LoginDelivery {
 pub struct Handshake {
     origin: Instant,
     login: Login<ReplyPath>,
-    verifying: Option<JoinHandle<Option<Verified>>>,
+    verifying: Pending<Verified>,
 }
 
 impl Default for Handshake {
@@ -86,7 +87,7 @@ impl Default for Handshake {
         Self {
             origin: Instant::now(),
             login: Login::default(),
-            verifying: None,
+            verifying: Pending::default(),
         }
     }
 }
@@ -109,20 +110,24 @@ impl Handshake {
         self.login.expire_with(self.now(), unconfirmed);
     }
 
+    pub fn deadline(&self) -> Option<Instant> {
+        self.origin.checked_add(self.login.deadline()?)
+    }
+
+    pub fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.verifying.poll_ready(cx)
+    }
+
     /// Poll without waiting for credential verification. A rekey, timeout,
     /// or worker failure cannot turn a pending proof into a new attachment.
     pub fn poll(&mut self, link: &mut ServerLink, sessions: &mut Sessions) -> Result<()> {
-        if !self.verifying.as_ref().is_some_and(JoinHandle::is_finished) {
-            return Ok(());
-        }
-        let Some(task) = self.verifying.take() else {
+        let Some(verified) = self.verifying.take() else {
             return Ok(());
         };
 
         // The proof may be valid even though the attempt has timed out
         // or the transport has switched its sending keys. Resolve both
         // before a decision can have local effects such as opening a PTY.
-        let verified = task.join().ok().flatten();
         let Some(decision) = self.login.finish(self.origin.elapsed()) else {
             return Ok(());
         };
@@ -199,18 +204,17 @@ impl Handshake {
                 let authority = authority.clone();
                 let user = user.to_owned();
                 let attempt = proof.attempt;
-                let task = thread::Builder::new()
-                    .name("sgd-verify".into())
-                    .spawn(move || Verified::check(&authority, &user, proof));
-
                 // Starting the thread itself can fail. Release the pending
                 // verifier in that case so the next login can proceed.
-                match task {
-                    Ok(task) => self.verifying = Some(task),
-                    Err(_) => {
-                        self.login.finish(self.origin.elapsed());
-                        binding.send(link, Msg::Login(attempt, LoginReply::Denied))?;
-                    }
+                if self
+                    .verifying
+                    .start("sgd-verify", move || {
+                        Verified::check(&authority, &user, proof)
+                    })
+                    .is_err()
+                {
+                    self.login.finish(self.origin.elapsed());
+                    binding.send(link, Msg::Login(attempt, LoginReply::Denied))?;
                 }
             }
             None => {}

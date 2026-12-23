@@ -1412,7 +1412,17 @@ both offsets starts at `[11, 7]`, subject to subsequent eviction.
 gap: Pair<u64?>, truncated: bool)` and discloses no stdin offset, exit
 code, or owner recovery state. Observer acknowledgments advance only the
 observer's own cursor and never release the primary consumer's buffer or
-apply backpressure to the child process. Observer login results can reveal
+apply backpressure to the child process.
+
+On a retention gap the client freezes intake on both streams and drains
+each contiguous prefix it already holds. Wait for both local writers
+before reporting a completed drain. Record each committed position
+independently. An eviction floor only describes availability. Advancing
+to it requires an explicit new subscription. On cancellation or local
+failure, the host must account for any outstanding writes before reusing
+a destination.
+
+Observer login results can reveal
 occupancy or whether a requested offset was available. Recheck the window,
 live grant and revocation before releasing `ObserveGap`, `Busy` or
 `Unavailable`, including on an identical retry.

@@ -16,8 +16,12 @@ fn inspect(evidence: UploadGrant<'_>) {
     let _ = evidence.into_parts();
 }
 
-fn file_roles(source: super::cap_async::Source, target: super::cap_async::Target) {
+fn file_roles(source: cap_async::Source, target: cap_async::Target) {
     fn worker<T: Send>(_: T) {}
     worker(source);
     worker(target);
+}
+
+fn publish(owner: cap_async::Publication, run: &mut Run) -> anyhow::Result<()> {
+    owner.commit(|| run.check())
 }
