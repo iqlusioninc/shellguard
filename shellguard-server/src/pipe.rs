@@ -736,12 +736,31 @@ mod tests {
             assert_eq!(termination, None);
             assert_eq!(sent, [0; 2]);
             assert_eq!(ends, [(WINDOW * 4) as u64, 4]);
+            use shellguard_client::workflow::{Completion, Phase, Run};
+            use shellguard_protocol::jobs::State;
+            assert!(
+                Completion::from_owner(State::Command(status, sent, ends, termination)).is_none()
+            );
             let end = job.deadline();
             job.poll(|| Ok(end), || false, no_launch);
             assert_eq!(
                 job.inspection(),
                 (status, sent, ends, Some(Termination::TimedOut))
             );
+            // The process can exit zero before its stdout pipe times out.
+            // A later inspection must preserve that exit without promoting
+            // the command to a successful prerequisite for the next step.
+            let (final_status, sent, ends, reason) = job.inspection();
+            let result =
+                Completion::from_owner(State::Command(final_status, sent, ends, reason)).unwrap();
+            let mut run = Run::start("CI", &["build", "publish"], 4)?;
+            run.finish(1, result)?;
+            run.finish(1, result)?;
+            assert_eq!(
+                run.current().phase,
+                Phase::Interrupted(report, Termination::TimedOut)
+            );
+            assert_eq!(run.steps().last().unwrap().phase, Phase::Skipped);
             assert_eq!(job.status().exit, Some(Exit::TimedOut));
             assert_eq!(job.status().eof, ends.map(Some));
             assert!(job.recover(spec.id, [None; 2]));
@@ -894,6 +913,21 @@ mod tests {
                 },
             );
             assert_eq!(job.status().exit, Some(outcome));
+            // Inspect what the owner actually receives. A refused launch
+            // has no child pipes, so waiting for EOF would never finish.
+            use shellguard_client::activity::Activity;
+            let (status, sent, ends, abort) = job.inspection();
+            let view = Activity::owner(shellguard_protocol::jobs::State::Command(
+                status, sent, ends, abort,
+            ));
+            assert_eq!(
+                view,
+                if outcome == Exit::LaunchFailed {
+                    Activity::Finished(Exit::LaunchFailed)
+                } else {
+                    Activity::Interrupted(Termination::IoError)
+                }
+            );
             assert!(job.recover(name, [None; 2]));
             assert_eq!(job.receive(Message::Input(0, &argv)), Receipt::Contact);
             job.poll(|| Ok(START), || true, no_launch);

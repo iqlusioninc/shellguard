@@ -12,12 +12,14 @@ extern crate std;
 /// Wire messages and the WireGuard transport used by these state machines.
 pub use shellguard_protocol as protocol;
 
+pub mod activity;
 pub mod continuity;
 pub mod jobs;
 pub mod login;
 pub mod pipe;
 #[cfg(feature = "terminal")]
 pub mod terminal;
+pub mod workflow;
 
 /// Normal interval between login, handover, and terminal retries and
 /// periodic pipe polls. Keep driving the loop between retries. A challenge,

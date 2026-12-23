@@ -17,6 +17,7 @@ mod protocol;
 mod session;
 pub mod signals;
 mod transport;
+pub mod workflow;
 
 pub use protocol::*;
 pub use session::*;

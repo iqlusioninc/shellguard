@@ -6,6 +6,51 @@ It re-exports `shellguard-protocol` as [`protocol`]. The
 [`sg` executable](https://crates.io/crates/shellguard) supplies UDP, a
 clock, randomness, SSH credentials, a terminal, and local file descriptors.
 
+## Monitoring activity
+
+Use [`activity::Activity`] to display terminal signals, owner inspections,
+and restricted reader summaries. A program can ask for input through
+its terminal. Only the owner inspection reports a job's exit and whether
+collection finished normally. A summary marked complete cannot tell you
+whether the job succeeded.
+
+Keep a [`workflow::Run`] per sequential run. Feed it explicit step results
+and byte offsets from the executor. Here a failed compile leaves the
+counter at step two and skips packaging.
+
+```rust
+use shellguard_client::{
+    protocol::pipe::{Exit, Output},
+    workflow::{Completion, Phase, Run},
+};
+
+let mut run = Run::start("Firmware", &["Check", "Compile", "Package"], 512)?;
+run.finish(1, Completion::collected(Exit::Code(0), [0; 2]))?;
+run.append(2, Output::Stderr, 0, b"compile failed\n")?;
+run.finish(2, Completion::collected(Exit::Code(1), [0, 15]))?;
+assert_eq!(run.current().number, 2);
+assert_eq!(run.steps().last().unwrap().phase, Phase::Skipped);
+assert_eq!(run.log(2, Output::Stderr)?.bytes(), b"compile failed\n");
+# Ok::<(), anyhow::Error>(())
+```
+
+When consuming a remote command, pass the complete, authenticated owner
+inspection to [`workflow::Completion::from_owner`]. A process may exit
+zero before a pipe fails. The interruption becomes the final outcome and
+the observed exit stays available for diagnostics. A confirmed launch
+refusal is final even though no child pipes were created. A real exit 127
+can still be draining.
+
+Reserve [`workflow::Completion::collected`] for a trusted local executor
+that knows the final lengths. Associate results and logs with the correct
+run, step and attempt before handing them to the model. A repeated result
+must agree on the outcome and both lengths. Late bytes can fill the
+reported intervals. They cannot extend them, even with zero retention.
+
+The model retains bounded in-memory tails. It neither starts commands
+nor sends a workflow to a server. Use [`protocol::workflow::Plan`] to
+encode an ordered plan locally.
+
 ## Starting a command
 
 Disable default features for a pipes-only client. Suppose you want to

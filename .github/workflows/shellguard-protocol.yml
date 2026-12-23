@@ -42,6 +42,13 @@ jobs:
         with:
           persist-credentials: false
       # Review the corresponding tests/shikaku/README.md before changing pins.
+      - name: Check the workflow success policy and bytecode
+        working-directory: shellguard-client/tests/shikaku
+        run: |
+          sha256sum --check <<'EOF'
+          927dbe62551df9fe7484e039367c593737317035dff816c9946667a5df5306d8  success.shk
+          c65b846d8de71471ebecc1074d3ed5b27736c595a2cc1612689c0640d1cc2cf6  success.shkc
+          EOF
       - name: Check the OSC 7577 Shikaku source and program
         working-directory: shellguard-protocol/tests/shikaku
         run: |
