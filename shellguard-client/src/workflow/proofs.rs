@@ -4,7 +4,15 @@ use super::*;
 use shellguard_protocol::pipe::Status;
 use shikaku::{Facts, Program};
 
-fn check(kind: u8, code: u8, stop: u8, eof: [bool; 2], positions: [u64; 8]) -> bool {
+fn check(
+    kind: u8,
+    code: u8,
+    stop: u8,
+    eof: [bool; 2],
+    positions: [u64; 8],
+    input: u64,
+    input_closed: bool,
+) -> bool {
     let [a, b, c, d, e, f, g, h] = positions;
     let exit = match kind {
         0 => Some(Exit::Code(code)),
@@ -21,22 +29,38 @@ fn check(kind: u8, code: u8, stop: u8, eof: [bool; 2], positions: [u64; 8]) -> b
         _ => Some(Termination::IoError),
     };
     let status = Status {
+        input,
+        input_closed,
         base: [a, e],
         eof: [eof[0].then_some(d), eof[1].then_some(h)],
         exit,
-        ..Status::default()
     };
     let state = State::Command(status, [b, f], [c, g], termination);
-    let bytes: &[u8; 76] = include_bytes!("../../tests/shikaku/success.shkc");
+    let bytes: &[u8; 112] = include_bytes!("../../tests/shikaku/success.shkc");
     let expected = Program::validate(bytes)
         .unwrap()
         .evaluate(
             Facts {
-                flags: &[kind == 0, stop != 0, eof[0], eof[1]],
-                words: &[u64::from(code), a, b, c, d, e, f, g, h],
+                flags: &[kind == 0, stop != 0, eof[0], eof[1], input_closed],
+                words: &[
+                    u64::from(code),
+                    a,
+                    b,
+                    c,
+                    d,
+                    e,
+                    f,
+                    g,
+                    h,
+                    input,
+                    32768,
+                    c.wrapping_sub(a),
+                    g.wrapping_sub(e),
+                    30720,
+                ],
                 ids: &[],
             },
-            36,
+            54,
         )
         .unwrap();
 
@@ -45,6 +69,15 @@ fn check(kind: u8, code: u8, stop: u8, eof: [bool; 2], positions: [u64; 8]) -> b
     assert!(matches!(view, Activity::Finished(Exit::Code(0))) == expected);
     assert!(result.is_some_and(Completion::succeeded) == expected);
     assert!(!matches!(view, Activity::Draining(Exit::LaunchFailed)));
+    if kind == 2 {
+        let refusal = input_closed
+            && (input == 0 || (2..=32768).contains(&input))
+            && stop == 0
+            && eof == [false; 2]
+            && [a, b, c, e, f, g] == [0; 6];
+        assert!(matches!(view, Activity::Finished(Exit::LaunchFailed)) == refusal);
+        assert!(result.is_some() == refusal);
+    }
     if let Some(result) = result {
         assert!(result.ends == [c, g]);
         if let Some(reason) = termination {
@@ -66,12 +99,18 @@ fn check(kind: u8, code: u8, stop: u8, eof: [bool; 2], positions: [u64; 8]) -> b
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(37)]
+#[kani::unwind(55)]
 fn success_matches_shikaku() {
     let [kind, code, stop] = kani::any();
     let eof = kani::any();
     let positions = kani::any();
-    let success = check(kind, code, stop, eof, positions);
+    let input = kani::any();
+    let input_closed = kani::any();
+    let success = check(kind, code, stop, eof, positions, input, input_closed);
+    kani::cover!(
+        input_closed && input == 2 && success && positions[2] - positions[0] == 30720,
+        "full retained window"
+    );
     let zero = kind == 0 && code == 0;
     kani::cover!(
         success && positions[1] < positions[2],
@@ -92,6 +131,8 @@ fn success_matches_shikaku() {
     );
     kani::cover!(
         kind == 2
+            && input_closed
+            && input == 0
             && stop == 0
             && eof == [false; 2]
             && matches!(positions, [0, 0, 0, 0, 0, 0, 0, 0]),
@@ -114,12 +155,24 @@ fn compare_collection_reports() {
                         [1, 0, 3, 3, 0, 0, 1, 1],
                         [0, 1, 3, 3, 0, 2, 1, 1],
                         [u64::MAX; 8],
+                        [0, 0, 30721, 30721, 0, 0, 0, 0],
+                        [0, 0, 0, 0, 0, 0, 30721, 30721],
                     ] {
-                        passed += usize::from(check(kind, code, stop, eof, positions));
+                        for (input, closed) in [
+                            (0, true),
+                            (1, true),
+                            (2, true),
+                            (32768, true),
+                            (32769, true),
+                            (2, false),
+                        ] {
+                            passed +=
+                                usize::from(check(kind, code, stop, eof, positions, input, closed));
+                        }
                     }
                 }
             }
         }
     }
-    assert_eq!(passed, 3);
+    assert_eq!(passed, 6);
 }

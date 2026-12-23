@@ -46,8 +46,8 @@ jobs:
         working-directory: shellguard-client/tests/shikaku
         run: |
           sha256sum --check <<'EOF'
-          927dbe62551df9fe7484e039367c593737317035dff816c9946667a5df5306d8  success.shk
-          c65b846d8de71471ebecc1074d3ed5b27736c595a2cc1612689c0640d1cc2cf6  success.shkc
+          60dc1509d52975b762df2d51cf35881e432c0d3bae1775adca760eff60647e8a  success.shk
+          7a5fce26e3c81f313b16c22b74b1916a9109122d985b7670ce94281681be6220  success.shkc
           EOF
       - name: Check the OSC 7577 Shikaku source and program
         working-directory: shellguard-protocol/tests/shikaku
