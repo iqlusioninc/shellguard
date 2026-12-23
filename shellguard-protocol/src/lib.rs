@@ -21,10 +21,10 @@ pub mod workflow;
 
 pub use protocol::*;
 pub use session::*;
-#[cfg(feature = "std")]
-pub use transport::Link;
 #[cfg(feature = "test-driver")]
 pub use transport::TestAction;
+#[cfg(feature = "std")]
+pub use transport::{DatagramSocket, Link};
 pub use transport::{HandshakeProtocol, MAX_DATAGRAM, Packet, Peer, Timestamp};
 
 #[cfg(feature = "std")]

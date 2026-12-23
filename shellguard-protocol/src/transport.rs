@@ -600,7 +600,44 @@ impl Peer {
     }
 }
 
-/// Drive a [`Peer`] from a nonblocking UDP socket on Unix.
+/// Nonblocking datagram I/O for a client using [`Link::with_datagram`].
+///
+/// The socket carries complete WireGuard datagrams. Report
+/// [`ErrorKind::WouldBlock`] when a queue is full or no packet is ready.
+#[cfg(feature = "std")]
+pub trait DatagramSocket: Send {
+    /// Accept one datagram for the supplied destination and return its length.
+    fn send_to(&self, bytes: &[u8], endpoint: SocketAddr) -> io::Result<usize>;
+
+    /// Read one datagram and its source. If truncated, fill the entire buffer
+    /// so the extra byte beyond [`MAX_DATAGRAM`] identifies an oversized packet.
+    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)>;
+}
+
+#[cfg(feature = "std")]
+enum Socket {
+    Udp(UdpSocket),
+    Custom(Box<dyn DatagramSocket>),
+}
+
+#[cfg(feature = "std")]
+impl Socket {
+    fn send_to(&self, bytes: &[u8], endpoint: SocketAddr) -> io::Result<usize> {
+        match self {
+            Self::Udp(socket) => socket.send_to(bytes, endpoint),
+            Self::Custom(socket) => socket.send_to(bytes, endpoint),
+        }
+    }
+
+    fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        match self {
+            Self::Udp(socket) => socket.recv_from(buf),
+            Self::Custom(socket) => socket.recv_from(buf),
+        }
+    }
+}
+
+/// Drive a [`Peer`] from a nonblocking datagram socket on Unix.
 ///
 /// Call [`tick`](Self::tick) on every pass through the event loop, then
 /// [`recv`](Self::recv). Keep servicing local I/O and timers even when no
@@ -608,7 +645,7 @@ impl Peer {
 /// [`Msg::send_on`]. The client and server own their application retries.
 #[cfg(feature = "std")]
 pub struct Link {
-    socket: UdpSocket,
+    socket: Socket,
     clock: Instant,
     peer: Peer,
 }
@@ -636,6 +673,35 @@ impl Link {
         protocol: HandshakeProtocol,
     ) -> Result<Self> {
         socket.set_nonblocking(true)?;
+        Self::open(Socket::Udp(socket), remote, secret, peer, protocol)
+    }
+
+    /// Initiate a client handshake over a caller-supplied nonblocking socket.
+    /// The remote address selects the initial route. The peer pin still
+    /// authenticates the device on that route.
+    pub fn with_datagram(
+        socket: impl DatagramSocket + 'static,
+        remote: SocketAddr,
+        secret: Zeroizing<[u8; 32]>,
+        peer: [u8; 32],
+        protocol: HandshakeProtocol,
+    ) -> Result<Self> {
+        Self::open(
+            Socket::Custom(Box::new(socket)),
+            Some(remote),
+            secret,
+            peer,
+            protocol,
+        )
+    }
+
+    fn open(
+        socket: Socket,
+        remote: Option<SocketAddr>,
+        secret: Zeroizing<[u8; 32]>,
+        peer: [u8; 32],
+        protocol: HandshakeProtocol,
+    ) -> Result<Self> {
         let now = Timestamp::now();
         let mut seed = Zeroizing::new([0u8; 32]);
         SysRng
@@ -682,8 +748,11 @@ impl Link {
         if let Some((_, pending)) = self.peer.driver.as_mut() {
             match std::mem::take(pending) {
                 TestAction::Roam => {
-                    self.socket = UdpSocket::bind("127.0.0.1:0")?;
-                    self.socket.set_nonblocking(true)?;
+                    let Socket::Udp(socket) = &mut self.socket else {
+                        anyhow::bail!("test roaming requires a native UDP socket");
+                    };
+                    *socket = UdpSocket::bind("127.0.0.1:0")?;
+                    socket.set_nonblocking(true)?;
                 }
                 TestAction::Rekey | TestAction::DropAndRekey => {
                     self.peer.connect(udp(&self.socket))?
@@ -736,21 +805,24 @@ impl Link {
     /// to the PTY and timers before polling again so a busy socket cannot
     /// monopolize a pass through the event loop.
     pub fn recv(&mut self) -> Result<Option<Message>> {
-        self.recv_with(UdpSocket::recv_from)
+        self.recv_with(Socket::recv_from)
     }
 
     fn recv_with(
         &mut self,
-        read: impl Fn(&UdpSocket, &mut [u8]) -> io::Result<(usize, SocketAddr)>,
+        read: impl Fn(&mut Socket, &mut [u8]) -> io::Result<(usize, SocketAddr)>,
     ) -> Result<Option<Message>> {
         // The extra byte distinguishes an oversized datagram even if truncated.
         let mut buf = [0; MAX_DATAGRAM + 1];
         for _ in 0..8 {
-            let (len, src) = match read(&self.socket, &mut buf) {
+            let (len, src) = match read(&mut self.socket, &mut buf) {
                 Ok(packet) => packet,
                 Err(e) if transient(&e) => break,
                 Err(e) => return Err(e.into()),
             };
+            if len > MAX_DATAGRAM {
+                continue;
+            }
             if let Some(message) = self.peer.receive(src, &buf[..len], udp(&self.socket))? {
                 return Ok(Some(message));
             }
@@ -760,7 +832,7 @@ impl Link {
 }
 
 #[cfg(feature = "std")]
-fn udp(socket: &UdpSocket) -> impl FnMut(&[u8], SocketAddr) -> Result<bool> + '_ {
+fn udp(socket: &Socket) -> impl FnMut(&[u8], SocketAddr) -> Result<bool> + '_ {
     |bytes, endpoint| send_result(socket.send_to(bytes, endpoint), bytes.len(), false)
 }
 
@@ -852,10 +924,19 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    impl Socket {
+        fn native(&self) -> &UdpSocket {
+            let Self::Udp(socket) = self else {
+                panic!("expected a native loopback socket")
+            };
+            socket
+        }
+    }
+
     // Keep the real packet queued for a second pass with its actual port.
     // Only the source metadata changes between the two receives.
-    fn zero_port(socket: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
-        let (len, mut src) = socket.peek_from(buf)?;
+    fn zero_port(socket: &mut Socket, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        let (len, mut src) = socket.native().peek_from(buf)?;
         src.set_port(0);
         Ok((len, src))
     }
@@ -868,7 +949,10 @@ mod tests {
         assert_eq!(server.peer.endpoint, None);
 
         assert!(server.recv()?.is_none());
-        assert_eq!(server.peer.endpoint, Some(peer.socket.local_addr()?));
+        assert_eq!(
+            server.peer.endpoint,
+            Some(peer.socket.native().local_addr()?)
+        );
         wait_for_packet(&peer.socket)
     }
 
@@ -884,7 +968,7 @@ mod tests {
         server.peer.interface = server.peer.interface.with_handshake_limit(0);
         let unknown = Link::new(
             UdpSocket::bind("127.0.0.1:0")?,
-            Some(server.socket.local_addr()?),
+            Some(server.socket.native().local_addr()?),
             Zeroizing::new(rand::random()),
             server.peer.interface.static_public().to_bytes(),
         )?;
@@ -959,7 +1043,7 @@ mod tests {
             public(client.clone()),
             protocol,
         )?;
-        let peer = listener.socket.local_addr()?;
+        let peer = listener.socket.native().local_addr()?;
         assert!(listener.send(b"early")?.is_none());
         let dialer = Link::new_with_protocol(
             UdpSocket::bind("127.0.0.1:0")?,
@@ -994,7 +1078,8 @@ mod tests {
         }
     }
 
-    fn wait_for_packet(socket: &UdpSocket) -> Result<()> {
+    fn wait_for_packet(socket: &Socket) -> Result<()> {
+        let socket = socket.native();
         socket.set_nonblocking(false)?;
         socket.set_read_timeout(Some(Duration::from_secs(3)))?;
         socket.peek_from(&mut [0; MAX_DATAGRAM])?;
@@ -1013,7 +1098,7 @@ mod tests {
         )?;
         let unknown = Link::new(
             UdpSocket::bind("127.0.0.1:0")?,
-            Some(server.socket.local_addr()?),
+            Some(server.socket.native().local_addr()?),
             Zeroizing::new(rand::random()),
             server.peer.interface.static_public().to_bytes(),
         )?;
@@ -1023,6 +1108,7 @@ mod tests {
         assert_eq!(server.peer.endpoint, None);
         let error = unknown
             .socket
+            .native()
             .recv_from(&mut [0; MAX_DATAGRAM])
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::WouldBlock);
@@ -1035,13 +1121,19 @@ mod tests {
         let hash = deliver(&mut client, &mut server, &[1; MAX_PAYLOAD])?;
         let other = UdpSocket::bind("127.0.0.1:0")?;
         other.set_nonblocking(true)?;
-        other.send_to(b"noise", server.socket.local_addr()?)?;
+        other.send_to(b"noise", server.socket.native().local_addr()?)?;
         assert!(server.recv()?.is_none());
-        assert_eq!(server.peer.endpoint, Some(client.socket.local_addr()?));
+        assert_eq!(
+            server.peer.endpoint,
+            Some(client.socket.native().local_addr()?)
+        );
 
-        client.socket = other;
+        client.socket = Socket::Udp(other);
         assert_eq!(deliver(&mut client, &mut server, b"roamed")?, hash);
-        assert_eq!(server.peer.endpoint, Some(client.socket.local_addr()?));
+        assert_eq!(
+            server.peer.endpoint,
+            Some(client.socket.native().local_addr()?)
+        );
         assert_eq!(deliver(&mut server, &mut client, b"reply")?, hash);
         Ok(())
     }
@@ -1062,7 +1154,7 @@ mod tests {
         assert_eq!(server.send(b"delayed")?, Some(hash));
         let other = UdpSocket::bind("127.0.0.1:0")?;
         other.set_nonblocking(true)?;
-        let original = std::mem::replace(&mut client.socket, other);
+        let original = std::mem::replace(&mut client.socket, Socket::Udp(other));
         client.peer.now += Duration::from_secs(1);
         server.peer.now += Duration::from_secs(1);
         client.peer.connect(udp(&client.socket))?;

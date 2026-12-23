@@ -23,6 +23,11 @@ The package installs the `sg` binary. On Linux, `/usr/bin/sg` may already
 be the system group utility. The examples use Cargo's default install path.
 For prereleases, pass the same `--version` to both install commands.
 
+For an experimental userspace tailnet connection, build with
+`--features tailscale` on Rust 1.92 or later. See
+[embedded Tailscale setup](https://github.com/iqlusioninc/shellguard#embedded-tailscale-client)
+before using `sg --tailscale`. Each invocation enrolls a new ephemeral node.
+
 ## Stream a command
 
 Use `--` to pass literal arguments after the host. Use a shell with
