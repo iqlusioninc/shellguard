@@ -130,10 +130,14 @@ impl fmt::Display for JobRef {
     }
 }
 
+/// Reserved welcome slot for read-only output observer attachments.
+/// Disjoint from owner command slot `0` and interactive PTY slots `1..=4`.
+pub const OBSERVE_SLOT: u8 = u8::MAX;
+
 /// Every operation is part of the signed, domain-separated login request.
 /// Use [`SessionRequest::Jobs`](crate::SessionRequest::Jobs) to include
-/// one in a login. Only [`Self::Attach`] and [`Self::Recover`] can return
-/// a [`Welcome`](crate::Msg::Welcome).
+/// one in a login. [`Self::Attach`], [`Self::Recover`] and [`Self::Observe`]
+/// can return a [`Welcome`](crate::Msg::Welcome).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Request {
     /// Ask for the current admission window. Repeating this request
@@ -162,6 +166,8 @@ pub enum Request {
     Discard(JobRef),
     /// A separate credential and grant for coarse lifecycle queries only.
     Status(JobRef),
+    /// A separate credential and grant for read-only output observation.
+    Observe(JobRef, [Option<u64>; 2]),
 }
 
 /// Decisions without an attachment. Only a welcome carries a handover key.
@@ -186,6 +192,28 @@ pub enum Reply {
     Summary(JobRef, Summary),
     /// The reservation was refused before claim because its deadline cannot fit.
     DeadlineRefused,
+    /// Requested observer offset was evicted. Reports the first available
+    /// offset for each stream (stdout first), respecting any live-only floor.
+    ObserveGap(JobRef, [u64; 2]),
+}
+
+/// Read-only stream status for an output observer attachment.
+/// Contains no stdin offsets, exit details, or owner recovery metadata.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ObserveStatus {
+    pub base: [u64; 2],
+    pub eof: [Option<u64>; 2],
+    pub gap: [Option<u64>; 2],
+    pub truncated: bool,
+}
+
+/// Scoped messages for an independent read-only output observer.
+#[derive(Serialize, Deserialize)]
+pub enum ObserveMessage<'a> {
+    Poll([u64; 2]),
+    Output(pipe::Output, u64, &'a [u8]),
+    Status(ObserveStatus),
+    Leave,
 }
 
 /// The entire disclosure to a status reader. This omits arguments,
@@ -467,6 +495,84 @@ mod tests {
         let bytes = Msg::JobPart(JOB, id, u32::MAX, &[0; MAX_INPUT]).encode(&mut buf)?;
         assert!(
             matches!(parse_jobs(bytes), Some(Msg::JobPart(JOB, _, u32::MAX, data)) if data.len() == MAX_INPUT)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn observe_messages_and_vectors_round_trip() -> Result<()> {
+        use crate::Scope;
+        let mut buf = [0; MAX_PAYLOAD];
+        let attempt = [0x11; 16];
+        let scope = Scope {
+            id: [0xff; 16],
+            epoch: u64::MAX,
+        };
+        let observe_req = Request::Observe(JOB, [Some(50), None]);
+        let hello = Msg::Hello(attempt, 0, 0, SessionRequest::Jobs(observe_req));
+        let encoded = hello.encode(&mut buf)?;
+        assert_eq!(
+            encoded,
+            [
+                &b"SGK\x02"[..],
+                &attempt,
+                &[0, 0, 5, 12],
+                &JOB.0,
+                &[1, 50, 0]
+            ]
+            .concat()
+        );
+        assert!(parse(encoded).is_none());
+        assert!(
+            matches!(parse_jobs(encoded), Some(Msg::Hello(_, 0, 0, SessionRequest::Jobs(r))) if r == observe_req)
+        );
+
+        let gap_reply = Reply::ObserveGap(JOB, [64, 0]);
+        let login = Msg::Login(attempt, LoginReply::Jobs(gap_reply));
+        let encoded = login.encode(&mut buf)?;
+        assert_eq!(
+            encoded,
+            [&b"SGK\x05"[..], &attempt, &[6, 9], &JOB.0, &[64, 0]].concat()
+        );
+        assert!(parse(encoded).is_none());
+        assert!(
+            matches!(parse_jobs(encoded), Some(Msg::Login(_, LoginReply::Jobs(r))) if r == gap_reply)
+        );
+
+        let data = [0xff; MAX_INPUT];
+        for msg in [
+            Msg::Observe(scope, ObserveMessage::Poll([u64::MAX; 2])),
+            Msg::Observe(
+                scope,
+                ObserveMessage::Output(pipe::Output::Stderr, u64::MAX, &data),
+            ),
+            Msg::Observe(
+                scope,
+                ObserveMessage::Status(ObserveStatus {
+                    base: [u64::MAX; 2],
+                    eof: [Some(u64::MAX); 2],
+                    gap: [Some(u64::MAX); 2],
+                    truncated: true,
+                }),
+            ),
+            Msg::Observe(scope, ObserveMessage::Leave),
+        ] {
+            let encoded = msg.encode(&mut buf)?;
+            assert_eq!(&encoded[..4], b"SGK\x1b");
+            assert!(parse(encoded).is_none());
+            assert!(matches!(parse_jobs(encoded), Some(Msg::Observe(s, _)) if s == scope));
+        }
+
+        let leave = Msg::Observe(
+            Scope {
+                id: JOB.0,
+                epoch: 0,
+            },
+            ObserveMessage::Leave,
+        );
+        assert_eq!(
+            leave.encode(&mut buf)?,
+            [&b"SGK\x1b"[..], &JOB.0, &[0, 3]].concat()
         );
         Ok(())
     }

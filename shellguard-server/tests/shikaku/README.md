@@ -34,6 +34,23 @@ uses that event to release the reserved buffers and begin retention.
 Inspection alone can report `Cancelled` from the clock even if the host
 never received the event.
 
+## Output observer comparisons
+
+The [observer driver](observer.rs) uses the same 34-instruction program for
+the shared grant conditions. The reader slot holds the separately enrolled
+observer key. The tests compare the production window's admission, cutoff
+commit and release checks with facts chosen before the call. For each of
+`ObserveGap`, `Busy` and `Unavailable`, the driver retries an encoded proof
+and distinguishes silence, denial and recovery of the original decision.
+The 1,200 cases vary the lease, certificate, revocation, exchange and
+window independently.
+
+The driver separately requires a dispatched command and checks that a
+status reader cannot preview output. The fixture has no rule for dispatch,
+cutoff selection or eviction. Gap offsets and verification results are
+synthetic. These tests exclude the daemon's signal handler, transport
+and actual byte delivery.
+
 ## Check the fixture
 
 From the pinned Shikaku checkout's `lean` directory, set `fixture` to

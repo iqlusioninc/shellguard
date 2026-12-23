@@ -12,7 +12,9 @@
 mod credential;
 
 use credential::{Access, Verified};
-pub(crate) use credential::{OwnerGrant, StatusAnswer, StatusQuery};
+pub(crate) use credential::{
+    ObserverGrant, ObserverRequest, OwnerGrant, StatusAnswer, StatusQuery,
+};
 
 use crate::{
     reply::{ReplyPath, ServerLink},
@@ -103,8 +105,8 @@ impl Handshake {
         }
     }
 
-    pub fn expire(&mut self, unconfirmed: Option<Id>) {
-        self.login.expire(self.now(), unconfirmed);
+    pub fn expire(&mut self, unconfirmed: impl Fn(Id) -> bool) {
+        self.login.expire_with(self.now(), unconfirmed);
     }
 
     /// Poll without waiting for credential verification. A rekey, timeout,
@@ -130,14 +132,21 @@ impl Handshake {
             return Ok(());
         }
 
-        // The dispatcher owns the inventory. Pass only a one-shot status
-        // reader to the query path. Neither the owner nor the reader can
-        // choose which certificate interval the cache will enforce.
+        // The dispatcher owns the inventory. Narrow it to the one-shot
+        // reader or observer slot before handling either restricted role.
+        // No role can choose which certificate interval the cache enforces.
         let denied = Admission::Reply(LoginReply::Denied);
         let (reply, validity) = match verified
             .and_then(|v| v.open(attempt, binding, SystemTime::now()))
         {
             Some((Access::Owner(grant), validity)) => (sessions.login(grant)?, Some(validity.0)),
+            Some((Access::Observe(grant), validity)) => {
+                let reply = match sessions.observer_slot() {
+                    Some(slot) => ObserverGrant::join(grant, slot)?.0,
+                    None => denied,
+                };
+                (reply, Some(validity.0))
+            }
             Some((Access::Status(query), validity)) => {
                 let reply = sessions
                     .status_reader()

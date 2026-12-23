@@ -36,7 +36,7 @@ each. Update that list alongside new or renamed proofs.
 | Decision | Property within the harness |
 | --- | --- |
 | [Worker handoff](../sgd/src/worker/launch.rs) | From every launch state, checking a deadline leaves ownership intact. Only a ready slot can be taken. Taking it consumes it permanently and preserves privilege separation. |
-| [Login](../shellguard-server/src/login/proofs.rs) | Recording a welcome requires a valid certificate interval and clock. After expiry processing, only an exact retry on the original binding and attempt can recover an unconfirmed welcome within both deadlines. |
+| [Login](../shellguard-server/src/login/proofs.rs) | Recording a welcome requires a valid certificate interval and clock. For both owner and observer receipts, only an exact retry on the original binding and attempt can recover an unconfirmed welcome within both deadlines. |
 | [Handover](../shellguard-protocol/src/handover/proofs.rs) | For distinct bindings A and B, a lost proof and a lost ACK give exactly the permitted predecessor and successor epochs. Neither calculation wraps. |
 | [Reservation and retries](../shellguard-server/src/jobs/proofs.rs) | An open window admits a command only within the signed budget. A second shell claim cannot dispatch again, even after retirement. An identical retry still identifies the original job. |
 | [Start](../shellguard-server/src/jobs/proofs.rs) | Given a staged command, only the right job and ready token before the deadline can release its arguments. Cancellation prevents dispatch. A corrected retry can succeed and a duplicate success returns the original decision. |
@@ -47,7 +47,7 @@ each. Update that list alongside new or renamed proofs.
 
 ## Comparing status decisions with Shikaku
 
-Run the [three comparisons](../shellguard-server/src/login/proofs/shikaku.rs)
+Run the [four comparisons](../shellguard-server/src/login/proofs/shikaku.rs)
 with the following command.
 
 ```sh
@@ -60,7 +60,7 @@ withhold one the policy permits. Prove the comparison in two parts.
 First check the Rust interpreter against a small predicate called
 `allowed` for every input. Then check the server against **that same
 function**. This lets Kani unroll the interpreter in just one harness.
-All three proofs must pass together.
+All four proofs must pass together.
 
 * **Interpreter.** Validate the checked-in [72 bytes](../shellguard-server/tests/shikaku/status.shk)
   and require evaluation to return `Ok(allowed(...))`. Both flags, all
@@ -90,6 +90,15 @@ All three proofs must pass together.
   This gives an induction step for repeated proof packets in this
   isolated cache. Housekeeping evicts expired entries permanently.
   Packet processing checks eligibility again without refreshing the entry.
+
+* **Observer replies.** Start with an authenticated observer, a dispatched
+  command and a positive lease beginning at zero. Check release of
+  `Busy`, `Unavailable` and `ObserveGap` against the same predicate,
+  additionally requiring a retained command. Vary the elapsed duration,
+  lease, revocation, retirement and both gap offsets. This proof fixes
+  the window, job and identities and assumes a cache hit with a live
+  certificate. The ordinary tests check rejection of raw replies, vary
+  the exchange and certificate, and exercise the daemon on loopback.
 
 The server comparisons use 64-bit subject labels and whole-second policy
 ticks. The retry step admits arbitrary nondecreasing Rust durations for

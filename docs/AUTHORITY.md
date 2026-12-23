@@ -50,18 +50,27 @@ The [verifier](../sgd/src/handshake/credential.rs) checks each request
 under one explicit credential profile. A new request variant requires a
 choice at compile time. The worker returns evidence. When the listener
 takes the result, it matches the original attempt and binding, checks
-the certificate clock, and obtains one of two opaque Rust values.
+the certificate clock, and obtains one of three opaque Rust values.
 
 | Value | Listener entry point | Remaining conditions |
 | --- | --- | --- |
 | `OwnerGrant` | `Sessions::login(&mut self, …)` | The local subject pin, inventory, operation state, worker and deadline still apply |
 | `StatusQuery` | `StatusReader::query(self, query) -> Option<StatusAnswer>` | The signed job and subject must still match the live reader policy. Resolve the receipt again at delivery |
+| `ObserverGrant` | `ObserverGrant::join(self, slot)` | The signed observer, job and offsets must match the live policy and available output. Recheck each release |
 
 The cache cannot undo an earlier worker launch. Separate these paths
 **before** consulting mutable owner state. The query carries its target
 and can consult a completion predicate only through the window's status
 check. It cannot choose a new target or return a Welcome. Verifying a
-status request can never produce an `OwnerGrant`.
+status or observer request can never produce an `OwnerGrant`.
+
+The dispatcher lends an observer a single `ObserverSlot`. The slot
+can install a cursor on the command and commit the live cutoff. Its
+command reference is immutable. The signed offsets and binding stay
+inside the grant until admission. Only the handshake can open the
+sealed answer and cache the resulting welcome or observer receipt.
+An observer's `Busy` and `Unavailable` replies disclose earlier occupancy
+or offset checks. Resolve them under the same live grant as a gap.
 
 An `OwnerGrant` lets the listener attempt owner admission. Suppose the
 key enrolled as a status reader also has a full login certificate.
@@ -148,7 +157,7 @@ For an observer, use the following rules.
 
 | Event | Allowed effect | Protected state |
 | --- | --- | --- |
-| Refused join or failure before commit | Generic denial or the authorized gap response | No new floor, grant, cursor, owner ACK or extension |
+| Refused join or failure before commit | Generic denial or a grant-checked observer receipt | No new floor, grant, cursor, owner ACK or extension |
 | Successful first live join | Install one attachment and both floors together | Validate both offsets and complete fallible setup before commit. Floor equals the listener's collected ends at that point |
 | Release one frame | Send one permitted range of one stream to this reader on its approved path | Check the live job, grant generation, both clocks, revocation, scope and actual sending binding. No owner cursor advances |
 | Reader ACK | Advance only this reader's acknowledged prefix | Require delivery on this scope and reject ACKs beyond bytes sent |

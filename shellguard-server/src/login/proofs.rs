@@ -17,7 +17,7 @@ fn decision() -> Decision<u8> {
             binding: PATH,
         },
         packet: PACKET.to_vec(),
-        status: None,
+        role: Role::Owner,
     }
 }
 
@@ -56,13 +56,26 @@ fn welcome_requires_current_certificate_when_recorded() {
 #[kani::proof]
 #[kani::unwind(17)]
 fn welcome_retry_requires_the_original_live_exchange() {
+    check_retry(decision(), Admission::Welcome(ATTACHMENT, 1));
+}
+
+#[kani::proof]
+#[kani::unwind(17)]
+fn observer_welcome_retry_requires_the_original_live_exchange() {
+    let observer = Decision {
+        role: Role::Observe(JobRef([6; 16])),
+        ..decision()
+    };
+    check_retry(observer, Admission::ObserverWelcome(ATTACHMENT));
+}
+
+fn check_retry(decision: Decision<u8>, welcome: Admission) {
     let mut login = Login::default();
     let issued = Time {
         elapsed: Duration::ZERO,
         unix: Some(10),
     };
-    let welcome = Admission::Welcome(ATTACHMENT, 1);
-    assert!(login.record(issued, decision(), welcome, Some(10..20)) == welcome);
+    assert!(login.record(issued, decision, welcome, Some(10..20)) == welcome);
 
     let now = Time {
         elapsed: kani::any(),
@@ -133,7 +146,7 @@ fn status_does_not_change_owner_recovery() {
     let mut reader = decision();
     reader.exchange.attempt = attempt;
     reader.packet = [15, 16].to_vec();
-    reader.status = Some(target);
+    reader.role = Role::Status(target);
     let kind: u8 = kani::any();
     let candidate = match kind {
         0 => Admission::Status(receipt),
@@ -162,21 +175,21 @@ fn status_does_not_change_owner_recovery() {
     )));
     let other = cache.other.unwrap();
     assert!(other.decision.attempt() == [11; 16] && other.decision.binding() == PATH);
-    assert!(other.decision.packet == [12, 13] && other.decision.status.is_none());
+    assert!(other.decision.packet == [12, 13] && other.decision.role == Role::Owner);
     assert!(other.reply == known && other.at == now.elapsed && other.validity == Some(10..40));
     let welcome = cache.welcome.unwrap();
     assert!(welcome.at == now.elapsed && welcome.validity == Some(10..30));
     assert!(welcome.decision.attempt() == ATTEMPT);
     assert!(welcome.decision.binding() == PATH);
     assert!(welcome.decision.packet == PACKET);
-    assert!(welcome.decision.status.is_none());
+    assert!(welcome.decision.role == Role::Owner);
     assert!(matches!(welcome.reply, Admission::Welcome(ATTACHMENT, 1)));
     let status = cache.status.unwrap();
     assert!(status.decision.attempt() == attempt);
     assert!(status.decision.binding() == PATH);
     assert!(status.decision.packet == [15, 16]);
     assert!(status.at == observed.elapsed && status.validity == Some(12..20));
-    assert!(status.decision.status == Some(target));
+    assert!(status.decision.role == Role::Status(target));
     assert!(expected(status.reply));
 
     // A retry must respect both the original certificate interval and

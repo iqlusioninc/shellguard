@@ -26,7 +26,7 @@ use core::time::Duration;
 use shellguard_protocol::{
     Delivery, Hash, Id, LoginReply, Msg, SessionRequest,
     handover::HandoverKey,
-    jobs::{Reply, Request},
+    jobs::{OBSERVE_SLOT, Reply, Request},
     proof, valid_size,
 };
 use zeroize::Zeroizing;
@@ -157,6 +157,8 @@ impl Login {
             "{}",
             if matches!(self.request, SessionRequest::Jobs(Request::Status(_))) {
                 "status query timed out"
+            } else if matches!(self.request, SessionRequest::Jobs(Request::Observe(..))) {
+                "observer login timed out"
             } else if matches!(self.request, SessionRequest::Jobs(_)) {
                 "job login timed out, use lookup or inspect to check the outcome"
             } else {
@@ -178,6 +180,8 @@ impl Login {
     fn changed(&self) -> &'static str {
         if matches!(self.request, SessionRequest::Jobs(Request::Status(_))) {
             "WireGuard changed during status query"
+        } else if matches!(self.request, SessionRequest::Jobs(Request::Observe(..))) {
+            "WireGuard changed during observer login"
         } else if matches!(self.request, SessionRequest::Jobs(_)) {
             "WireGuard changed during job login, use lookup or inspect to check the outcome"
         } else if self.command() {
@@ -248,18 +252,22 @@ impl Login {
                             | SessionRequest::Resume(_)
                             | SessionRequest::Exec(_)
                             | SessionRequest::Recover(..)
-                            | SessionRequest::Jobs(Request::Attach(_) | Request::Recover(..))
+                            | SessionRequest::Jobs(
+                                Request::Attach(_) | Request::Recover(..) | Request::Observe(..)
+                            )
                     ) =>
             {
                 // A receive can itself change the sending handshake.
                 // Confirm that the new attachment can still use this
                 // channel and that its slot matches the requested I/O.
                 ensure!(current() == Some(received), self.changed());
-                ensure!(
-                    self.command() == (number == 0),
-                    "unexpected attachment type"
-                );
-
+                let is_observe = matches!(self.request, SessionRequest::Jobs(Request::Observe(..)));
+                let valid_slot = if is_observe {
+                    number == OBSERVE_SLOT
+                } else {
+                    self.command() == (number == 0) && number != OBSERVE_SLOT
+                };
+                ensure!(valid_slot, "unexpected attachment type");
                 let key = HandoverKey::from_welcome(secret)?;
                 return Ok(Some(Admission::Attached {
                     binding: received,
@@ -284,7 +292,15 @@ impl Login {
                     } else if matches!(reply, LoginReply::Jobs(Reply::Summary(..))) {
                         return Ok(None);
                     }
-
+                    if let SessionRequest::Jobs(Request::Observe(job, _)) = self.request {
+                        match reply {
+                            LoginReply::Denied | LoginReply::Unavailable | LoginReply::Busy => (),
+                            LoginReply::Jobs(Reply::ObserveGap(actual, _)) if actual == job => (),
+                            _ => return Ok(None),
+                        }
+                    } else if matches!(reply, LoginReply::Jobs(Reply::ObserveGap(..))) {
+                        return Ok(None);
+                    }
                     if let LoginReply::Jobs(reply) = reply {
                         return Ok(Some(Admission::Jobs {
                             binding: received,

@@ -209,23 +209,7 @@ impl Destination {
         log_file: Option<PathBuf>,
         description: impl std::fmt::Display,
     ) -> Result<()> {
-        // Keep the original pipe exclusively for the remote program. Route
-        // diagnostics before loading the identity so key warnings stay local.
-        let remote_stderr = if let Some(path) = log_file {
-            let log = OpenOptions::new()
-                .append(true)
-                .create(true)
-                .mode(0o600)
-                .custom_flags(nix::libc::O_NOFOLLOW)
-                .open(path)
-                .context("open diagnostic log")?;
-            let stderr = File::from(io::stderr().as_fd().try_clone_to_owned()?);
-            rustix::stdio::dup2_stderr(log)?;
-            Some(stderr)
-        } else {
-            None
-        };
-
+        let remote_stderr = redirect_diagnostics(log_file)?;
         let result = self.open(dir).and_then(|(link, user, identity)| {
             exec::run(link, &user, identity, request, header, remote_stderr)
         });
@@ -233,6 +217,26 @@ impl Destination {
             Ok(code) => process::exit(code),
             Err(error) => {
                 eprintln!("sg: {description}: {error:#}");
+                process::exit(255)
+            }
+        }
+    }
+
+    fn run_observe(
+        self,
+        dir: &Path,
+        job: shellguard_protocol::jobs::JobRef,
+        offsets: [Option<u64>; 2],
+        log_file: Option<PathBuf>,
+    ) -> Result<()> {
+        let remote_stderr = redirect_diagnostics(log_file)?;
+        let result = self.open(dir).and_then(|(link, user, identity)| {
+            exec::observe(link, &user, identity, job, offsets, remote_stderr)
+        });
+        match result {
+            Ok(code) => process::exit(code),
+            Err(error) => {
+                eprintln!("sg: observe failed: {error:#}");
                 process::exit(255)
             }
         }
@@ -304,6 +308,25 @@ enum Command {
         #[arg(allow_hyphen_values = true)]
         args: Vec<OsString>,
     },
+}
+
+fn redirect_diagnostics(log_file: Option<PathBuf>) -> Result<Option<File>> {
+    // Keep the original pipe exclusively for the remote program. Route
+    // diagnostics before loading the identity so key warnings stay local.
+    if let Some(path) = log_file {
+        let log = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(nix::libc::O_NOFOLLOW)
+            .open(path)
+            .context("open diagnostic log")?;
+        let stderr = File::from(io::stderr().as_fd().try_clone_to_owned()?);
+        rustix::stdio::dup2_stderr(log)?;
+        Ok(Some(stderr))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Parse a bare IPv6 address before treating a colon as a port separator.
@@ -551,6 +574,26 @@ mod tests {
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
+    }
+
+    #[test]
+    fn observe_options() {
+        let job = "00000000000000000000000000000001";
+        let cli = Cli::try_parse_from([
+            "sg",
+            "jobs",
+            "host",
+            "observe",
+            job,
+            "--stdout-offset",
+            "50",
+            "--stderr-offset",
+            "0",
+            "--log-file",
+            "sg.log",
+        ]);
+        assert!(cli.is_ok());
+        assert!(Cli::try_parse_from(["sg", "jobs", "host", "observe", "bad"]).is_err());
     }
 
     #[test]

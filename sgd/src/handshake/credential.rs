@@ -4,7 +4,7 @@
 //! can supply the still-pending attempt and its current reply path. Until
 //! they match, the worker's answer has no admission interface.
 
-use super::{OwnerRequest, ReplyPath, Validity};
+use super::{Admission, OwnerRequest, ReplyPath, Validity};
 use shellguard_protocol::{
     Id, SessionRequest,
     auth::{Authority, Owner},
@@ -58,15 +58,56 @@ impl StatusQuery {
     }
 }
 
+/// One signed request for an observer cursor. Only this module can
+/// construct the request or pair its answer with a pending exchange.
+pub(crate) struct ObserverGrant(ObserverRequest);
+pub(crate) struct ObserverRequest {
+    pub subject: Owner,
+    pub job: JobRef,
+    pub offsets: [Option<u64>; 2],
+    pub validity: Validity,
+    binding: ReplyPath,
+}
+
+impl ObserverRequest {
+    pub(crate) fn binding(&self) -> ReplyPath {
+        self.binding
+    }
+}
+
+pub(crate) struct ObserverAnswer(pub(super) Admission);
+
+impl ObserverGrant {
+    pub(crate) fn join(
+        self,
+        slot: crate::server::ObserverSlot<'_>,
+    ) -> anyhow::Result<ObserverAnswer> {
+        slot.admit(self.0).map(ObserverAnswer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(subject: Owner, job: JobRef, binding: ReplyPath) -> Self {
+        Self(ObserverRequest {
+            subject,
+            job,
+            binding,
+            offsets: [None; 2],
+            validity: Validity(0..u64::MAX),
+        })
+    }
+}
+
 pub(super) enum Access {
     Owner(OwnerGrant),
     Status(StatusQuery),
+    Observe(ObserverGrant),
 }
 
 /// Keep owner-only data out of the reader variant, even in transit.
 enum Intent {
     Owner(SessionRequest, (u16, u16)),
     Status(JobRef),
+    Observe(JobRef, [Option<u64>; 2]),
 }
 
 pub(super) struct Verified {
@@ -95,6 +136,12 @@ impl Verified {
                     .verify_status(&hash, nonce, user, bytes, job)
                     .ok()?,
                 Intent::Status(job),
+            ),
+            SessionRequest::Jobs(Request::Observe(job, offsets)) => (
+                authority
+                    .verify_observe(&hash, nonce, user, bytes, job, offsets)
+                    .ok()?,
+                Intent::Observe(job, offsets),
             ),
             SessionRequest::New(_)
             | SessionRequest::Resume(_)
@@ -147,6 +194,13 @@ impl Verified {
                 job,
                 validity,
             }),
+            Intent::Observe(job, offsets) => Access::Observe(ObserverGrant(ObserverRequest {
+                subject: self.subject,
+                job,
+                offsets,
+                validity,
+                binding,
+            })),
             Intent::Owner(request, size) => Access::Owner(OwnerGrant(OwnerRequest {
                 owner: self.subject,
                 binding,
@@ -194,12 +248,20 @@ mod tests {
                 };
                 let owner = open(Intent::Owner(SessionRequest::List, (0, 0)));
                 let reader = open(Intent::Status(job));
+                let offsets = [Some(4), None];
+                let observer = open(Intent::Observe(job, offsets));
                 let allowed = live && attempt == [5; 16] && binding == a;
                 assert_eq!(owner.is_some(), allowed);
                 assert_eq!(reader.is_some(), allowed);
+                assert_eq!(observer.is_some(), allowed);
                 if allowed {
                     assert!(matches!(owner, Some((Access::Owner(g), v))
                         if g.0.owner == subject && g.0.request == SessionRequest::List && v.0 == (10..20)));
+                    assert!(
+                        matches!(observer, Some((Access::Observe(ObserverGrant(q)), v))
+                        if q.subject == subject && q.job == job && q.offsets == offsets
+                        && q.binding == binding && q.validity.0 == (10..20) && v.0 == (10..20))
+                    );
                     assert!(matches!(reader, Some((Access::Status(q), v))
                         if q.reader == subject && q.job == job && v.0 == (10..20)));
                 }
