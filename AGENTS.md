@@ -42,6 +42,28 @@
   Keep shipped behavior in [README.md](README.md) and proposed security
   boundaries in [DESIGN.md](docs/DESIGN.md) distinct.
 
+## Use the network inside WireGuard
+
+- Design ShellGuard to terminate Tailscale connections and act as an
+  access control proxy. Authenticate the caller and authorize the specific
+  service before opening a backend connection. Keep access to one service
+  independent of shell access and general network reachability.
+- Use the network inside WireGuard to multiplex connections. SSH-style
+  channels are an antipattern for ShellGuard because they duplicate work
+  the network stack already does. Keep OpenSSH's familiar command-line
+  interface and let TCP and UDP carry the traffic.
+- At layer 3, carry IP packets. Let TCP manage connection state, flow
+  control, retransmission, and half-close. Keep service authorization,
+  expiry, and revocation in ShellGuard. Addresses and ports select a
+  service. They never grant access to it.
+- Start with `-L` and `-R` by exchanging which end listens and which
+  connects. Use `-D` as the design test. Adding a SOCKS service should
+  require no changes to packet delivery. A single file needs one TCP
+  connection and a result confirming publication.
+- See [Forwarding](docs/FORWARDING.md) for the proposal. Preserve ordinary
+  V0.1 wire behavior and the existing terminal, pipe, and job recovery
+  semantics.
+
 ## Security boundaries
 
 - Use [DESIGN.md](docs/DESIGN.md) when changing authentication, session policy, PTY
