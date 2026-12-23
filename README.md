@@ -69,6 +69,7 @@ a MAC over delegated signatures.
 | [shellguard-client](shellguard-client/README.md) | [Rust library](https://docs.rs/shellguard-client) | Client login, handover, terminal input, and command streams | [![shellguard-client](https://img.shields.io/crates/v/shellguard-client.svg)](https://crates.io/crates/shellguard-client) |
 | [shellguard-server](shellguard-server/README.md) | [Rust library](https://docs.rs/shellguard-server) | Server admission, handover, session state, and command jobs | [![shellguard-server](https://img.shields.io/crates/v/shellguard-server.svg)](https://crates.io/crates/shellguard-server) |
 | [shellguard-protocol](shellguard-protocol/README.md) | [Rust library](https://docs.rs/shellguard-protocol) | WireGuard transport, SSH proofs, packet format, screens, and streams | [![shellguard-protocol](https://img.shields.io/crates/v/shellguard-protocol.svg)](https://crates.io/crates/shellguard-protocol) |
+| [shellguard-tailscale](shellguard-tailscale/README.md) | Rust library | Optional userspace Tailscale UDP for `sg` | Experimental |
 
 ### Embedding ShellGuard
 
@@ -229,6 +230,7 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg genkey \| sg pubkey` | Generate and derive WireGuard keys with the standard padded base64 format. `genkey` refuses a terminal on stdout. |
 | `sg status` or `sg show` | Show local configuration and the peer pin. This reads files and does not query a running process. |
 | `sg ping HOST[:PORT]` | Measure an authenticated WireGuard round trip including setup. This does not test user authorization. |
+| `sg --tailscale [USER@]PEER` | [Connect through an ephemeral Tailscale device](#embedded-tailscale-client). Requires the `tailscale` feature. |
 | `sg [USER@]HOST[:PORT]` | Start a new anonymous shell. The username defaults to the current account. |
 | `sg [USER@]HOST[:PORT] -- PROGRAM [ARG]...` | Run a program with separate stdin, stdout, and stderr pipes. |
 | `sg --recover NAME HOST` | Authenticate again to collect the rest of a retained command. |
@@ -746,6 +748,50 @@ If the local UDP stack rejects either piece of the first initiation as
 too large, `sg` reports its size and a path MTU hint. A silent drop
 further along the route can still cause a timeout.
 
+## Embedded Tailscale client
+
+If your OS already routes to the tailnet, use ordinary `sg`. To try a
+client without a system Tailscale installation, build the experimental
+[Rust SDK](https://github.com/tailscale/tailscale-rs) adapter with Rust
+1.92 or newer. Use a disposable test tailnet and account. The server
+uses its existing Tailscale installation and an ordinary `sgd` listening
+on its tailnet address, for example `sgd --listen 100.64.0.42:51821`.
+Allow the test client to reach that UDP port.
+
+Pair the ShellGuard keys and provision the user certificate as usual.
+Place one [Tailscale auth key](https://tailscale.com/docs/features/access-control/auth-keys)
+in `tailscale.authkey` in the client configuration directory. Use a
+regular file with mode `0600` and a trusted directory without symlinks.
+Keep this credential out of command lines and logs.
+
+**Each invocation registers a new [ephemeral node](https://tailscale.com/docs/features/ephemeral-nodes)**,
+including ping, listing and resume. A one-off key can be spent even if
+the subsequent ShellGuard login fails. Provision a fresh key before each
+command below or use a short-lived reusable key restricted to the test
+destination. Anyone with a reusable key can enroll more devices.
+
+```sh
+cargo build --locked -p shellguard --features tailscale
+./target/debug/sg ping --tailscale 100.64.0.42
+./target/debug/sg --tailscale -S build alice@app01
+# Press Ctrl-] to detach before listing and resuming.
+./target/debug/sg sessions --tailscale alice@app01
+./target/debug/sg --tailscale -r -S build alice@app01
+```
+
+`app01` must be a peer in the device's network map. Names use the peer's
+IPv4 address. Explicit IPv4 and IPv6 peer addresses also work. The client
+allows 30 seconds for registration, lookup and UDP setup. It looks up only
+peers, with no subnet-route lookup or fallback to system DNS or native UDP.
+The SDK controls the outer route. For hosts behind a subnet router, use
+the system route described below.
+
+The SDK handles enrollment and the outer network path. ShellGuard still
+authenticates the pinned device and authorizes each login using the SSH
+certificate. The separate `--ml-kem` option selects the inner handshake.
+The adapter keeps node keys in memory for the lifetime of the connection.
+It leaves the supplied auth key file in place.
+
 ## Through a Tailscale bastion
 
 The intended path uses an existing [Tailscale subnet router](https://tailscale.com/kb/1019/subnets).
@@ -919,7 +965,8 @@ typos
 The integration tests run real `sg` and `sgd` processes on loopback with
 disposable keys. By default Cargo builds the server from the workspace.
 Set `SHELLGUARD_TEST_SGD` to an absolute executable path to test a prebuilt
-server. CI runs the per-crate tests and checks the Rust 1.91 MSRV on Linux.
+server. CI checks Rust 1.91 on Linux for the existing transports and Rust
+1.92 for the optional embedded Tailscale client.
 The [Kani proofs](docs/KANI.md) check authorization decisions across retries,
 expiry, revocation, and worker handoff. They also check that partial PTY
 writes leave the ACK unchanged and that only a matching reply can confirm

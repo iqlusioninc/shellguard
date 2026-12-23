@@ -6,6 +6,7 @@ on:
       - 'shellguard-protocol/v*'
       - 'shellguard-client/v*'
       - 'shellguard-server/v*'
+      - 'shellguard-tailscale/v*'
       - 'shellguard/v*'
       - 'sgd/v*'
 

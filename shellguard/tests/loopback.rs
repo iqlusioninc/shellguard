@@ -80,6 +80,31 @@ fn help_and_wireguard_key_pipeline() -> Result<()> {
 }
 
 #[test]
+#[cfg(feature = "tailscale")]
+fn embedded_ping_requires_local_auth_key_before_any_peer_lookup() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("client");
+    run(dir.path(), SG, &["--config-dir", "client", "init"])?;
+    fs::write(config.join("peer.pub"), Base64::encode_string(&[42; 32]))?;
+    fs::set_permissions(config.join("peer.pub"), fs::Permissions::from_mode(0o600))?;
+    let probe = Command::new(SG)
+        .env_clear()
+        .current_dir(dir.path())
+        .args([
+            "--config-dir",
+            "client",
+            "ping",
+            "--tailscale",
+            "absent.invalid",
+        ])
+        .output()?;
+    assert!(!probe.status.success());
+    assert!(probe.stdout.is_empty());
+    assert!(String::from_utf8(probe.stderr)?.contains("open tailscale.authkey"));
+    Ok(())
+}
+
+#[test]
 fn genkey_protects_files_and_rejects_shared_redirection() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("new.key");

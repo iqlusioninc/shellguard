@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [features]
 ml-kem = ["shellguard-protocol/ml-kem"]
+tailscale = ["dep:shellguard-tailscale"]
 
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }
@@ -26,6 +27,7 @@ rustix = { workspace = true, features = ["stdio"] }
 serde_json.workspace = true
 shellguard-client = { workspace = true, features = ["terminal"] }
 shellguard-protocol = { workspace = true, features = ["std", "terminal"] }
+shellguard-tailscale = { workspace = true, optional = true, features = ["embedded"] }
 zeroize.workspace = true
 
 [dev-dependencies]

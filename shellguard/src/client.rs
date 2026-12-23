@@ -185,9 +185,9 @@ fn size() -> Result<(u16, u16)> {
     Ok((cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS)))
 }
 
-/// Block termination before changing terminal settings. The CLI has just one
-/// thread at this point. Its new waiter inherits the mask, so a process
-/// signal wakes sigwait and cleanup runs on the normal terminal owner.
+/// Block termination before changing terminal settings. Any transport
+/// workers already block these signals. The waiter inherits the mask, so
+/// a process signal wakes sigwait and cleanup runs on the terminal owner.
 pub(crate) struct Shutdown {
     previous: SigSet,
     waiter: thread::JoinHandle<nix::Result<Signal>>,
