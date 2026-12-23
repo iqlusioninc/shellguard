@@ -22,7 +22,10 @@
 //!
 //! [recover]: https://github.com/iqlusioninc/shellguard#collect-a-command-after-a-disconnect
 
-use crate::client::{self, Admission, RETRY, Shutdown, TURN, continuity};
+use crate::{
+    client::{self, Admission, RETRY, Shutdown, TURN, continuity},
+    transport::ClientLink,
+};
 use anyhow::{Context, Result, bail, ensure};
 use nix::{
     errno::Errno,
@@ -31,7 +34,7 @@ use nix::{
 };
 use shellguard_client::{jobs::Observer, pipe::Streams};
 use shellguard_protocol::{
-    Delivery, Hash, Link, LoginReply, MAX_INPUT, Msg, Scope, SessionRequest,
+    Delivery, Hash, LoginReply, MAX_INPUT, Msg, Scope, SessionRequest,
     auth::Identity,
     handover::Point,
     jobs::{JobRef, OBSERVE_SLOT, ObserveMessage, Reply, Request},
@@ -247,13 +250,14 @@ impl Pipes {
 /// A [handover](continuity) preserves the streams. A fresh recovery builds
 /// new ones at the negotiated absolute offsets.
 pub fn run(
-    mut link: Link,
+    link: impl Into<ClientLink>,
     user: &str,
     identity: Identity,
     request: SessionRequest,
     header: Vec<u8>,
     remote_stderr: Option<File>,
 ) -> Result<i32> {
+    let mut link = link.into();
     let shutdown = Shutdown::listen()?;
     let stdin = io::stdin();
 
@@ -382,9 +386,9 @@ pub fn run(
         // outstanding frames can travel at their original byte offsets.
         let Some(local) = link.sending_binding() else {
             if pipes.streams.ping_due(elapsed) {
-                Msg::Ping(random()?).send_on(&mut link, approved.binding)?;
+                link.send_on(&Msg::Ping(random()?), approved.binding)?;
             }
-            thread::sleep(TURN);
+            link.wait(TURN)?;
             continue;
         };
         if local != approved.binding {
@@ -397,22 +401,162 @@ pub fn run(
         // approved channel. Deferred frames stay eligible for retry.
         pipes.streams.pump(elapsed, |message| {
             let msg = Msg::Pipe(scope, message);
-            Ok(matches!(msg.send_on(&mut link, local)?, Delivery::Sent(_)))
+            Ok(matches!(link.send_on(&msg, local)?, Delivery::Sent(_)))
         })?;
-        thread::sleep(TURN);
+        link.wait(TURN)?;
+    }
+}
+
+/// Run a remote command wired to caller-provided pipe descriptors without
+/// modifying process stdio or entering terminal raw mode. Used by `sg cp`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_pipes(
+    link: impl Into<ClientLink>,
+    user: &str,
+    identity: Identity,
+    request: SessionRequest,
+    header: Vec<u8>,
+    mut stdin_fd: Option<File>,
+    stdout_fd: File,
+    stderr_fd: File,
+) -> Result<i32> {
+    let mut link = link.into();
+    let shutdown = Shutdown::listen()?;
+    let mut streams = Streams::new(request, header)?;
+    let (binding, session, key) =
+        match client::authenticate(&mut link, user, &identity, (0, 0), request, Some(&shutdown))? {
+            Admission::Attached {
+                binding,
+                session,
+                key,
+                number: 0,
+            } => (binding, session, key),
+            Admission::Reply(LoginReply::Busy) => bail!("listener busy with a shell or command"),
+            Admission::Reply(LoginReply::Unavailable) => bail!("command reservation unavailable"),
+            _ => bail!("command login refused"),
+        };
+    drop(identity);
+
+    let mut sinks: Option<[Sink; 2]> = None;
+    let mut out_files = Some((stdout_fd, stderr_fd));
+    let mut approved = Point { binding, epoch: 0 };
+    let start = Instant::now();
+    let mut last_reply = start;
+    let mut buf = Zeroizing::new([0; MAX_INPUT]);
+
+    loop {
+        let scope = Scope {
+            id: session,
+            epoch: approved.epoch,
+        };
+        link.tick()?;
+        let now = Instant::now();
+        for _ in 0..64 {
+            let Some((received, packet)) = link.recv()? else {
+                break;
+            };
+            if received != approved.binding || link.sending_binding() != Some(approved.binding) {
+                continue;
+            }
+            match parse(&packet) {
+                Some(Msg::Pipe(s, message)) if s == scope => {
+                    streams.receive(message)?;
+                    if sinks.is_none()
+                        && streams.outputs_ready()
+                        && let Some((out, err)) = out_files.take()
+                    {
+                        sinks = Some([Sink::new(out, false)?, Sink::new(err, false)?]);
+                    }
+                    if streams.input_closed() {
+                        stdin_fd.take();
+                    }
+                    last_reply = now;
+                }
+                Some(Msg::Unavailable(s)) if s == scope => {
+                    bail!("attachment expired or unavailable")
+                }
+                _ => {}
+            }
+        }
+        if let Err(error) = shutdown.check() {
+            close(&mut link, approved.binding, scope, Message::Cancel);
+            return Err(error);
+        }
+        if streams.can_read() {
+            if let Some(ref input) = stdin_fd {
+                while streams.can_read() {
+                    let mut fds = [PollFd::new(input.as_fd(), PollFlags::POLLIN)];
+                    match poll(&mut fds, 0u16) {
+                        Ok(0) | Err(Errno::EINTR) => break,
+                        Err(e) => return Err(e.into()),
+                        _ => {}
+                    }
+                    match read(input.as_raw_fd(), &mut buf[..]) {
+                        Ok(0) => {
+                            streams.input(&[])?;
+                            stdin_fd.take();
+                            break;
+                        }
+                        Ok(n) => streams.input(&buf[..n])?,
+                        Err(Errno::EINTR | Errno::EAGAIN) => break,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            } else {
+                streams.input(&[])?;
+            }
+        }
+        if let Some(ref mut pair) = sinks {
+            for (sink, stream) in pair.iter_mut().zip(OUTPUTS) {
+                sink.pump(&mut streams, stream)?;
+            }
+        }
+        if let Some((acks, exit)) = streams.finished() {
+            close(&mut link, approved.binding, scope, Message::Finish(acks));
+            return Ok(match exit {
+                Exit::Code(code) => code.into(),
+                Exit::Signal(sig) => 128 + i32::from(sig),
+                Exit::TimedOut => 124,
+                Exit::LaunchFailed => 127,
+                Exit::IoError => bail!("remote pipe I/O failed"),
+            });
+        }
+        ensure!(
+            last_reply.elapsed() < Duration::from_secs(60),
+            "no reply for 60 seconds"
+        );
+        let elapsed = now.duration_since(start);
+        let Some(local) = link.sending_binding() else {
+            if streams.ping_due(elapsed) {
+                link.send_on(&Msg::Ping(random()?), approved.binding)?;
+            }
+            link.wait(TURN)?;
+            continue;
+        };
+        if local != approved.binding {
+            approved = continuity::handover(&mut link, session, approved, local, &key, &shutdown)?;
+            streams.resend();
+            continue;
+        }
+        streams.pump(elapsed, |message| {
+            let msg = Msg::Pipe(scope, message);
+            Ok(matches!(link.send_on(&msg, local)?, Delivery::Sent(_)))
+        })?;
+        link.wait(TURN)?;
     }
 }
 
 /// Stream command output read-only with a dedicated observer certificate.
 /// Interrupts or local sink failures send `Leave` without affecting the job.
 pub fn observe(
-    mut link: Link,
+    link: impl Into<ClientLink>,
     user: &str,
     identity: Identity,
     job: JobRef,
     offsets: [Option<u64>; 2],
     mut remote_stderr: Option<File>,
 ) -> Result<i32> {
+    let mut link = link.into();
     let shutdown = Shutdown::listen()?;
     let stdin = io::stdin();
     let background = nix::unistd::tcgetpgrp(&stdin).is_ok_and(|pg| pg != nix::unistd::getpgrp());
@@ -512,9 +656,9 @@ pub fn observe(
         let elapsed = now.duration_since(start);
         let Some(local) = link.sending_binding() else {
             if observer.ping_due(elapsed) {
-                Msg::Ping(random()?).send_on(&mut link, approved.binding)?;
+                link.send_on(&Msg::Ping(random()?), approved.binding)?;
             }
-            thread::sleep(TURN);
+            link.wait(TURN)?;
             continue;
         };
         if local != approved.binding {
@@ -524,13 +668,13 @@ pub fn observe(
         }
         observer.pump(elapsed, |message| {
             let msg = Msg::Observe(scope, message);
-            Ok(matches!(msg.send_on(&mut link, local)?, Delivery::Sent(_)))
+            Ok(matches!(link.send_on(&msg, local)?, Delivery::Sent(_)))
         })?;
-        thread::sleep(TURN);
+        link.wait(TURN)?;
     }
 }
 
-fn leave_observer(link: &mut Link, binding: Hash, scope: Scope) {
+fn leave_observer(link: &mut ClientLink, binding: Hash, scope: Scope) {
     let start = Instant::now();
     let mut next = start;
     let msg = Msg::Observe(scope, ObserveMessage::Leave);
@@ -540,7 +684,7 @@ fn leave_observer(link: &mut Link, binding: Hash, scope: Scope) {
         }
         if Instant::now() >= next {
             if !matches!(
-                msg.send_on(link, binding),
+                link.send_on(&msg, binding),
                 Ok(Delivery::Sent(_) | Delivery::Retry)
             ) {
                 break;
@@ -556,14 +700,16 @@ fn leave_observer(link: &mut Link, binding: Hash, scope: Scope) {
                 break;
             }
             Err(_) => break,
-            _ => thread::sleep(TURN),
+            _ => {
+                let _ = link.wait(TURN);
+            }
         }
     }
 }
 
 /// Retry the final receipt briefly. Losing it cannot invalidate a result
 /// for which we already have both complete streams and the exit reason.
-fn close(link: &mut Link, binding: Hash, scope: Scope, message: Message<'_>) {
+fn close(link: &mut ClientLink, binding: Hash, scope: Scope, message: Message<'_>) {
     let start = Instant::now();
     let mut next = start;
     let msg = Msg::Pipe(scope, message);
@@ -573,7 +719,7 @@ fn close(link: &mut Link, binding: Hash, scope: Scope, message: Message<'_>) {
         }
         if Instant::now() >= next {
             if !matches!(
-                msg.send_on(link, binding),
+                link.send_on(&msg, binding),
                 Ok(Delivery::Sent(_) | Delivery::Retry)
             ) {
                 break;
@@ -589,7 +735,9 @@ fn close(link: &mut Link, binding: Hash, scope: Scope, message: Message<'_>) {
                 break;
             }
             Err(_) => break,
-            _ => thread::sleep(TURN),
+            _ => {
+                let _ = link.wait(TURN);
+            }
         }
     }
 }

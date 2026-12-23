@@ -1077,3 +1077,27 @@ delivery and stable policy. A valid client should recover the result or
 receive a definite failure. Dropping every reply would pass a confidentiality
 check while leaving the application unusable. Turn each counterexample
 into a deterministic regression in the owning crate.
+
+## File copy, port forwarding, and local mux boundaries
+
+- **File copy (`sg cp`).** Transfers use the canonical `SGF\x01` stream over
+  ordinary `Exec` command pipes (`sgd fs-send` / `sgd fs-recv`). Both ends
+  step directories with `openat` and `O_NOFOLLOW`, reject symlinks and `..`
+  traversal, mask permission bits with `0o777`, write to an owner-only
+  temporary sibling cleaned up on drop, and atomically rename only after
+  verifying exact length and BLAKE2s-256 digest. In ordinary mode the shell
+  and command share one account; `privsep` keeps its single-slot exclusion.
+- **Port forwarding (`sg -L`/`-R`/`-N`, `sg forward`).** The `sgd` listener
+  never calls `connect()` or `bind()` itself. It validates a default-deny
+  `ForwardPolicy` and certificate profile (`shellguard-forward:<user>` or
+  `permit-port-forwarding`), then spawns a dedicated `sgd tunnel-worker` that
+  owns all TCP sockets under the target account. Real end-to-end backpressure
+  advances receive windows only after bytes are written to the TCP socket
+  (`FromWorker::Written` / local `TcpStream::write`). Certificate expiry or
+  control EOF closes every socket in the worker.
+- **Local transport mux (`sg mux`).** One `sg mux` process owns the single
+  WireGuard UDP socket and listens on a `0600` `AF_UNIX` socket inside a
+  `0700` directory owned by the effective user. Every accepted and outgoing
+  connection checks `SO_PEERCRED` against the effective UID. Separate `sg`,
+  `sg cp`, and `sg forward` clients still perform independent SSH-signed
+  logins and hold separate `Scope` and `HandoverKey` state.

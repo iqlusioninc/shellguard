@@ -1165,3 +1165,18 @@ IDs, proofs, and secrets, including from diagnostics and crash reports.
 [fp]: https://github.com/openssh/openssh-portable/blob/52f50107b6d1fe000e76c3bd14e1b81cc230e2e3/sshkey.c#L1007-L1029
 [option-map]: https://github.com/RustCrypto/SSH/blob/34e2b5557e5765a028669b74a6c9701edbdf4241/ssh-key/src/certificate/options_map.rs
 [parser]: https://github.com/RustCrypto/SSH/blob/34e2b5557e5765a028669b74a6c9701edbdf4241/ssh-key/src/authorized_keys.rs#L67-L185
+
+## Port forwarding under `privsep` (proposed)
+
+The current `sgd` rejects `--allow-forward`, `--allow-loopback-forward`,
+`--allow-reverse-forward`, and `--allow-loopback-reverse-forward` when
+combined with `privsep` or `--jobs`. There is no fallback to local socket
+creation in the listener.
+
+In a future `privsep` profile, the service manager should provision a
+dedicated single-use forward-worker slot under the target UID (with the
+target's network namespace, cgroup, and `no_new_privs`), receiving only the
+authorized `ForwardRequest` and certificate interval over its private
+`SOCK_SEQPACKET` channel. The listener would continue to enforce
+`ForwardPolicy`, `Scope`, `ReplyPath`, and live expiry without ever calling
+`connect()` or `bind()` itself.

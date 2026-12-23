@@ -13,7 +13,8 @@ mod credential;
 
 use credential::{Access, Verified};
 pub(crate) use credential::{
-    ObserverGrant, ObserverRequest, OwnerGrant, StatusAnswer, StatusQuery,
+    ObserverGrant, ObserverRequest, OwnerGrant, StatusAnswer, StatusQuery, TunnelGrant,
+    TunnelRequest,
 };
 
 use crate::{
@@ -141,6 +142,13 @@ impl Handshake {
             Some((Access::Observe(grant), validity)) => {
                 let reply = match sessions.observer_slot() {
                     Some(slot) => ObserverGrant::join(grant, slot)?.0,
+                    None => denied,
+                };
+                (reply, Some(validity.0))
+            }
+            Some((Access::Tunnel(grant), validity)) => {
+                let reply = match sessions.tunnel_slot() {
+                    Some(slot) => TunnelGrant::admit(grant, slot)?.0,
                     None => denied,
                 };
                 (reply, Some(validity.0))

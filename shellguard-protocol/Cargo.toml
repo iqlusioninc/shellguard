@@ -14,7 +14,7 @@ repository = "https://github.com/iqlusioninc/shellguard"
 [features]
 default = ["std", "terminal"]
 ml-kem = ["sanstun/ml-kem"]
-std = ["anyhow/std", "dep:base64ct", "dep:ctutils", "dep:nix", "dep:rand", "sanstun/std", "dep:ssh-key"]
+std = ["anyhow/std", "dep:base64ct", "dep:ctutils", "dep:nix", "dep:rand", "dep:rustix", "sanstun/std", "dep:ssh-key"]
 terminal = ["dep:base16ct", "dep:base64ct", "dep:sha2"]
 # Enabled by the client's dev-dependency for live loopback fault injection.
 test-driver = ["std"]
@@ -29,6 +29,7 @@ hmac.workspace = true
 nix = { workspace = true, features = ["fs"], optional = true }
 postcard.workspace = true
 rand = { workspace = true, optional = true }
+rustix = { workspace = true, features = ["fs"], optional = true }
 sanstun.workspace = true
 serde.workspace = true
 sha2 = { workspace = true, optional = true }

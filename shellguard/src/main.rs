@@ -8,10 +8,10 @@
 //! the current screen, run `sg -r -S build alice@host`. Resuming requires
 //! a new login even though the shell process survived.
 //!
-//! 1. [Parse the invocation](Cli::invocation) and [choose an operation](Login::request).
+//! 1. [Parse the invocation](Cli::invocation) and [choose an operation](Login::run).
 //!    `-S build` names a new shell. Adding `-r` changes the signed request
 //!    to a resume. A missing shell makes that request fail.
-//! 2. [Open the destination](Destination::open). WireGuard authenticates
+//! 2. [Open the destination](Destination::open_client). WireGuard authenticates
 //!    the paired device. [Login](client::authenticate) uses the user's
 //!    key to sign a request for this operation on this encrypted channel.
 //! 3. [Drive the terminal](client::login). Send ordered keystrokes, pull
@@ -37,9 +37,13 @@
 //! [setup]: https://github.com/iqlusioninc/shellguard#try-it
 
 mod client;
+mod cp;
 mod exec;
+mod forward;
 mod jobs;
+mod mux;
 mod render;
+mod transport;
 
 use std::{
     env,
@@ -112,6 +116,15 @@ struct Login {
     /// Resume at this absolute stderr byte offset (default first unacknowledged).
     #[arg(long, requires = "recover")]
     stderr_offset: Option<u64>,
+    /// Forward a local TCP port to a remote target (`[bind_addr:]port:host:hostport`).
+    #[arg(short = 'L', long = "local-forward", value_parser = forward::parse_local_spec, conflicts_with_all = ["recover", "argv"])]
+    local_forward: Vec<forward::ForwardSpec>,
+    /// Forward a remote TCP port to a local target (`[bind_addr:]port:host:hostport`).
+    #[arg(short = 'R', long = "remote-forward", value_parser = forward::parse_remote_spec, conflicts_with_all = ["recover", "argv"])]
+    remote_forward: Vec<forward::ForwardSpec>,
+    /// Do not open a remote shell or command (useful with -L / -R).
+    #[arg(short = 'N', long = "no-command", conflicts_with_all = ["session", "resume", "recover", "argv"])]
+    no_command: bool,
 }
 
 // Where to send packets, which account to request, and how to sign for it.
@@ -135,11 +148,15 @@ struct Destination {
     /// OpenSSH user certificate [default: IDENTITY-cert.pub].
     #[arg(long)]
     certificate: Option<PathBuf>,
+    /// Connect through a local `sg mux` Unix domain socket.
+    #[arg(long, env = "SHELLGUARD_MUX", value_name = "PATH")]
+    mux: Option<PathBuf>,
 }
 
 impl Login {
     /// Select a shell by intent. Numbers identify slots assigned by the
     /// listener, so only an existing shell can be selected by number.
+    #[cfg(test)]
     fn request(&self) -> Result<SessionRequest> {
         match (self.resume, self.session) {
             (true, selector) => Ok(SessionRequest::Resume(selector)),
@@ -183,8 +200,22 @@ impl Login {
                 self.log_file.is_none(),
                 "--log-file requires a command or --recover"
             );
-            let request = self.request()?;
-            return self.destination.run(dir, request);
+            let mut forwards = self.local_forward;
+            forwards.extend(self.remote_forward);
+            if self.no_command {
+                ensure!(!forwards.is_empty(), "-N requires at least one -L or -R");
+                let (link, user, identity) = self.destination.open_client(dir)?;
+                return forward::run_forward(link, &user, identity, forwards);
+            }
+            let request = match (self.resume, self.session) {
+                (true, selector) => SessionRequest::Resume(selector),
+                (false, None) => SessionRequest::New(None),
+                (false, Some(Selector::Name(name))) => SessionRequest::New(Some(name)),
+                (false, Some(Selector::Number(_))) => anyhow::bail!(
+                    "numeric slots require -r, choose a nonnumeric name for a new session"
+                ),
+            };
+            return self.destination.run_with_forwards(dir, request, forwards);
         };
 
         self.destination.run_pipe(
@@ -210,7 +241,7 @@ impl Destination {
         description: impl std::fmt::Display,
     ) -> Result<()> {
         let remote_stderr = redirect_diagnostics(log_file)?;
-        let result = self.open(dir).and_then(|(link, user, identity)| {
+        let result = self.open_client(dir).and_then(|(link, user, identity)| {
             exec::run(link, &user, identity, request, header, remote_stderr)
         });
         match result {
@@ -230,7 +261,7 @@ impl Destination {
         log_file: Option<PathBuf>,
     ) -> Result<()> {
         let remote_stderr = redirect_diagnostics(log_file)?;
-        let result = self.open(dir).and_then(|(link, user, identity)| {
+        let result = self.open_client(dir).and_then(|(link, user, identity)| {
             exec::observe(link, &user, identity, job, offsets, remote_stderr)
         });
         match result {
@@ -243,14 +274,23 @@ impl Destination {
     }
 
     fn run(self, dir: &Path, request: SessionRequest) -> Result<()> {
-        let (link, user, identity) = self.open(dir)?;
+        let (link, user, identity) = self.open_client(dir)?;
         client::login(link, &user, identity, request)
     }
 
-    /// Load the user's SSH signing identity and initiate the device handshake.
-    /// The host and port select a UDP destination. The configured peer
-    /// pin determines which device can complete the handshake there.
-    fn open(self, dir: &Path) -> Result<(Link, String, Identity)> {
+    fn run_with_forwards(
+        self,
+        dir: &Path,
+        request: SessionRequest,
+        forwards: Vec<forward::ForwardSpec>,
+    ) -> Result<()> {
+        let (link, user, identity) = self.open_client(dir)?;
+        client::login_with_forwards(link, &user, identity, request, forwards)
+    }
+
+    /// Load the user's SSH signing identity and connect via either a local
+    /// `sg mux` socket or a direct WireGuard UDP link.
+    fn open_client(self, dir: &Path) -> Result<(transport::ClientLink, String, Identity)> {
         let target = self.target.context("missing host")?;
         let (user, host) = match target.rsplit_once('@') {
             Some((user, host)) => (user.to_owned(), host),
@@ -259,8 +299,6 @@ impl Destination {
         ensure!(!user.is_empty(), "missing login name");
         let addr = resolve(host, self.port)?;
 
-        // Follow ssh's convention even for a custom -i path. Appending
-        // preserves any filename extension and non-UTF-8 bytes in the path.
         let key = self.identity.unwrap_or_else(|| dir.join("id_ed25519"));
         let cert = self.certificate.unwrap_or_else(|| {
             let mut path = key.as_os_str().to_owned();
@@ -268,8 +306,11 @@ impl Destination {
             path.into()
         });
         let identity = Identity::load(&key, &cert)?;
-
-        Ok((self.transport.connect(dir, addr)?, user, identity))
+        let link = match self.mux {
+            Some(ref path) => transport::ClientLink::from(mux::MuxClient::connect(path)?),
+            None => transport::ClientLink::from(self.transport.connect(dir, addr)?),
+        };
+        Ok((link, user, identity))
     }
 }
 
@@ -292,11 +333,19 @@ enum Command {
     Ping {
         #[command(flatten)]
         transport: Transport,
+        #[arg(long, env = "SHELLGUARD_MUX", value_name = "PATH")]
+        mux: Option<PathBuf>,
         #[arg(value_name = "HOST[:PORT]")]
         host: String,
     },
     /// List sessions for the authenticated user without opening a terminal.
     Sessions(Destination),
+    /// Copy files or directories to or from a remote host (`host:path`).
+    Cp(cp::Cp),
+    /// Manage TCP port forwarding (`-L`, `-R`, `open`, `share`).
+    Forward(ForwardCmd),
+    /// Run or stop a local WireGuard transport multiplexer (`AF_UNIX`).
+    Mux(MuxCmd),
     /// Experimental signed job operations. Requires a jobs-enabled listener.
     Jobs(jobs::Jobs),
     // Keep the first spike's invocation working without advertising a second syntax.
@@ -326,6 +375,155 @@ fn redirect_diagnostics(log_file: Option<PathBuf>) -> Result<Option<File>> {
         Ok(Some(stderr))
     } else {
         Ok(None)
+    }
+}
+
+/// CLI subcommand wrapper for `sg forward`.
+#[derive(Args)]
+struct ForwardCmd {
+    #[command(subcommand)]
+    action: ForwardAction,
+}
+
+#[derive(Subcommand)]
+enum ForwardAction {
+    /// Forward one or more ports (`-L` / `-R`) without opening a shell.
+    New {
+        #[command(flatten)]
+        destination: Destination,
+        /// Forward local port to remote target (`[bind_addr:]port:host:hostport`).
+        #[arg(short = 'L', long = "local-forward", value_parser = forward::parse_local_spec)]
+        local: Vec<forward::ForwardSpec>,
+        /// Forward remote port to local target (`[bind_addr:]port:host:hostport`).
+        #[arg(short = 'R', long = "remote-forward", value_parser = forward::parse_remote_spec)]
+        remote: Vec<forward::ForwardSpec>,
+    },
+    /// Forward a remote loopback port to a local port and print its URL.
+    Open {
+        #[command(flatten)]
+        destination: Destination,
+        /// Remote loopback port to open locally.
+        remote_port: u16,
+        /// Local port to bind (default 0, OS-assigned).
+        #[arg(long, default_value_t = 0)]
+        local_port: u16,
+    },
+    /// Share a local port with the remote host over a reverse forward.
+    Share {
+        #[command(flatten)]
+        destination: Destination,
+        /// Local `[host:]port` to expose on remote loopback.
+        local: String,
+        /// Remote loopback port to bind (default: same as local port).
+        #[arg(long)]
+        remote_port: Option<u16>,
+    },
+}
+
+impl ForwardCmd {
+    fn run(self, dir: &Path) -> Result<()> {
+        match self.action {
+            ForwardAction::New {
+                destination,
+                mut local,
+                remote,
+            } => {
+                local.extend(remote);
+                ensure!(!local.is_empty(), "specify at least one -L or -R forward");
+                let (link, user, identity) = destination.open_client(dir)?;
+                forward::run_forward(link, &user, identity, local)
+            }
+            ForwardAction::Open {
+                destination,
+                remote_port,
+                local_port,
+            } => {
+                ensure!(remote_port != 0, "remote port must be nonzero");
+                let spec = forward::ForwardSpec::Local {
+                    bind: SocketAddr::from(([127, 0, 0, 1], local_port)),
+                    target: SocketAddr::from(([127, 0, 0, 1], remote_port)),
+                };
+                let (link, user, identity) = destination.open_client(dir)?;
+                forward::run_forward(link, &user, identity, vec![spec])
+            }
+            ForwardAction::Share {
+                destination,
+                local,
+                remote_port,
+            } => {
+                let target = forward::parse_local_endpoint(&local)?;
+                let rport = remote_port.unwrap_or(target.port());
+                ensure!(rport != 0, "remote port must be nonzero");
+                let spec = forward::ForwardSpec::Remote {
+                    bind: SocketAddr::from(([127, 0, 0, 1], rport)),
+                    local_target: target,
+                };
+                let (link, user, identity) = destination.open_client(dir)?;
+                forward::run_forward(link, &user, identity, vec![spec])
+            }
+        }
+    }
+}
+
+/// CLI subcommand wrapper for `sg mux`.
+#[derive(Args)]
+struct MuxCmd {
+    /// Override the Unix socket path.
+    #[arg(long, value_name = "PATH")]
+    socket: Option<PathBuf>,
+    #[command(subcommand)]
+    action: MuxAction,
+}
+
+#[derive(Subcommand)]
+enum MuxAction {
+    /// Run the local transport multiplexer in the foreground.
+    Start {
+        #[command(flatten)]
+        transport: Transport,
+        /// Remote ShellGuard host (e.g. `10.0.0.42` or `host:51821`).
+        #[arg(value_name = "HOST[:PORT]")]
+        host: String,
+        /// Server UDP port [default: 51821].
+        #[arg(short, long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
+    },
+    /// Request a running mux daemon to stop cleanly.
+    Stop {
+        /// Remote ShellGuard host (used when --socket is omitted).
+        #[arg(value_name = "HOST[:PORT]")]
+        host: Option<String>,
+    },
+}
+
+impl MuxCmd {
+    fn run(self, dir: &Path) -> Result<()> {
+        match self.action {
+            MuxAction::Start {
+                transport,
+                host,
+                port,
+            } => {
+                let addr = resolve(&host, port)?;
+                let socket_path = self
+                    .socket
+                    .unwrap_or_else(|| mux::default_socket_path(dir, &addr.to_string()));
+                let link = transport.connect(dir, addr)?;
+                eprintln!("sg: mux listening on {} for {addr}", socket_path.display());
+                mux::serve(link, &socket_path)
+            }
+            MuxAction::Stop { host } => {
+                let socket_path = match (self.socket, host) {
+                    (Some(p), _) => p,
+                    (None, Some(h)) => {
+                        let addr = resolve(&h, None)?;
+                        mux::default_socket_path(dir, &addr.to_string())
+                    }
+                    (None, None) => anyhow::bail!("specify --socket PATH or HOST"),
+                };
+                mux::stop(&socket_path)
+            }
+        }
     }
 }
 
@@ -435,18 +633,25 @@ fn main() -> Result<()> {
         None => cli.login.run(&dir()?),
         Some(Command::Ssh(login)) => login.run(&dir()?),
         Some(Command::Sessions(destination)) => destination.run(&dir()?, SessionRequest::List),
+        Some(Command::Cp(cp)) => cp.run(&dir()?),
+        Some(Command::Forward(forward)) => forward.run(&dir()?),
+        Some(Command::Mux(mux)) => mux.run(&dir()?),
         Some(Command::Jobs(jobs)) => jobs.run(&dir()?),
         Some(Command::Init) => keys::init(&dir()?),
         Some(Command::Genkey { output }) => keys::genkey(output.as_deref()),
         Some(Command::Pubkey) => keys::pubkey(),
         Some(Command::Status) => keys::show(&dir()?),
-        Some(Command::Ping { host, transport }) => {
+        Some(Command::Ping {
+            host,
+            mux,
+            transport,
+        }) => {
             let addr = resolve(&host, None)?;
-            client::ping(
-                transport.connect(&dir()?, addr)?,
-                addr,
-                transport.protocol(),
-            )
+            let link = match mux {
+                Some(ref path) => transport::ClientLink::from(mux::MuxClient::connect(path)?),
+                None => transport::ClientLink::from(transport.connect(&dir()?, addr)?),
+            };
+            client::ping(link, addr, transport.protocol())
         }
         Some(Command::Serve { args }) => {
             let daemon = env::current_exe()?.with_file_name("sgd");
@@ -602,5 +807,34 @@ mod tests {
         assert_eq!(resolve("[::1]:42", None).unwrap().port(), 42);
         assert!(resolve("127.0.0.1:42", Some(43)).is_err());
         assert!(resolve("0.0.0.0", None).is_err());
+    }
+
+    #[test]
+    fn forward_cp_and_mux_options() {
+        assert!(Cli::try_parse_from(["sg", "-N", "-L", "8080:127.0.0.1:3000", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "-N", "-R", "9000:127.0.0.1:4000", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "-L", "8080:127.0.0.1:3000", "host"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "sg",
+                "-N",
+                "-S",
+                "build",
+                "-L",
+                "8080:127.0.0.1:3000",
+                "host"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["sg", "cp", "-r", "dir", "host:dest"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "cp", "only_one"]).is_err());
+        assert!(Cli::try_parse_from(["sg", "forward", "open", "host", "3000"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "forward", "share", "host", "3000"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["sg", "forward", "new", "-L", "8080:127.0.0.1:3000", "host"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["sg", "mux", "start", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "mux", "stop", "host"]).is_ok());
     }
 }

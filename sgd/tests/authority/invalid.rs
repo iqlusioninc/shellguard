@@ -115,3 +115,10 @@ fn reuse_slot(s: &mut Sessions, first: ObserverGrant, second: ObserverGrant) {
     let _ = first.join(slot);
     let _ = second.join(slot); //~ E0382
 }
+
+fn tunnel_misuse(s: &mut Sessions, grant: crate::handshake::TunnelGrant, query: StatusQuery) {
+    let _ = grant.clone(); //~ E0599
+    let _ = s.login(grant); //~ E0308
+    let slot = s.tunnel_slot().unwrap();
+    let _ = slot.admit(query); //~ E0308
+}

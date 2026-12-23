@@ -19,6 +19,7 @@ pub mod login;
 pub mod pipe;
 #[cfg(feature = "terminal")]
 pub mod terminal;
+pub mod tunnel;
 pub mod workflow;
 
 /// Normal interval between login, handover, and terminal retries and

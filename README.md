@@ -236,10 +236,17 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg -r HOST` | Resume the sole detached shell. If several are detached, list the choices and exit with an error. |
 | `sg -r -S NAME HOST` | Resume a detached shell by exact name or number. A missing session is an error. |
 | `sg sessions [-i KEY] [-p PORT] [USER@]HOST[:PORT]` | Authenticate and list sessions without opening a PTY. |
+| `sg cp [-r] SOURCE... DEST` | Copy files or directories over `Exec` pipes using `sgd fs-send` / `fs-recv` (`host:path` syntax). |
+| `sg -L [BIND:]PORT:HOST:PORT HOST` | Forward a local TCP port to a remote target alongside a shell (add `-N` for forwarding only). |
+| `sg -R [BIND:]PORT:HOST:PORT HOST` | Forward a remote TCP port to a local target (add `-N` for forwarding only). |
+| `sg forward new\|open\|share ...` | Dedicated port-forwarding subcommands (`open` forwards a remote loopback port; `share` reverse-forwards a local port). |
+| `sg mux start\|stop HOST` | Run a local `AF_UNIX` WireGuard transport multiplexer so `sg`, `sg cp`, and `sg forward` share one peer (`--mux PATH`). |
 | `sg jobs HOST ACTION` | [Submit, inspect or recover one operation](#recover-one-operation) on a dedicated listener. |
 | `sg jobs -i KEY HOST status JOB [--json]` | [Read lifecycle status](#grant-status-access) with a separately enrolled key. |
 | `sg jobs -i KEY HOST observe JOB` | [Follow stdout and stderr](#grant-output-observation) using a read-only observer key. |
 | `sgd --jobs` | Opt in to the one-operation experiment. Place `--jobs` before `privsep` when using a managed slot. |
+| `sgd --allow-loopback-forward` | Opt in to local port forwarding (`-L`) to loopback addresses (`--allow-forward IP:PORT` for exact targets). |
+| `sgd --allow-loopback-reverse-forward` | Opt in to reverse port forwarding (`-R`) on loopback addresses (`--allow-reverse-forward IP:PORT` for exact binds). |
 | `sgd init` | Create server keys and print the public key. |
 | `sgd [--listen IP:PORT]` | Listen as the current account until the last job closes. The default is `127.0.0.1:51821`. |
 | `sg serve` | Forward to the `sgd` binary installed beside `sg`. |

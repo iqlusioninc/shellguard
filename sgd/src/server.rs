@@ -20,6 +20,8 @@
 
 mod jobs;
 pub(crate) use jobs::{ObserverSlot, ReaderPolicy};
+mod tunnel;
+pub(crate) use tunnel::{ForwardPolicy, TunnelSlot};
 
 use crate::{
     exec::Job,
@@ -42,7 +44,6 @@ use shellguard_protocol::{
 use shellguard_server::session::{Decision, Session, select};
 use std::{
     sync::Arc,
-    thread,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -121,11 +122,17 @@ struct Attachment {
 pub(crate) struct Sessions {
     shells: Vec<Shell>,
     jobs: Option<jobs::Jobs>,
-    // A command occupies the sole attachment while any PTYs stay detached.
+    // A command occupies job_active independently of any PTY attachment in
+    // ordinary mode. Privsep preserves strict single-slot exclusion.
     job: Option<Job>,
     active: Option<Attachment>,
+    job_active: Option<Attachment>,
     detached: Option<DetachReceipt>,
     closed: Option<CloseReceipt>,
+    job_closed: Option<CloseReceipt>,
+    tunnels: Vec<tunnel::TunnelAttachment>,
+    tunnel_closed: Vec<CloseReceipt>,
+    forward_policy: ForwardPolicy,
     reaper: Reaper,
     resume_programs: ResumePrograms,
     // Pre-enrollment applies before the first job, including a signed List.
@@ -161,15 +168,19 @@ struct DetachReceipt {
 }
 
 impl Sessions {
-    pub(crate) fn ordinary(programs: Vec<String>) -> Self {
+    pub(crate) fn ordinary_with_policy(
+        programs: Vec<String>,
+        forward_policy: ForwardPolicy,
+    ) -> Self {
         Self {
             resume_programs: Arc::new(programs.into_iter().collect()),
+            forward_policy,
             ..Self::default()
         }
     }
 
     fn empty(&self) -> bool {
-        self.shells.is_empty() && self.job.is_none()
+        self.shells.is_empty() && self.job.is_none() && self.tunnels.is_empty()
     }
 
     // An ordinary jobs listener keeps its decision available for lookup.
@@ -179,8 +190,16 @@ impl Sessions {
     }
 
     fn handover_states(&self) -> Vec<Active<'_>> {
-        let mut out = Vec::with_capacity(2);
+        let mut out = Vec::with_capacity(2 + self.tunnels.len());
         if let Some(active) = self.active.as_ref().filter(|a| a.validity.live()) {
+            out.push(Active {
+                id: active.scope.id,
+                binding: active.binding,
+                epoch: active.scope.epoch,
+                key: &active.key,
+            });
+        }
+        if let Some(active) = self.job_active.as_ref().filter(|a| a.validity.live()) {
             out.push(Active {
                 id: active.scope.id,
                 binding: active.binding,
@@ -191,6 +210,7 @@ impl Sessions {
         if let Some(observer) = self.observer_handover_state() {
             out.push(observer);
         }
+        out.extend(self.tunnel_handover_states());
         out
     }
 
@@ -212,48 +232,66 @@ impl Sessions {
         epoch: u64,
         to: ReplyPath,
     ) -> bool {
-        if self.active.as_ref().is_some_and(|a| a.scope.id != id) {
-            return self.commit_observer_handover(id, from, epoch, to);
+        if let Some(active) = self.active.as_mut().filter(|a| a.scope.id == id) {
+            let Some(next) = epoch.checked_add(1) else {
+                return false;
+            };
+            if from == to
+                || active.binding != from
+                || active.scope.epoch != epoch
+                || !active.validity.live()
+            {
+                return false;
+            }
+            active.scope.epoch = next;
+            active.binding = to;
+            active.confirmed = true;
+            active.screens = Screens::default();
+            active.acked_signals = 0;
+            active.next_signals = Instant::now();
+            return true;
         }
-        let Some(active) = self.active.as_mut() else {
-            return self.commit_observer_handover(id, from, epoch, to);
-        };
-        let Some(next) = epoch.checked_add(1) else {
-            return false;
-        };
-        if from == to
-            || active.scope.id != id
-            || active.binding != from
-            || active.scope.epoch != epoch
-            || !active.validity.live()
-        {
-            return false;
+        if let Some(active) = self.job_active.as_mut().filter(|a| a.scope.id == id) {
+            let Some(next) = epoch.checked_add(1) else {
+                return false;
+            };
+            if from == to
+                || active.binding != from
+                || active.scope.epoch != epoch
+                || !active.validity.live()
+            {
+                return false;
+            }
+            active.scope.epoch = next;
+            active.binding = to;
+            active.confirmed = true;
+            return true;
         }
-
-        // Switch scope and binding together before reporting success.
-        // A committed move also proves the viewer received its key.
-        active.scope.epoch = next;
-        active.binding = to;
-        active.confirmed = true;
-        active.screens = Screens::default();
-        active.acked_signals = 0;
-        active.next_signals = Instant::now();
-        true
+        if self.commit_observer_handover(id, from, epoch, to) {
+            return true;
+        }
+        self.commit_tunnel_handover(id, from, epoch, to)
     }
 
     /// End this viewer's access while leaving the job in the inventory.
     /// The next viewer cannot safely finish an earlier viewer's paste.
     fn retire(&mut self) -> Option<Attachment> {
         let previous = self.active.take()?;
-        if let Some(job) = &mut self.job {
-            job.close_input();
-        } else if let Some(shell) = self.shells.last_mut() {
+        if let Some(shell) = self.shells.last_mut() {
             if let Some(jobs) = &mut self.jobs {
                 // The PTY may already have acted on the prefix. Jobs mode
                 // keeps inspection and stop available but blocks reattach.
                 jobs.input_blocked |= shell.session.partial_input();
             }
             shell.session.discard_input();
+        }
+        Some(previous)
+    }
+
+    fn retire_job(&mut self) -> Option<Attachment> {
+        let previous = self.job_active.take()?;
+        if let Some(job) = &mut self.job {
+            job.close_input();
         }
         Some(previous)
     }
@@ -269,6 +307,13 @@ impl Sessions {
             self.retire();
         }
         if self
+            .job_active
+            .as_ref()
+            .is_some_and(|a| !a.validity.contains(now))
+        {
+            self.retire_job();
+        }
+        if self
             .detached
             .as_ref()
             .is_some_and(|d| !d.validity.contains(now))
@@ -282,6 +327,14 @@ impl Sessions {
         {
             self.closed = None;
         }
+        if self
+            .job_closed
+            .as_ref()
+            .is_some_and(|c| !c.validity.contains(now))
+        {
+            self.job_closed = None;
+        }
+        self.expire_tunnels(now);
     }
 
     #[cfg(test)]
@@ -289,6 +342,7 @@ impl Sessions {
         self.active
             .as_ref()
             .filter(|a| !a.confirmed)
+            .or_else(|| self.job_active.as_ref().filter(|a| !a.confirmed))
             .map(|a| a.scope.id)
     }
 
@@ -296,7 +350,12 @@ impl Sessions {
         self.active
             .as_ref()
             .is_some_and(|a| !a.confirmed && a.scope.id == id)
+            || self
+                .job_active
+                .as_ref()
+                .is_some_and(|a| !a.confirmed && a.scope.id == id)
             || self.unconfirmed_observer() == Some(id)
+            || self.unconfirmed_tunnel(id)
     }
 
     /// Project recency order into stable, one-based slot numbers.
@@ -308,8 +367,7 @@ impl Sessions {
         for (i, shell) in self.shells.iter().enumerate() {
             // Both elapsed values start at shell creation. Their difference
             // is time without contact, including time after the last pull.
-            let attached = self.job.is_none()
-                && self.active.is_some()
+            let attached = self.active.is_some()
                 && i + 1 == self.shells.len()
                 && now
                     .duration_since(shell.started)
@@ -348,15 +406,26 @@ impl Sessions {
             Admission::ObserverWelcome(id) => {
                 return self.observer_welcome_message(binding, attempt, id);
             }
+            Admission::TunnelWelcome(id, slot) => {
+                return self.tunnel_welcome_message(binding, attempt, id, slot);
+            }
             Admission::Reply(result) => return Some(Msg::Login(attempt, result)),
             Admission::Welcome(id, number) => (id, number),
         };
+        if number == 0 {
+            let active = self.job_active.as_ref()?;
+            if self.job.is_none()
+                || active.confirmed
+                || active.binding != binding
+                || active.scope != (Scope { id, epoch: 0 })
+                || !active.validity.live()
+            {
+                return None;
+            }
+            return Some(Msg::Welcome(attempt, id, 0, active.key.welcome_bytes()));
+        }
         let active = self.active.as_ref()?;
-        let slot = if self.job.is_some() {
-            0
-        } else {
-            self.shells.last()?.number
-        };
+        let slot = self.shells.last()?.number;
         if active.confirmed
             || active.binding != binding
             || active.scope != (Scope { id, epoch: 0 })
@@ -396,6 +465,7 @@ impl Sessions {
                 .job
                 .as_ref()
                 .is_some_and(|job| job.owner != grant.owner)
+            || self.tunnels.iter().any(|t| t.owner != grant.owner)
             || !grant.validity.live()
         {
             return Ok(Admission::Reply(LoginReply::Denied));
@@ -436,7 +506,7 @@ impl Sessions {
             request,
             validity,
         } = grant;
-        if self.job.is_some() && request != SessionRequest::List {
+        if self.reaper.split() && self.job.is_some() && request != SessionRequest::List {
             return Ok(Admission::Reply(LoginReply::Busy));
         }
         let decision = select(self.list(Instant::now()), request);
@@ -533,7 +603,10 @@ impl Sessions {
         }
         match request {
             SessionRequest::Exec(spec) => {
-                if self.active.is_some() || self.job.is_some() {
+                if self.job_active.is_some()
+                    || self.job.is_some()
+                    || (self.reaper.split() && (self.active.is_some() || !self.shells.is_empty()))
+                {
                     return Ok(Admission::Reply(LoginReply::Busy));
                 }
                 if !spec.valid() {
@@ -550,7 +623,7 @@ impl Sessions {
                 let Some(job) = &mut self.job else {
                     return Ok(Admission::Reply(LoginReply::Unavailable));
                 };
-                if self.active.is_some() && job.contact.elapsed() < QUIET {
+                if self.job_active.is_some() && job.contact.elapsed() < QUIET {
                     return Ok(Admission::Reply(LoginReply::Busy));
                 }
                 if !job.recover(name, offsets) {
@@ -559,7 +632,7 @@ impl Sessions {
             }
             _ => return Ok(Admission::Reply(LoginReply::Denied)),
         }
-        self.active = Some(Attachment {
+        self.job_active = Some(Attachment {
             scope: Scope { id, epoch: 0 },
             binding,
             key,
@@ -579,7 +652,7 @@ impl Sessions {
             return Ok(());
         };
         if job.abandoned() {
-            self.active = None;
+            self.job_active = None;
             self.job = None;
             self.retire_operation();
             return Ok(());
@@ -588,7 +661,7 @@ impl Sessions {
         // Only a confirmed grant can supply new input or dispatch argv.
         // The worker's absolute deadline still applies without a reader.
         let live = self
-            .active
+            .job_active
             .as_ref()
             .filter(|a| a.confirmed && a.validity.live());
         job.poll(live.map(|a| &a.validity));
@@ -612,7 +685,7 @@ impl Sessions {
     }
 
     fn discard(&mut self, index: usize) {
-        if self.job.is_none() && index + 1 == self.shells.len() {
+        if index + 1 == self.shells.len() {
             self.active = None;
         }
         self.shells.remove(index);
@@ -639,14 +712,18 @@ impl Sessions {
         {
             self.closed = None;
         }
+        if self
+            .job_closed
+            .as_ref()
+            .is_some_and(|r| now.duration_since(r.at) >= CLOSE_WINDOW)
+        {
+            self.job_closed = None;
+        }
         // Visit the attached shell last. Removing older entries shifts it
         // left but cannot change whether it has a viewer.
         let mut i = 0;
         while i < self.shells.len() {
-            let attached = self
-                .active
-                .as_ref()
-                .filter(|_| self.job.is_none() && i + 1 == self.shells.len());
+            let attached = self.active.as_ref().filter(|_| i + 1 == self.shells.len());
             let shell = &mut self.shells[i];
             match shell.finished(now, attached.map(|a| &a.validity)) {
                 Ok(false) => {
@@ -665,17 +742,44 @@ impl Sessions {
     }
 
     fn finish(&mut self, link: &mut ServerLink) -> Result<()> {
-        if let Some(active) = self.active.take() {
-            let accepted = if self.job.take().is_some() {
-                0
-            } else if let Some(shell) = self.shells.pop() {
-                shell.session.accepted()
-            } else {
-                return Ok(());
-            };
+        if let Some(active) = self.active.take()
+            && let Some(shell) = self.shells.pop()
+        {
             self.retire_operation();
-            self.ack_close(link, active, accepted)?;
+            self.ack_close(link, active, shell.session.accepted())?;
         }
+        Ok(())
+    }
+
+    fn finish_job(&mut self, link: &mut ServerLink) -> Result<()> {
+        if let Some(active) = self.job_active.take()
+            && self.job.take().is_some()
+        {
+            self.retire_operation();
+            self.ack_job_close(link, active, 0)?;
+        }
+        Ok(())
+    }
+
+    fn ack_job_close(
+        &mut self,
+        link: &mut ServerLink,
+        active: Attachment,
+        accepted: u64,
+    ) -> Result<()> {
+        if !active.validity.live() {
+            return Ok(());
+        }
+        self.job_closed = Some(CloseReceipt {
+            scope: active.scope,
+            binding: active.binding,
+            validity: active.validity,
+            accepted,
+            at: Instant::now(),
+        });
+        active
+            .binding
+            .send(link, Msg::Closed(active.scope, accepted))?;
         Ok(())
     }
 
@@ -715,6 +819,41 @@ impl Sessions {
         if let Msg::Observe(scope, message) = msg {
             return self.observe_receive(link, binding, scope, message);
         }
+        if let Msg::Tunnel(scope, message) = msg {
+            return self.tunnel_receive(link, binding, scope, message);
+        }
+        if let Msg::Pipe(scope, message) = msg {
+            let Some(active) = self
+                .job_active
+                .as_mut()
+                .filter(|a| a.scope == scope && a.binding == binding)
+            else {
+                let reply = self
+                    .job_closed
+                    .as_ref()
+                    .and_then(|r| r.ack(scope, binding, Instant::now()))
+                    .map_or(Msg::Unavailable(scope), |accepted| {
+                        Msg::Closed(scope, accepted)
+                    });
+                binding.send(link, reply)?;
+                return Ok(());
+            };
+            if let Some(job) = &mut self.job
+                && active.validity.live()
+            {
+                active.confirmed = true;
+                if self.jobs.is_some()
+                    && matches!(message, shellguard_protocol::pipe::Message::Cancel)
+                {
+                    if let Some(reader) = self.retire_job() {
+                        self.ack_job_close(link, reader, 0)?;
+                    }
+                } else if job.receive(message) {
+                    self.finish_job(link)?;
+                }
+            }
+            return Ok(());
+        }
         let scope = match msg {
             Msg::Detach(scope)
                 if self.detached.as_ref().is_some_and(|d| {
@@ -728,7 +867,6 @@ impl Sessions {
             | Msg::Resize(scope, ..)
             | Msg::Pull(scope, _)
             | Msg::SignalsAck(scope, _)
-            | Msg::Pipe(scope, _)
             | Msg::Close(scope)
             | Msg::Detach(scope) => scope,
             _ => return Ok(()),
@@ -753,31 +891,6 @@ impl Sessions {
             binding.send(link, reply)?;
             return Ok(());
         };
-
-        // A pipe and a PTY can coexist. Keep their record types separate
-        // so a pipe reader can never type into the last detached shell.
-        if let Msg::Pipe(_, message) = msg {
-            if let Some(job) = &mut self.job
-                && active.validity.live()
-            {
-                active.confirmed = true;
-                if self.jobs.is_some()
-                    && matches!(message, shellguard_protocol::pipe::Message::Cancel)
-                {
-                    // A local sink error or interrupt cancels this collection
-                    // attempt. Only a signed Stop can terminate the command.
-                    if let Some(reader) = self.retire() {
-                        self.ack_close(link, reader, 0)?;
-                    }
-                } else if job.receive(message) {
-                    self.finish(link)?;
-                }
-            }
-            return Ok(());
-        }
-        if self.job.is_some() {
-            return Ok(());
-        }
         let Some(shell) = self.shells.last_mut() else {
             return Ok(());
         };
@@ -891,6 +1004,8 @@ pub fn serve(
     let mut started = false;
     let decode = if sessions.jobs.is_some() {
         shellguard_protocol::parse_jobs
+    } else if sessions.forward_enabled() {
+        shellguard_protocol::parse_tunnel
     } else {
         parse
     };
@@ -906,6 +1021,7 @@ pub fn serve(
         }
         sessions.poll_job(&mut link)?;
         sessions.poll_observer(&mut link)?;
+        sessions.poll_tunnels(&mut link)?;
 
         // The verifier can propose a move. Only this thread can commit
         // it. A successful move can retire an outstanding Welcome.
@@ -919,7 +1035,10 @@ pub fn serve(
         // Once the last job closes, service final ACK retries for the
         // remaining receipt lifetime. Never commit another grant while draining.
         if sessions.draining(started) {
-            if sessions.closed.is_none() {
+            if sessions.closed.is_none()
+                && sessions.job_closed.is_none()
+                && sessions.tunnel_closed.is_empty()
+            {
                 return Ok(());
             }
         } else {
@@ -968,13 +1087,23 @@ pub fn serve(
                 _ => sessions.receive(&mut link, binding, msg)?,
             }
         }
-        thread::sleep(TURN);
+        let tunnel_fds = sessions.tunnel_fds();
+        let mut fds = Vec::with_capacity(1 + tunnel_fds.len());
+        fds.push(nix::poll::PollFd::new(
+            link.socket_fd(),
+            nix::poll::PollFlags::POLLIN,
+        ));
+        for fd in tunnel_fds {
+            fds.push(nix::poll::PollFd::new(fd, nix::poll::PollFlags::POLLIN));
+        }
+        let _ = nix::poll::poll(&mut fds, TURN.as_millis() as u16);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::thread;
 
     const INITIAL: Scope = Scope {
         id: [2; 16],
@@ -1007,8 +1136,13 @@ mod tests {
                 acked_signals: 0,
                 next_signals: Instant::now(),
             }),
+            job_active: None,
             detached: None,
             closed: None,
+            job_closed: None,
+            tunnels: Vec::new(),
+            tunnel_closed: Vec::new(),
+            forward_policy: ForwardPolicy::default(),
             reaper: Reaper::default(),
             resume_programs: ResumePrograms::default(),
             subject: None,
@@ -1106,24 +1240,16 @@ mod tests {
             })
         };
         let exec = SessionRequest::Exec(spec);
+        // Pipe message on a PTY scope cannot confirm or cancel the PTY.
         sessions.receive(&mut link, a, Msg::Pipe(INITIAL, Message::Cancel))?;
         assert_eq!(sessions.unconfirmed(), Some(INITIAL.id));
-        assert_eq!(
-            sessions.login(grant(owner, exec))?,
-            Admission::Reply(LoginReply::Busy)
-        );
-        sessions.retire();
+        // Ordinary mode allows a concurrent command alongside an attached PTY.
         let Admission::Welcome(id, 0) = sessions.login(grant(owner, exec))? else {
             panic!("missing pipe attachment");
         };
         let scope = Scope { id, epoch: 0 };
-        assert!(
-            sessions
-                .list(Instant::now())
-                .iter()
-                .flatten()
-                .all(|s| !s.attached)
-        );
+        assert_eq!(sessions.unconfirmed(), Some(INITIAL.id));
+        // Second Exec is still Busy.
         assert_eq!(
             sessions.login(grant(owner, exec))?,
             Admission::Reply(LoginReply::Busy)
@@ -1137,9 +1263,10 @@ mod tests {
             sessions.login(grant(owner, recover))?,
             Admission::Reply(LoginReply::Busy)
         );
+        // Cross-scope messages cannot affect the other attachment.
         sessions.receive(&mut link, a, Msg::Close(scope))?;
         sessions.receive(&mut link, b, Msg::Pipe(scope, Message::Cancel))?;
-        assert_eq!(sessions.unconfirmed(), Some(id));
+        assert!(sessions.is_unconfirmed(id));
         assert!(sessions.commit_handover(id, a, 0, b));
         sessions.receive(&mut link, a, Msg::Pipe(scope, Message::Cancel))?;
         sessions.receive(&mut link, b, Msg::Pipe(scope, Message::Cancel))?;
@@ -1147,11 +1274,11 @@ mod tests {
         sessions.receive(&mut link, b, Msg::Pipe(moved, Message::Finish([0, 0])))?;
         assert!(sessions.job.is_some());
         sessions.discard(1);
-        assert!(sessions.handover_state().is_some());
+        assert!(sessions.handover_states().iter().any(|s| s.id == id));
         for _ in 0..2 {
             sessions.receive(&mut link, b, Msg::Pipe(moved, Message::Cancel))?;
         }
-        assert!(sessions.active.is_none() && sessions.job.is_none());
+        assert!(sessions.job_active.is_none() && sessions.job.is_none());
         assert_eq!(sessions.shells.len(), 1);
         Ok(())
     }
@@ -1186,10 +1313,10 @@ mod tests {
         let old = Scope { id, epoch: 0 };
         sessions.receive(&mut link, a, Msg::Pipe(old, Message::Input(0, &argv)))?;
         sessions.poll_job(&mut link)?;
-        let previous = Arc::clone(&sessions.active.as_ref().unwrap().key);
-        sessions.active.as_mut().unwrap().validity = Validity(0..1);
+        let previous = Arc::clone(&sessions.job_active.as_ref().unwrap().key);
+        sessions.job_active.as_mut().unwrap().validity = Validity(0..1);
         assert!(!sessions.poll());
-        assert!(sessions.active.is_none());
+        assert!(sessions.job_active.is_none());
         assert!(sessions.job.is_some());
 
         let recover = SessionRequest::Recover(name, [Some(0), Some(0)]);
@@ -1201,18 +1328,20 @@ mod tests {
             panic!("missing recovery");
         };
         assert_ne!(new_id, id);
-        assert!(sessions.active.as_ref().unwrap().key.welcome_bytes() != previous.welcome_bytes());
+        assert!(
+            sessions.job_active.as_ref().unwrap().key.welcome_bytes() != previous.welcome_bytes()
+        );
         let new = Scope {
             id: new_id,
             epoch: 0,
         };
         for (binding, scope) in [(a, old), (b, old), (a, new)] {
             sessions.receive(&mut link, binding, Msg::Pipe(scope, Message::Cancel))?;
-            assert_eq!(sessions.unconfirmed(), Some(new_id));
+            assert!(sessions.is_unconfirmed(new_id));
             assert!(sessions.job.is_some());
         }
         sessions.receive(&mut link, b, Msg::Pipe(new, Message::Cancel))?;
-        assert!(sessions.active.is_none() && sessions.job.is_none());
+        assert!(sessions.job_active.is_none() && sessions.job.is_none());
         Ok(())
     }
 

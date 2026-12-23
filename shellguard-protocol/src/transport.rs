@@ -24,6 +24,7 @@ use core::{
 use std::{
     io::{self, ErrorKind},
     net::UdpSocket,
+    os::fd::{AsFd, BorrowedFd},
     time::Instant,
 };
 
@@ -384,7 +385,7 @@ impl Peer {
         let Some((filter, pending)) = self.driver.as_mut() else {
             return false;
         };
-        let Some(mut message) = crate::parse_jobs(bytes) else {
+        let Some(mut message) = crate::parse_all(bytes) else {
             return false;
         };
         // Loss injection needs only the public envelope of a Welcome.
@@ -837,6 +838,11 @@ impl Link {
             socket,
             clock,
         })
+    }
+
+    /// Borrow the underlying UDP socket descriptor for event-driven polling.
+    pub fn socket_fd(&self) -> BorrowedFd<'_> {
+        self.socket.as_fd()
     }
 
     /// Number of distinct pinned devices. Every [`Packet::peer_slot`] from

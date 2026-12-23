@@ -27,7 +27,9 @@ use shellguard_protocol::{
     Delivery, Hash, Id, LoginReply, Msg, SessionRequest,
     handover::HandoverKey,
     jobs::{OBSERVE_SLOT, Reply, Request},
-    proof, valid_size,
+    proof,
+    tunnel::{MAX_TUNNELS, TUNNEL_SLOT_BASE},
+    valid_size,
 };
 use zeroize::Zeroizing;
 
@@ -107,6 +109,7 @@ impl Login {
             SessionRequest::New(_)
             | SessionRequest::Resume(_)
             | SessionRequest::Jobs(Request::Attach(_)) => valid_size(size.0, size.1),
+            SessionRequest::Forward(req) => size == (0, 0) && req.valid(),
             _ => size == (0, 0),
         };
         ensure!(valid, "invalid login dimensions");
@@ -159,6 +162,8 @@ impl Login {
                 "status query timed out"
             } else if matches!(self.request, SessionRequest::Jobs(Request::Observe(..))) {
                 "observer login timed out"
+            } else if matches!(self.request, SessionRequest::Forward(_)) {
+                "port forward login timed out"
             } else if matches!(self.request, SessionRequest::Jobs(_)) {
                 "job login timed out, use lookup or inspect to check the outcome"
             } else {
@@ -182,6 +187,8 @@ impl Login {
             "WireGuard changed during status query"
         } else if matches!(self.request, SessionRequest::Jobs(Request::Observe(..))) {
             "WireGuard changed during observer login"
+        } else if matches!(self.request, SessionRequest::Forward(_)) {
+            "WireGuard changed during port forward login"
         } else if matches!(self.request, SessionRequest::Jobs(_)) {
             "WireGuard changed during job login, use lookup or inspect to check the outcome"
         } else if self.command() {
@@ -252,6 +259,7 @@ impl Login {
                             | SessionRequest::Resume(_)
                             | SessionRequest::Exec(_)
                             | SessionRequest::Recover(..)
+                            | SessionRequest::Forward(_)
                             | SessionRequest::Jobs(
                                 Request::Attach(_) | Request::Recover(..) | Request::Observe(..)
                             )
@@ -262,10 +270,16 @@ impl Login {
                 // channel and that its slot matches the requested I/O.
                 ensure!(current() == Some(received), self.changed());
                 let is_observe = matches!(self.request, SessionRequest::Jobs(Request::Observe(..)));
+                let is_forward = matches!(self.request, SessionRequest::Forward(_));
                 let valid_slot = if is_observe {
                     number == OBSERVE_SLOT
+                } else if is_forward {
+                    (TUNNEL_SLOT_BASE..TUNNEL_SLOT_BASE + MAX_TUNNELS as u8).contains(&number)
                 } else {
-                    self.command() == (number == 0) && number != OBSERVE_SLOT
+                    self.command() == (number == 0)
+                        && number != OBSERVE_SLOT
+                        && !(TUNNEL_SLOT_BASE..TUNNEL_SLOT_BASE + MAX_TUNNELS as u8)
+                            .contains(&number)
                 };
                 ensure!(valid_slot, "unexpected attachment type");
                 let key = HandoverKey::from_welcome(secret)?;

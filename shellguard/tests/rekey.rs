@@ -13,9 +13,18 @@ mod client;
 #[path = "../src/exec.rs"]
 mod exec;
 #[allow(dead_code, unused_imports)]
+#[path = "../src/forward.rs"]
+mod forward;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/mux.rs"]
+mod mux;
+#[allow(dead_code, unused_imports)]
 #[path = "../src/render.rs"]
 mod render;
 mod support;
+#[allow(dead_code, unused_imports)]
+#[path = "../src/transport.rs"]
+mod transport;
 
 use anyhow::{Context, Result, ensure};
 use nix::{
@@ -59,6 +68,7 @@ enum Run {
     PairedPeer,
     WelcomeBoundary,
     Pipes,
+    Tunnel,
 }
 
 #[derive(Default)]
@@ -414,12 +424,110 @@ fn pipes(target: Target) -> Result<()> {
     Ok(())
 }
 
+fn tunnel(target: Target, echo_port: u16) -> Result<()> {
+    use shellguard_protocol::tunnel::Message;
+    use std::net::{Shutdown as NetShutdown, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let local_port = TcpListener::bind(LOCAL)?.local_addr()?.port();
+    let dropped_once = Arc::new(AtomicBool::new(false));
+    let seen_post_rekey = Arc::new(AtomicBool::new(false));
+    let dropped_ref = Arc::clone(&dropped_once);
+    let post_ref = Arc::clone(&seen_post_rekey);
+
+    let mut link = connect(target)?;
+    link.test_filter(move |outbound, _, msg| {
+        if outbound && let Msg::Tunnel(scope, Message::Data { .. }) = msg {
+            if scope.epoch == 0 && !dropped_ref.swap(true, Ordering::SeqCst) {
+                return TestAction::DropAndRekey;
+            }
+            if scope.epoch > 0 {
+                post_ref.store(true, Ordering::SeqCst);
+            }
+        }
+        TestAction::Pass
+    });
+
+    let mut clink = transport::ClientLink::Direct(Box::new(link));
+    let shutdown = client::Shutdown::listen()?;
+    let identity = Identity::load(Path::new("subject"), Path::new("subject-cert.pub"))?;
+    let spec = forward::ForwardSpec::Local {
+        bind: SocketAddr::from(([127, 0, 0, 1], local_port)),
+        target: SocketAddr::from(([127, 0, 0, 1], echo_port)),
+    };
+    let mut tunnels = forward::TunnelSet::authenticate_all(
+        &mut clink,
+        &account()?,
+        &identity,
+        &[spec],
+        Some(&shutdown),
+    )?;
+    drop(identity);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let worker = thread::spawn(move || -> Result<()> {
+        let mut s = TcpStream::connect(("127.0.0.1", local_port))?;
+        s.set_read_timeout(Some(Duration::from_secs(10)))?;
+        s.write_all(b"before-rekey-")?;
+        s.flush()?;
+        s.write_all(b"after-rekey!")?;
+        s.shutdown(NetShutdown::Write)?;
+        let mut got = Vec::new();
+        s.read_to_end(&mut got)?;
+        ensure!(
+            got == b"before-rekey-after-rekey!",
+            "tunnel echo mismatch: {}",
+            String::from_utf8_lossy(&got)
+        );
+        let _ = done_tx.send(());
+        Ok(())
+    });
+
+    let start = Instant::now();
+    loop {
+        if done_rx.try_recv().is_ok() {
+            break;
+        }
+        ensure!(
+            start.elapsed() < Duration::from_secs(15),
+            "tunnel rekey test timed out (dropped={}, post_rekey={})",
+            dropped_once.load(Ordering::SeqCst),
+            seen_post_rekey.load(Ordering::SeqCst),
+        );
+        clink.tick()?;
+        for _ in 0..64 {
+            let Some((received, pkt)) = clink.recv()? else {
+                break;
+            };
+            let current = clink.sending_binding();
+            tunnels.handle_packet(&mut clink, received, current, &pkt)?;
+        }
+        tunnels.step(&mut clink, &shutdown)?;
+        clink.wait(client::TURN)?;
+    }
+
+    tunnels.close_all(&mut clink);
+    worker
+        .join()
+        .map_err(|_| anyhow::anyhow!("tunnel worker panicked"))??;
+    ensure!(
+        dropped_once.load(Ordering::SeqCst),
+        "never dropped tunnel data"
+    );
+    ensure!(
+        seen_post_rekey.load(Ordering::SeqCst),
+        "never observed post-rekey tunnel data (epoch > 0)"
+    );
+    Ok(())
+}
+
 fn interactive(target: Target, run: Run) -> Result<()> {
     let case = match run {
         Run::Recovery(case) => case,
         Run::PairedPeer => Case::LostProofBeforeC,
         Run::WelcomeBoundary => return welcome_boundary(target),
         Run::Pipes => return pipes(target),
+        Run::Tunnel => unreachable!("handled in main"),
     };
     let probe = run == Run::PairedPeer;
     if probe {
@@ -482,13 +590,20 @@ fn exercise(case: Run, flags: &[&str]) -> Result<()> {
         Builder::new_with_random_nonce(&mut rng, subject.public_key(), now - 60, now + 300)?;
     cert.valid_principal(account()?)?
         .extension("permit-pty", "")?;
+    if case == Run::Tunnel {
+        cert.extension("permit-port-forwarding", "")?;
+    }
     cert.sign(&ca)?
         .write_file(&client.join("subject-cert.pub"))?;
 
     let log = server.join("listener.log");
+    let mut daemon_cmd = Command::new(support::server());
+    daemon_cmd.args(flags);
+    if case == Run::Tunnel {
+        daemon_cmd.arg("--allow-loopback-forward");
+    }
     let mut daemon = Process(Box::new(
-        Command::new(support::server())
-            .args(flags)
+        daemon_cmd
             .args(["--config-dir", ".", "--listen", LOCAL])
             .env_clear()
             .env("SHELL", "/bin/sh")
@@ -514,6 +629,50 @@ fn exercise(case: Run, flags: &[&str]) -> Result<()> {
         );
         thread::sleep(Duration::from_millis(5));
     };
+
+    if case == Run::Tunnel {
+        use std::net::TcpListener;
+        let listener = TcpListener::bind(LOCAL)?;
+        let echo_port = listener.local_addr()?.port();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match s.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if s.write_all(&buf[..n]).is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let output = Command::new(env::current_exe()?)
+            .args(["--client", &addr, "Tunnel", &echo_port.to_string()])
+            .args(flags)
+            .env_clear()
+            .env("HOME", &client)
+            .current_dir(&client)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "tunnel rekey client failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        while Instant::now() < deadline {
+            if let Some(status) = daemon.0.try_wait()? {
+                ensure!(status.success(), "daemon exited with {status}");
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        anyhow::bail!("daemon did not exit after Tunnel");
+    }
 
     if case == Run::Pipes {
         let bytes: Vec<u8> = (0..=255).cycle().take(256 * 1024 + 1).collect();
@@ -624,6 +783,7 @@ fn exercise(case: Run, flags: &[&str]) -> Result<()> {
 fn main() -> Result<()> {
     let cases = [
         Run::Pipes,
+        Run::Tunnel,
         Run::Recovery(Case::RetryOnB),
         Run::Recovery(Case::LostProofBeforeC),
         Run::Recovery(Case::LostAckBeforeC),
@@ -638,12 +798,20 @@ fn main() -> Result<()> {
             .into_iter()
             .find(|c| format!("{c:?}") == name)
             .context("unknown case")?;
+        let echo_port = if case == Run::Tunnel {
+            Some(args.next().context("missing echo port")?.parse::<u16>()?)
+        } else {
+            None
+        };
         let protocol = match args.next().as_deref() {
             None => HandshakeProtocol::WireGuard,
             #[cfg(feature = "ml-kem")]
             Some("--ml-kem") => HandshakeProtocol::TailscaleHybrid,
             _ => anyhow::bail!("unknown client handshake"),
         };
+        if let Some(port) = echo_port {
+            return tunnel(Target { addr, protocol }, port);
+        }
         return interactive(Target { addr, protocol }, case);
     }
     if Uid::effective().is_root() {

@@ -132,22 +132,23 @@ pub enum Action<B> {
     Verify(Proof<B>),
 }
 
-/// One outstanding challenge, one in-flight proof, and up to two recent
-/// committed moves (one per concurrent attachment). A newer offer can arrive
-/// during verification.
+const MAX_HANDOVERS: usize = 8;
+
+/// Bounded outstanding challenges, one in-flight proof, and recent
+/// committed moves for concurrent attachments sharing a peer.
 pub struct Handover<B> {
-    pending: Option<Offer<B>>,
+    pending: [Option<Offer<B>>; MAX_HANDOVERS],
     verifying: Option<Offer<B>>,
-    last: [Option<(Duration, Commit<B>)>; 2],
+    last: [Option<(Duration, Commit<B>)>; MAX_HANDOVERS],
     next_check: Duration,
 }
 
 impl<B> Default for Handover<B> {
     fn default() -> Self {
         Self {
-            pending: None,
+            pending: [const { None }; MAX_HANDOVERS],
             verifying: None,
-            last: [None, None],
+            last: core::array::from_fn(|_| None),
             next_check: Duration::ZERO,
         }
     }
@@ -156,12 +157,13 @@ impl<B> Default for Handover<B> {
 impl<B: Copy + Eq> Handover<B> {
     /// Retire timed-out offers and receipts even on an idle transport.
     pub fn expire(&mut self, now: Duration) {
-        if self
-            .pending
-            .as_ref()
-            .is_some_and(|p| now.saturating_sub(p.issued) >= WINDOW)
-        {
-            self.pending = None;
+        for slot in &mut self.pending {
+            if slot
+                .as_ref()
+                .is_some_and(|p| now.saturating_sub(p.issued) >= WINDOW)
+            {
+                *slot = None;
+            }
         }
         for slot in &mut self.last {
             if slot
@@ -187,14 +189,25 @@ impl<B: Copy + Eq> Handover<B> {
         random: impl FnOnce() -> Result<Hash>,
     ) -> Result<Msg<'static>> {
         self.expire(now);
-        if let Some(p) = &self.pending
-            && p.attempt == attempt
-            && p.target == target
+        if let Some(p) = self
+            .pending
+            .iter()
+            .flatten()
+            .find(|p| p.attempt == attempt && p.target == target)
         {
             return Ok(Msg::MoveChallenge(attempt, p.nonce));
         }
         let nonce = random()?;
-        self.pending = Some(Offer {
+        let slot = if let Some(pos) = self.pending.iter().position(Option::is_none) {
+            pos
+        } else {
+            self.pending
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, p)| p.as_ref().map_or(Duration::ZERO, |o| o.issued))
+                .map_or(0, |(i, _)| i)
+        };
+        self.pending[slot] = Some(Offer {
             attempt,
             target,
             nonce,
@@ -267,13 +280,12 @@ impl<B: Copy + Eq> Handover<B> {
 
         // On a new target the challenge must still be open. Only one
         // verifier can own a candidate, with at least 100 ms between starts.
-        let p = self.pending.as_ref()?;
-        if p.attempt != attempt
-            || p.target != target
-            || !available
-            || self.verifying.is_some()
-            || now < self.next_check
-        {
+        let p = self
+            .pending
+            .iter()
+            .flatten()
+            .find(|p| p.attempt == attempt && p.target == target)?;
+        if !available || self.verifying.is_some() || now < self.next_check {
             return None;
         }
 
@@ -306,8 +318,10 @@ impl<B: Copy + Eq> Handover<B> {
     /// An unrepresentable successor epoch yields `None`. Reject overflow
     /// before installing a successor in the host.
     pub fn confirm(&mut self, now: Duration, commit: Commit<B>) -> Option<Msg<'static>> {
-        if self.pending.as_ref().is_some_and(|p| p.matches(&commit)) {
-            self.pending = None;
+        for p in &mut self.pending {
+            if p.as_ref().is_some_and(|o| o.matches(&commit)) {
+                *p = None;
+            }
         }
         let slot = if let Some(pos) = self
             .last
@@ -317,12 +331,12 @@ impl<B: Copy + Eq> Handover<B> {
             pos
         } else if let Some(pos) = self.last.iter().position(Option::is_none) {
             pos
-        } else if self.last[0].as_ref().map(|(at, _)| *at)
-            <= self.last[1].as_ref().map(|(at, _)| *at)
-        {
-            0
         } else {
-            1
+            self.last
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.as_ref().map_or(Duration::ZERO, |(at, _)| *at))
+                .map_or(0, |(i, _)| i)
         };
         let (_, receipt) = self.last[slot].insert((now, commit));
         receipt.acknowledgement()
@@ -447,6 +461,60 @@ mod tests {
         let verified = proof.verify(&key, |b| [b; 32])?;
         assert!(moves.finish(WINDOW, Some(verified)).is_none());
         assert!(moves.proof(WINDOW, 2, part(&bytes), ORIGINAL).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn four_concurrent_attachments_keep_independent_handover_receipts() -> Result<()> {
+        let mut moves = Handover::default();
+        let key = HandoverKey::from_welcome(&[1; 32])?;
+        let mut saved = Vec::new();
+        for i in 0u8..4 {
+            let id = [10 + i; 16];
+            let attempt = [20 + i; 16];
+            let nonce = [30 + i; 32];
+            let now = START + Duration::from_millis(u64::from(i) * 200);
+            moves.challenge(now, attempt, 2, || Ok(nonce))?;
+            let proof = Claim {
+                id,
+                from: Point {
+                    binding: [1; 32],
+                    epoch: 0,
+                },
+                alternate: None,
+            }
+            .sign(&key, attempt, nonce, [2; 32])?;
+            let active = Active {
+                id,
+                binding: 1,
+                epoch: 0,
+            };
+            let Some(Action::Verify(p)) =
+                moves.proof(now, 2, Msg::MovePart(attempt, 89, 0, &proof), active)
+            else {
+                panic!("expected verify for {i}");
+            };
+            let verified = p.verify(&key, |b| [b; 32])?;
+            let commit = moves.finish(now, Some(verified)).unwrap();
+            assert!(matches!(
+                moves.confirm(now, commit),
+                Some(Msg::Moved(a, n, 1)) if a == attempt && n == nonce
+            ));
+            saved.push((id, attempt, nonce, proof));
+        }
+        // All four ACK retries still recover independently.
+        let now = START + Duration::from_secs(1);
+        for (id, attempt, nonce, proof) in saved {
+            let moved = Active {
+                id,
+                binding: 2,
+                epoch: 1,
+            };
+            assert!(matches!(
+                moves.proof(now, 2, Msg::MovePart(attempt, 89, 0, &proof), moved),
+                Some(Action::Retry(Msg::Moved(a, n, 1))) if a == attempt && n == nonce
+            ));
+        }
         Ok(())
     }
 }

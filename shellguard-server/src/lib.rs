@@ -13,6 +13,7 @@ pub mod login;
 pub mod pipe;
 #[cfg(feature = "terminal")]
 pub mod session;
+pub mod tunnel;
 
 /// Minimum time between verification starts across peers, independently
 /// for login signatures and handover proofs.

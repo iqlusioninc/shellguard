@@ -78,6 +78,10 @@ pub const MAX_SECONDS: u32 = 24 * 60 * 60;
 /// multiple rounds of acknowledgments.
 pub const WINDOW: usize = 32;
 const RETRY: Duration = Duration::from_millis(150);
+const MIN_RTO: Duration = Duration::from_millis(30);
+const MAX_RTO: Duration = Duration::from_millis(1000);
+const MIN_CWND: usize = 4;
+const INITIAL_CWND: usize = 12;
 
 /// Commit to a program and its argument boundaries in a signed login.
 ///
@@ -267,20 +271,43 @@ pub enum Message<'a> {
 struct Frame {
     offset: u64,
     bytes: Zeroizing<Vec<u8>>,
+    first_sent: Option<Duration>,
     sent: Option<Duration>,
+    retransmitted: bool,
 }
 
 /// Retain one stream's unacknowledged bytes. Three exclusive positions
 /// describe its progress, with `base <= sent <= end`. The receiver can
 /// release bytes in `[base, sent)`. The bytes in `[sent, end)` are queued
 /// for their first send. See the [gap example](crate::pipe#repair-a-gap).
-#[derive(Default)]
 pub struct Sender {
     #[cfg(feature = "std")]
     origin: Option<Instant>,
     queue: VecDeque<Frame>,
     end: u64,
     sent: u64,
+    srtt: Option<Duration>,
+    rttvar: Duration,
+    rto: Duration,
+    cwnd: usize,
+    acked_since_grow: usize,
+}
+
+impl Default for Sender {
+    fn default() -> Self {
+        Self {
+            #[cfg(feature = "std")]
+            origin: None,
+            queue: VecDeque::new(),
+            end: 0,
+            sent: 0,
+            srtt: None,
+            rttvar: Duration::from_millis(75),
+            rto: RETRY,
+            cwnd: INITIAL_CWND,
+            acked_since_grow: 0,
+        }
+    }
 }
 
 impl Sender {
@@ -314,7 +341,9 @@ impl Sender {
         self.queue.push_back(Frame {
             offset: self.end,
             bytes: Zeroizing::new(bytes.to_vec()),
+            first_sent: None,
             sent: None,
+            retransmitted: false,
         });
         self.end += bytes.len() as u64;
     }
@@ -325,9 +354,25 @@ impl Sender {
         (self.base()..=self.sent).contains(&offset)
     }
 
+    /// Current adaptive retransmission timeout (`30ms..=1000ms`).
+    pub fn rto(&self) -> Duration {
+        self.rto
+    }
+
+    /// Current adaptive congestion window in frames (`4..=WINDOW`).
+    pub fn cwnd(&self) -> usize {
+        self.cwnd
+    }
+
     /// Recovery may supply a durable file length in the middle of a frame.
     /// Discard only the prefix the receiver explicitly confirmed.
     pub fn acknowledge(&mut self, offset: u64) {
+        self.acknowledge_at(offset, None);
+    }
+
+    /// Like [`Self::acknowledge`], updating the RTT estimator with Karn's
+    /// rule when a non-retransmitted frame is completed.
+    pub fn acknowledge_at(&mut self, offset: u64, now: Option<Duration>) {
         if !self.can_resume(offset) {
             return;
         }
@@ -336,6 +381,8 @@ impl Sender {
         // frame, n = offset - f.offset bytes are covered. Pop whole
         // frames until n falls short of a frame length, then retain
         // that frame's suffix beginning at the acknowledged offset.
+        let mut newly_acked = 0usize;
+        let mut rtt_sample = None;
         while let Some(f) = self.queue.front_mut() {
             let n = offset - f.offset;
             if n < f.bytes.len() as u64 {
@@ -345,8 +392,41 @@ impl Sender {
                 }
                 break;
             }
-            self.queue.pop_front();
+            let done = self.queue.pop_front().unwrap();
+            newly_acked += 1;
+            if let Some(now) = now
+                && !done.retransmitted
+                && let Some(first) = done.first_sent
+            {
+                rtt_sample = Some(now.saturating_sub(first));
+            }
         }
+        if let Some(sample) = rtt_sample {
+            self.sample_rtt(sample);
+        }
+        if newly_acked > 0 {
+            self.acked_since_grow += newly_acked;
+            if self.cwnd < WINDOW && self.acked_since_grow >= self.cwnd {
+                self.acked_since_grow = 0;
+                self.cwnd = (self.cwnd + 1).min(WINDOW);
+            }
+        }
+    }
+
+    fn sample_rtt(&mut self, sample: Duration) {
+        let sample = sample.max(Duration::from_millis(1));
+        match self.srtt {
+            None => {
+                self.srtt = Some(sample);
+                self.rttvar = sample / 2;
+            }
+            Some(srtt) => {
+                let err = srtt.abs_diff(sample);
+                self.rttvar = self.rttvar.mul_f32(0.75) + err.mul_f32(0.25);
+                self.srtt = Some(srtt.mul_f32(0.875) + sample.mul_f32(0.125));
+            }
+        }
+        self.rto = (self.srtt.unwrap_or(RETRY) + self.rttvar * 4).clamp(MIN_RTO, MAX_RTO);
     }
 
     /// Make all retained frames immediately eligible after a move or
@@ -380,11 +460,14 @@ impl Sender {
         now: Duration,
         mut send: impl FnMut(u64, &[u8]) -> Result<bool>,
     ) -> Result<()> {
+        let rto = self.rto;
+        let limit = self.cwnd;
+        let mut timed_out = false;
         for frame in self
             .queue
             .iter_mut()
-            .filter(|f| f.sent.is_none_or(|at| now.saturating_sub(at) >= RETRY))
-            .take(12)
+            .filter(|f| f.sent.is_none_or(|at| now.saturating_sub(at) >= rto))
+            .take(limit)
         {
             if !send(frame.offset, &frame.bytes)? {
                 break;
@@ -392,8 +475,18 @@ impl Sender {
 
             // Retransmission may revisit an earlier frame. Keep the
             // highest end ever sent so a later cumulative ACK stays valid.
+            if frame.first_sent.is_none() {
+                frame.first_sent = Some(now);
+            } else {
+                frame.retransmitted = true;
+                timed_out = true;
+            }
             frame.sent = Some(now);
             self.sent = self.sent.max(frame.offset + frame.bytes.len() as u64);
+        }
+        if timed_out {
+            self.cwnd = (self.cwnd / 2).max(MIN_CWND);
+            self.acked_since_grow = 0;
         }
         Ok(())
     }
@@ -587,5 +680,30 @@ mod tests {
             rx.advance();
         }
         assert_eq!(rx.offset(), (WINDOW * MAX_INPUT) as u64);
+    }
+
+    #[test]
+    fn adaptive_rtt_and_aimd_backoff() -> Result<()> {
+        let mut tx = Sender::default();
+        assert_eq!(tx.rto(), RETRY);
+        assert_eq!(tx.cwnd(), INITIAL_CWND);
+        for _ in 0..12 {
+            tx.push(b"data");
+        }
+        tx.pump_at(Duration::ZERO, |_, _| Ok(true))?;
+        // Fast ACK lowers RTO below the 150ms default and grows cwnd.
+        tx.acknowledge_at(48, Some(Duration::from_millis(10)));
+        assert!(tx.rto() < RETRY, "expected RTO < 150ms, got {:?}", tx.rto());
+        assert!(tx.cwnd() > INITIAL_CWND);
+        // Timeout retransmission halves cwnd and leaves Karn's RTT unchanged.
+        tx.push(b"slow");
+        let rto_before = tx.rto();
+        let cwnd_before = tx.cwnd();
+        tx.pump_at(Duration::from_millis(20), |_, _| Ok(true))?;
+        tx.pump_at(Duration::from_millis(20) + rto_before, |_, _| Ok(true))?;
+        assert!(tx.cwnd() < cwnd_before);
+        tx.acknowledge_at(52, Some(Duration::from_millis(500)));
+        assert_eq!(tx.rto(), rto_before, "Karn's rule must ignore retx sample");
+        Ok(())
     }
 }

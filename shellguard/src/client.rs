@@ -36,14 +36,15 @@ use nix::{
 };
 use zeroize::Zeroizing;
 
+use crate::transport::ClientLink;
 pub(crate) use shellguard_client::{RETRY, login::Admission};
 use shellguard_client::{
     login::{LOGIN_TIMEOUT, Login},
     terminal::{Action, Detach, Event, Record, Terminal},
 };
 use shellguard_protocol::{
-    Delivery, HandshakeProtocol, Link, LoginReply, MAX_COLS, MAX_INPUT, MAX_ROWS, Msg,
-    SessionRequest, auth::Identity, keys::random, parse, parse_jobs,
+    Delivery, HandshakeProtocol, LoginReply, MAX_COLS, MAX_INPUT, MAX_ROWS, Msg, SessionRequest,
+    auth::Identity, keys::random, parse, parse_all, parse_jobs,
 };
 
 #[path = "client/continuity.rs"]
@@ -56,7 +57,12 @@ pub(crate) const TURN: Duration = Duration::from_millis(3);
 /// Test device pairing and reachability without loading a user identity.
 /// Match a fresh random echo so a late reply to another probe cannot
 /// complete this one. A successful ping still leaves user login untested.
-pub fn ping(mut link: Link, addr: SocketAddr, protocol: HandshakeProtocol) -> Result<()> {
+pub fn ping(
+    link: impl Into<ClientLink>,
+    addr: SocketAddr,
+    protocol: HandshakeProtocol,
+) -> Result<()> {
+    let mut link = link.into();
     let id = random()?;
     let start = Instant::now();
     // A successful send requires a completed handshake. Until then the
@@ -65,7 +71,7 @@ pub fn ping(mut link: Link, addr: SocketAddr, protocol: HandshakeProtocol) -> Re
     while start.elapsed() < LOGIN_TIMEOUT {
         link.tick()?;
         if next.is_none_or(|deadline| Instant::now() >= deadline)
-            && Msg::Ping(id).send(&mut link)?.is_some()
+            && link.send(&Msg::Ping(id))?.is_some()
         {
             next = Some(Instant::now() + RETRY);
         }
@@ -78,7 +84,7 @@ pub fn ping(mut link: Link, addr: SocketAddr, protocol: HandshakeProtocol) -> Re
             );
             return Ok(());
         }
-        thread::sleep(TURN);
+        link.wait(TURN)?;
     }
     Err(ping_timeout(addr, protocol, next.is_some()))
 }
@@ -125,19 +131,19 @@ fn print_sessions(sessions: shellguard_protocol::SessionList) {
 /// lose the reply after the server acts. Let [`Login`] retry the same
 /// exchange instead of issuing another launch on timeout.
 pub(crate) fn authenticate(
-    link: &mut Link,
+    link: &mut ClientLink,
     user: &str,
     identity: &Identity,
     size: (u16, u16),
     request: SessionRequest,
     shutdown: Option<&Shutdown>,
 ) -> Result<Admission> {
-    // Only an explicit jobs request can expect the experimental envelopes.
-    // Both modes still use the ordinary challenge and proof packets.
-    let decode = if matches!(request, SessionRequest::Jobs(_)) {
-        parse_jobs
-    } else {
-        parse
+    // Only an explicit jobs or forward request accepts those envelopes.
+    // All modes still use the ordinary challenge and proof packets.
+    let decode = match request {
+        SessionRequest::Jobs(_) => parse_jobs,
+        SessionRequest::Forward(_) => parse_all,
+        _ => parse,
     };
 
     let mut login = Login::new(random()?, size, request, Duration::ZERO)?;
@@ -173,10 +179,10 @@ pub(crate) fn authenticate(
         // A hello can go over the first available handshake. Every proof
         // fragment, including a retry, must use the channel we signed for.
         login.transmit(start.elapsed(), |binding, message| match binding {
-            Some(binding) => message.send_on(link, binding),
-            None => Ok(message.send(link)?.map_or(Delivery::Retry, Delivery::Sent)),
+            Some(binding) => link.send_on(&message, binding),
+            None => Ok(link.send(&message)?.map_or(Delivery::Retry, Delivery::Sent)),
         })?;
-        thread::sleep(TURN);
+        link.wait(TURN)?;
     }
 }
 
@@ -301,19 +307,19 @@ fn keyboard() -> Result<Option<Record>> {
 /// Wait for a matching receipt on the current attachment. A lost reply
 /// may mean the server already retired it. On uncertainty, check
 /// `sg sessions HOST` before trying to resume.
-fn detach(link: &mut Link, mut detach: Detach, shutdown: &Shutdown) -> Result<()> {
+fn detach(link: &mut ClientLink, mut detach: Detach, shutdown: &Shutdown) -> Result<()> {
     let start = Instant::now();
     loop {
         shutdown.check()?;
         link.tick()?;
-        detach.transmit(start.elapsed(), |binding, msg| msg.send_on(link, binding))?;
+        detach.transmit(start.elapsed(), |binding, msg| link.send_on(&msg, binding))?;
         if let Some((received, bytes)) = link.recv()?
             && let Some(msg) = parse(&bytes)
             && detach.accept(received, msg)?
         {
             return Ok(());
         }
-        thread::sleep(TURN);
+        link.wait(TURN)?;
     }
 }
 
@@ -323,11 +329,24 @@ fn detach(link: &mut Link, mut detach: Detach, shutdown: &Shutdown) -> Result<()
 /// screen and taking over the keyboard require both a local terminal
 /// and a confirmed attachment.
 pub fn login(
-    mut link: Link,
+    link: impl Into<ClientLink>,
     user: &str,
     identity: Identity,
     request: SessionRequest,
 ) -> Result<()> {
+    login_with_forwards(link, user, identity, request, Vec::new())
+}
+
+/// Like [`login`], also opening one or more port-forwarding tunnels on the
+/// same link and keeping them alive alongside the interactive shell.
+pub(crate) fn login_with_forwards(
+    link: impl Into<ClientLink>,
+    user: &str,
+    identity: Identity,
+    request: SessionRequest,
+    forwards: Vec<crate::forward::ForwardSpec>,
+) -> Result<()> {
+    let mut link = link.into();
     let interactive = request != SessionRequest::List;
     let input = io::stdin();
     let mut dimensions = if interactive {
@@ -344,6 +363,19 @@ pub fn login(
     // terminal guard before restoring the previous signal mask.
     let shutdown = interactive.then(Shutdown::listen).transpose()?;
     let tty = interactive.then(|| Tty::enter(input.as_fd())).transpose()?;
+
+    // Authenticate any requested port forwards before dropping the identity.
+    let mut tunnels = if forwards.is_empty() {
+        None
+    } else {
+        Some(crate::forward::TunnelSet::authenticate_all(
+            &mut link,
+            user,
+            &identity,
+            &forwards,
+            shutdown.as_ref(),
+        )?)
+    };
 
     // Drop the user identity when authentication returns. Only this fresh
     // attachment key can authorize future transport changes.
@@ -415,9 +447,13 @@ pub fn login(
     let start = Instant::now();
     let mut shell = Terminal::new(session, binding, Duration::ZERO);
     let mut check_size = Duration::ZERO;
-    loop {
-        shutdown.check()?;
-        link.tick()?;
+    let run_result: Result<()> = loop {
+        if let Err(e) = shutdown.check() {
+            break Err(e);
+        }
+        if let Err(e) = link.tick() {
+            break Err(e);
+        }
         let now = start.elapsed();
 
         // Drain a burst of screen chunks, leaving time for the keyboard
@@ -426,6 +462,12 @@ pub fn login(
             let Some((received, packet)) = link.recv()? else {
                 break;
             };
+            let current = link.sending_binding();
+            if let Some(ref mut set) = tunnels
+                && set.handle_packet(&mut link, received, current, &packet)?
+            {
+                continue;
+            }
             let Some(message) = parse(&packet) else {
                 continue;
             };
@@ -441,9 +483,18 @@ pub fn login(
                     out.flush()?;
                 }
                 Event::Signals(_) => {}
-                Event::Closed => return Ok(()),
+                Event::Closed => {
+                    if let Some(ref mut set) = tunnels {
+                        set.close_all(&mut link);
+                    }
+                    return Ok(());
+                }
                 Event::None => {}
             }
+        }
+
+        if let Some(ref mut set) = tunnels {
+            let _ = set.step(&mut link, shutdown);
         }
 
         // Without a usable handshake, wait or probe. With a different
@@ -452,12 +503,12 @@ pub fn login(
         let local = link.sending_binding();
         match shell.poll(start.elapsed(), local)? {
             Action::Wait => {
-                thread::sleep(TURN);
+                link.wait(TURN)?;
                 continue;
             }
             Action::Probe(binding) => {
-                Msg::Ping(random()?).send_on(&mut link, binding)?;
-                thread::sleep(TURN);
+                link.send_on(&Msg::Ping(random()?), binding)?;
+                link.wait(TURN)?;
                 continue;
             }
             Action::Handover { from, target } => {
@@ -492,6 +543,9 @@ pub fn login(
         {
             if matches!(&record, Record::Keys(keys) if keys.as_slice() == [0x1d]) {
                 detach(&mut link, shell.detach(Duration::ZERO)?, shutdown)?;
+                if let Some(ref mut set) = tunnels {
+                    set.close_all(&mut link);
+                }
                 drop(out);
                 drop(alternate);
                 drop(tty);
@@ -503,11 +557,13 @@ pub fn login(
 
         // Input and display run on separate timers. Keep pulling images
         // during a lost input ACK and retry input even on a quiet screen.
-        shell.transmit(start.elapsed(), |binding, msg| {
-            msg.send_on(&mut link, binding)
-        })?;
-        thread::sleep(TURN);
+        shell.transmit(start.elapsed(), |binding, msg| link.send_on(&msg, binding))?;
+        link.wait(TURN)?;
+    };
+    if let Some(ref mut set) = tunnels {
+        set.close_all(&mut link);
     }
+    run_result
 }
 
 #[cfg(test)]

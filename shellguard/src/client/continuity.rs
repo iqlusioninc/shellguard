@@ -17,24 +17,22 @@
 //! output again at explicit byte offsets.
 
 use super::{Shutdown, TURN};
+use crate::transport::ClientLink;
 use anyhow::Result;
 use shellguard_client::continuity::Handover;
 use shellguard_protocol::{
-    Hash, Id, Link,
+    Hash, Id,
     handover::{HandoverKey, Point},
     keys::random,
     parse,
 };
-use std::{
-    thread,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 /// Drive one transfer, including any change of target, against one clock.
 /// The key came from this attachment's welcome. No user signature or
 /// terminal input is needed while this loop owns the link.
 pub(crate) fn handover(
-    link: &mut Link,
+    link: &mut ClientLink,
     id: Id,
     from: Point,
     target: Hash,
@@ -61,10 +59,10 @@ pub(crate) fn handover(
             link.sending_binding(),
             incoming,
             random,
-            |binding, msg| msg.send_on(link, binding),
+            |binding, msg| link.send_on(&msg, binding),
         )? {
             return Ok(confirmed);
         }
-        thread::sleep(TURN);
+        link.wait(TURN)?;
     }
 }

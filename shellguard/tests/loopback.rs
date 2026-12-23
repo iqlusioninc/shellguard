@@ -4,6 +4,10 @@
 
 #[path = "loopback/commands.rs"]
 mod commands;
+#[path = "loopback/cp.rs"]
+mod cp;
+#[path = "loopback/forward.rs"]
+mod forward;
 #[path = "support/interactive.rs"]
 mod interactive;
 #[path = "loopback/multi_peer.rs"]

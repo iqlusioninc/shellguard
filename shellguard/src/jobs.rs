@@ -32,7 +32,7 @@ use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use shellguard_client::jobs::Upload;
 use shellguard_protocol::{
-    Hash, Id, Link, LoginReply, SessionName, SessionRequest,
+    Hash, Id, LoginReply, SessionName, SessionRequest,
     auth::Identity,
     jobs::{JobRef, OperationId, Reply, Request, State, Summary, Termination, parse_id},
     keys, parse_jobs, pipe,
@@ -142,7 +142,7 @@ struct Submission {
 /// The link and signing identity can serve several control requests in one
 /// invocation. Each request still needs its own challenge and signature.
 struct Control {
-    link: Link,
+    link: crate::transport::ClientLink,
     user: String,
     identity: Identity,
 }
@@ -190,7 +190,7 @@ impl Jobs {
             action => action,
         };
 
-        let (link, user, identity) = self.destination.open(dir)?;
+        let (link, user, identity) = self.destination.open_client(dir)?;
         let mut control = Control {
             link,
             user,
@@ -391,7 +391,7 @@ impl Control {
         loop {
             link.tick()?;
             upload.transmit(start.elapsed(), |binding, message| {
-                message.send_on(link, binding)
+                link.send_on(&message, binding)
             })?;
             if let Some((received, packet)) = link.recv()?
                 && let Some(msg) = parse_jobs(&packet)

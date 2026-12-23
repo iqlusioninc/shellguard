@@ -1424,3 +1424,55 @@ code, or owner recovery state. Observer acknowledgments advance only the
 observer's own cursor and never release the primary consumer's buffer or
 apply backpressure to the child process. Cached `ObserveGap` replies
 recheck the window, live grant, and revocation before sending or retry.
+
+## Experimental port forwarding (`SGT`)
+
+Multiplexed TCP port forwarding uses its own envelope marker `53 47 54`
+(`SGT`, `BE32(84)` in the signed login transcript). Ordinary V0.1
+endpoints and `--jobs` listeners ignore `SGT` datagrams.
+
+* `SessionRequest::Forward(req)` (tag `6`) commits to `ForwardKind::Local { target }`
+  (`-L`) or `ForwardKind::Remote { bind }` (`-R`) and `max_streams` (`1..=32`).
+  `Hello` carries `(0, 0)` terminal dimensions.
+* `Msg::Tunnel(scope, message)` (tag `30`) carries multiplexed bidirectional
+  stream messages (`Open`, `OpenOk`, `OpenErr`, `Data` up to 928 bytes,
+  `Window` with cumulative ACK and additive credit, `Fin`, `Reset`, `Ping`,
+  `Close`). Each stream has its own byte offsets, receive window (default
+  128 KiB), and flow-control credit so a stalled connection cannot
+  head-of-line-block sibling streams.
+* Welcome slots `128..=131` (`TUNNEL_SLOT_BASE..TUNNEL_SLOT_BASE + 4`) are
+  disjoint from command slot `0`, PTY slots `1..=4`, and observer slot `255`.
+* Authorization accepts either a dedicated certificate with the sole
+  principal `shellguard-forward:<account>` and no extensions, or an account
+  certificate with the empty `permit-port-forwarding` flag. A `permit-pty`-only
+  certificate is rejected. Server-side forwarding policy is default-deny.
+* Handover preserves all open streams and offsets using the same
+  HMAC-BLAKE2s `MoveHello`/`MovePart`/`Moved` exchange. The listener
+  rechecks certificate validity and `ReplyPath` before every outbound frame.
+
+### Port-forwarding test vectors
+
+In these [executable vectors](../shellguard-protocol/src/tunnel.rs), `A` and
+`I` denote 16 copies of byte `11` and `44`, respectively. The signed login
+transcript for `SessionRequest::Forward` begins with `00 00 00 54` (`BE32('T')`).
+
+| Message | Hex bytes |
+| --- | --- |
+| Hello (`Local 127.0.0.1:3000`, `max_streams = 16`) | `53 47 54 02 A 00 00 06 00 00 7f 00 00 01 b8 17 10` |
+| Tunnel `Open` (epoch 0, stream 1, window 131072) | `53 47 54 1e I 00 00 01 80 80 08` |
+| Tunnel `Data` (epoch 0, stream 1, offset 0, `"ok"`) | `53 47 54 1e I 00 03 01 00 02 6f 6b` |
+
+## Canonical file transfer archive (`SGF\x01`)
+
+`sg cp` runs over ordinary `SessionRequest::Exec` command pipes (invoking
+`sgd fs-send` or `sgd fs-recv`, with no implicit shell or `tar`). The binary
+stream begins with the 4-byte header `SGF\x01` followed by 4-byte big-endian
+length-prefixed postcard `Record` values (`Dir`, `FileStart`, `FileData` of
+1 to 16,384 bytes, `FileEnd` with BLAKE2s-256 digest, and `Done` followed by
+EOF). Relative paths reject leading/trailing slashes, empty segments, `.`,
+`..`, NUL bytes, and depth above 64. Permission bits are masked with `0o777`.
+
+In ordinary (non-`privsep`) mode, `sgd` keeps command attachments (`job_active`)
+separate from PTY attachments (`active`), so `sg cp` and `sg host -- cmd`
+can run concurrently alongside an interactive shell. `sgd privsep` preserves
+its strict single-slot exclusion.

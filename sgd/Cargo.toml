@@ -24,6 +24,7 @@ clap.workspace = true
 nix = { workspace = true, features = ["fs", "poll", "signal", "term"] }
 postcard.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "process", "pty", "stdio", "termios", "thread", "time"] }
+serde.workspace = true
 shellguard-protocol = { workspace = true, features = ["std", "terminal"] }
 shellguard-server = { workspace = true, features = ["terminal"] }
 signal-hook.workspace = true

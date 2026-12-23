@@ -49,6 +49,7 @@ mod server;
 #[cfg(target_os = "linux")]
 mod slot;
 mod terminal;
+mod tunnel_worker;
 mod verifier;
 mod worker;
 
@@ -111,6 +112,18 @@ struct Cli {
     /// allow more IDs. Ordinary PTYs only. This never launches a program.
     #[arg(long, value_name = "ID", value_parser = resume_id)]
     resume_allow: Vec<String>,
+    /// Allow local port forwarding (`-L`) to this exact `IP:PORT`. Repeatable.
+    #[arg(long, value_name = "IP:PORT")]
+    allow_forward: Vec<SocketAddr>,
+    /// Allow local port forwarding (`-L`) to any loopback address.
+    #[arg(long)]
+    allow_loopback_forward: bool,
+    /// Allow reverse port forwarding (`-R`) to bind this exact `IP:PORT`. Repeatable.
+    #[arg(long, value_name = "IP:PORT")]
+    allow_reverse_forward: Vec<SocketAddr>,
+    /// Allow reverse port forwarding (`-R`) to bind any loopback address.
+    #[arg(long)]
+    allow_loopback_reverse_forward: bool,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
     #[arg(long, default_value = "127.0.0.1:51821")]
     listen: SocketAddr,
@@ -147,6 +160,22 @@ impl Cli {
             "--resume-allow requires an ordinary listener"
         );
         Ok(())
+    }
+
+    fn forward_policy(&self) -> Result<server::ForwardPolicy> {
+        let policy = server::ForwardPolicy {
+            allow_local: self.allow_forward.clone(),
+            allow_loopback_local: self.allow_loopback_forward,
+            allow_remote: self.allow_reverse_forward.clone(),
+            allow_loopback_remote: self.allow_loopback_reverse_forward,
+        };
+        if policy.enabled() {
+            ensure!(
+                self.command.is_none() && !self.jobs,
+                "port forwarding flags require an ordinary non-jobs listener"
+            );
+        }
+        Ok(policy)
     }
 
     /// Select one transport before reading any network data. Compiling in
@@ -220,6 +249,21 @@ enum Command {
     },
     #[command(hide = true)]
     PipeWorker,
+    #[command(hide = true)]
+    TunnelWorker,
+    #[command(hide = true)]
+    FsSend {
+        #[arg(short = 'r', long)]
+        recursive: bool,
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
+    #[command(hide = true)]
+    FsRecv {
+        #[arg(long)]
+        multi: bool,
+        dest: PathBuf,
+    },
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     PipeExec,
@@ -361,6 +405,7 @@ impl Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     cli.validate_resume_allow()?;
+    let forward_policy = cli.forward_policy()?;
     let policy = cli.job_policy()?;
     cli.validate_extra_peer()?;
 
@@ -396,6 +441,17 @@ fn main() -> Result<()> {
     }
     if matches!(cli.command, Some(Command::PipeWorker)) {
         return pipe_worker::run();
+    }
+    if matches!(cli.command, Some(Command::TunnelWorker)) {
+        return tunnel_worker::run();
+    }
+    if let Some(Command::FsSend { recursive, paths }) = &cli.command {
+        let mut out = std::io::stdout().lock();
+        return shellguard_protocol::fs::send_paths(paths, *recursive, &mut out);
+    }
+    if let Some(Command::FsRecv { multi, dest }) = &cli.command {
+        let mut input = std::io::stdin().lock();
+        return shellguard_protocol::fs::recv_archive(dest, *multi, &mut input);
     }
     #[cfg(target_os = "linux")]
     if matches!(cli.command, Some(Command::PipeExec)) {
@@ -441,7 +497,10 @@ fn main() -> Result<()> {
             let slot = slot::Slot::connect(&login, tty_gid, cli.no_new_privs, &monitor)?;
             (login, server::Sessions::split(subject, slot))
         }
-        None => (account()?, server::Sessions::ordinary(cli.resume_allow)),
+        None => (
+            account()?,
+            server::Sessions::ordinary_with_policy(cli.resume_allow, forward_policy),
+        ),
         _ => anyhow::bail!("invalid listener mode"),
     };
 
@@ -532,6 +591,51 @@ fn extra_peer_is_repeatable() {
             PathBuf::from("/etc/shellguard/peer-c.pub"),
         ]
     );
+}
+
+#[test]
+fn forward_policy_is_default_deny_and_ordinary_only() {
+    let default_cli = Cli::try_parse_from(["sgd"]).unwrap();
+    assert!(!default_cli.forward_policy().unwrap().enabled());
+
+    let enabled = Cli::try_parse_from([
+        "sgd",
+        "--allow-loopback-forward",
+        "--allow-forward",
+        "127.0.0.1:3000",
+        "--allow-loopback-reverse-forward",
+        "--allow-reverse-forward",
+        "127.0.0.1:8080",
+    ])
+    .unwrap();
+    let policy = enabled.forward_policy().unwrap();
+    assert!(policy.enabled());
+    assert!(policy.allow_loopback_local && policy.allow_loopback_remote);
+    assert_eq!(policy.allow_local.len(), 1);
+    assert_eq!(policy.allow_remote.len(), 1);
+
+    let jobs_conflict = Cli::try_parse_from(["sgd", "--jobs", "--allow-loopback-forward"]).unwrap();
+    assert!(jobs_conflict.forward_policy().is_err());
+
+    #[cfg(target_os = "linux")]
+    {
+        let fp = shellguard_protocol::auth::Owner::Sha256([1; 32]).to_string();
+        let privsep_conflict = Cli::try_parse_from([
+            "sgd",
+            "--allow-loopback-forward",
+            "privsep",
+            "--monitor",
+            "mon",
+            "--login",
+            "alice",
+            "--subject",
+            &fp,
+            "--tty-gid",
+            "1000",
+        ])
+        .unwrap();
+        assert!(privsep_conflict.forward_policy().is_err());
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]

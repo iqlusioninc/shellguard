@@ -258,8 +258,9 @@ impl Authority {
             !matches!(
                 request,
                 SessionRequest::Jobs(Request::Status(_) | Request::Observe(..))
+                    | SessionRequest::Forward(_)
             ),
-            "reader operation requires a separate grant"
+            "reader or forward operation requires a separate grant"
         );
         self.verify_proof(binding, challenge, user, proof, request)
     }
@@ -305,6 +306,27 @@ impl Authority {
             user,
             proof,
             SessionRequest::Jobs(Request::Observe(job, offsets)),
+        )
+    }
+
+    /// Verify only a signed `Forward` request. Accepts either a dedicated
+    /// `shellguard-forward:<user>` certificate with no extensions or a user
+    /// certificate naming `<user>` with the `permit-port-forwarding` flag.
+    pub fn verify_forward(
+        &self,
+        binding: &[u8; 32],
+        challenge: &[u8; 32],
+        user: &str,
+        proof: &[u8],
+        request: crate::tunnel::ForwardRequest,
+    ) -> Result<(Owner, Range<u64>)> {
+        ensure!(request.valid(), "invalid forward request");
+        self.verify_proof(
+            binding,
+            challenge,
+            user,
+            proof,
+            SessionRequest::Forward(request),
         )
     }
 
@@ -357,6 +379,18 @@ impl Authority {
                 cert.valid_principals() == [format!("shellguard-observe:{user}")]
                     && cert.extensions().is_empty(),
                 "expected a dedicated observe certificate"
+            );
+        } else if matches!(request, SessionRequest::Forward(_)) {
+            let dedicated = cert.valid_principals() == [format!("shellguard-forward:{user}")]
+                && cert.extensions().is_empty();
+            let permitted = cert.valid_principals().iter().any(|name| name == user)
+                && cert
+                    .extensions()
+                    .get("permit-port-forwarding")
+                    .is_some_and(String::is_empty);
+            ensure!(
+                dedicated || permitted,
+                "certificate does not permit port forwarding"
             );
         } else {
             ensure!(
@@ -799,6 +833,77 @@ mod tests {
         assert!(
             authority(3)
                 .verify(&[4; 32], &[5; 32], "alice", &proof, discard)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn forward_requires_dedicated_principal_or_permit_port_forwarding() -> Result<()> {
+        use crate::tunnel::{ForwardKind, ForwardRequest};
+        let ca = authority(3);
+        let req = ForwardRequest {
+            kind: ForwardKind::Local {
+                target: std::net::SocketAddr::from(([127, 0, 0, 1], 3000)).into(),
+            },
+            max_streams: 8,
+        };
+        let fwd = SessionRequest::Forward(req);
+
+        // Dedicated shellguard-forward:<user> certificate works for Forward only.
+        let mut dedicated = builder()?;
+        dedicated.valid_principal("shellguard-forward:alice")?;
+        let d_id = identity(dedicated)?;
+        let d_proof = d_id.sign(&[4; 32], &[5; 32], "alice", fwd)?;
+        ca.verify_forward(&[4; 32], &[5; 32], "alice", &d_proof, req)?;
+        assert!(
+            ca.verify_with_validity(&[4; 32], &[5; 32], "alice", &d_proof, fwd)
+                .is_err()
+        );
+        let list_proof = d_id.sign(&[4; 32], &[5; 32], "alice", SessionRequest::List)?;
+        assert!(
+            ca.verify(
+                &[4; 32],
+                &[5; 32],
+                "alice",
+                &list_proof,
+                SessionRequest::List
+            )
+            .is_err()
+        );
+
+        // Ordinary user cert with permit-port-forwarding works for Forward.
+        let mut perm = builder()?;
+        perm.valid_principal("alice")?
+            .extension("permit-port-forwarding", "")?;
+        let p_id = identity(perm)?;
+        let p_proof = p_id.sign(&[4; 32], &[5; 32], "alice", fwd)?;
+        ca.verify_forward(&[4; 32], &[5; 32], "alice", &p_proof, req)?;
+
+        // Changed port or wrong binding rejected.
+        let other_req = ForwardRequest {
+            kind: ForwardKind::Local {
+                target: std::net::SocketAddr::from(([127, 0, 0, 1], 3001)).into(),
+            },
+            max_streams: 8,
+        };
+        assert!(
+            ca.verify_forward(&[4; 32], &[5; 32], "alice", &p_proof, other_req)
+                .is_err()
+        );
+        assert!(
+            ca.verify_forward(&[7; 32], &[5; 32], "alice", &p_proof, req)
+                .is_err()
+        );
+
+        // permit-pty-only cert MUST be rejected for Forward.
+        let mut pty_only = builder()?;
+        pty_only
+            .valid_principal("alice")?
+            .extension("permit-pty", "")?;
+        let pty_proof = identity(pty_only)?.sign(&[4; 32], &[5; 32], "alice", fwd)?;
+        assert!(
+            ca.verify_forward(&[4; 32], &[5; 32], "alice", &pty_proof, req)
                 .is_err()
         );
         Ok(())

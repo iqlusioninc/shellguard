@@ -62,7 +62,7 @@ pub fn keep_exit_status() -> io::Result<()> {
 // Reserve a second set of slots for workers that are still shutting down.
 // An uninterruptible wait must exhaust a fixed budget, never grow a thread
 // or process queue without bound.
-const SLOTS: usize = shellguard_protocol::MAX_SHELLS + 1;
+const SLOTS: usize = shellguard_protocol::MAX_SHELLS + 1 + shellguard_protocol::tunnel::MAX_TUNNELS;
 const GRACE: Duration = Duration::from_millis(500);
 
 /// Shared by all local jobs on the listener thread. Cloning this handle

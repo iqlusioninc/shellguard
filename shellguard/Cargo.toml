@@ -22,7 +22,9 @@ anyhow = { workspace = true, features = ["std"] }
 clap.workspace = true
 crossterm.workspace = true
 nix = { workspace = true, features = ["poll", "signal", "term"] }
-rustix = { workspace = true, features = ["stdio"] }
+postcard.workspace = true
+rustix = { workspace = true, features = ["fs", "net", "stdio"] }
+serde.workspace = true
 serde_json.workspace = true
 shellguard-client = { workspace = true, features = ["terminal"] }
 shellguard-protocol = { workspace = true, features = ["std", "terminal"] }

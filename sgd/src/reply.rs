@@ -35,6 +35,11 @@ impl ServerLink {
         self.0.tick()
     }
 
+    /// Borrow the underlying UDP socket descriptor for event-driven polling.
+    pub fn socket_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.0.socket_fd()
+    }
+
     /// Keep authenticated plaintext and its handshake hash together.
     /// A timer or handshake packet can advance the transport without
     /// yielding any application message for the current turn.

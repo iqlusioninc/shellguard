@@ -105,9 +105,10 @@ pub fn select(list: SessionList, request: SessionRequest) -> Decision {
             }
         }
         SessionRequest::List => Reply(LoginReply::Sessions(list)),
-        SessionRequest::Exec(_) | SessionRequest::Recover(..) | SessionRequest::Jobs(_) => {
-            Reply(LoginReply::Denied)
-        }
+        SessionRequest::Exec(_)
+        | SessionRequest::Recover(..)
+        | SessionRequest::Jobs(_)
+        | SessionRequest::Forward(_) => Reply(LoginReply::Denied),
     }
 }
 

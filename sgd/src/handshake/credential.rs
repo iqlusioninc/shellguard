@@ -9,6 +9,7 @@ use shellguard_protocol::{
     Id, SessionRequest,
     auth::{Authority, Owner},
     jobs::{JobRef, Request},
+    tunnel::ForwardRequest,
 };
 use shellguard_server::{jobs::StatusReceipt, login::Proof};
 use std::time::SystemTime;
@@ -97,10 +98,47 @@ impl ObserverGrant {
     }
 }
 
+/// One signed port-forwarding request. Only this module can construct it
+/// or pair its answer with a pending exchange.
+pub(crate) struct TunnelGrant(TunnelRequest);
+pub(crate) struct TunnelRequest {
+    subject: Owner,
+    request: ForwardRequest,
+    validity: Validity,
+    binding: ReplyPath,
+}
+
+impl TunnelRequest {
+    pub(crate) fn subject(&self) -> Owner {
+        self.subject
+    }
+
+    pub(crate) fn request(&self) -> ForwardRequest {
+        self.request
+    }
+
+    pub(crate) fn validity(&self) -> &Validity {
+        &self.validity
+    }
+
+    pub(crate) fn binding(&self) -> ReplyPath {
+        self.binding
+    }
+}
+
+pub(crate) struct TunnelAnswer(pub(super) Admission);
+
+impl TunnelGrant {
+    pub(crate) fn admit(self, slot: crate::server::TunnelSlot<'_>) -> anyhow::Result<TunnelAnswer> {
+        slot.admit(self.0).map(TunnelAnswer)
+    }
+}
+
 pub(super) enum Access {
     Owner(OwnerGrant),
     Status(StatusQuery),
     Observe(ObserverGrant),
+    Tunnel(TunnelGrant),
 }
 
 /// Keep owner-only data out of the reader variant, even in transit.
@@ -108,6 +146,7 @@ enum Intent {
     Owner(SessionRequest, (u16, u16)),
     Status(JobRef),
     Observe(JobRef, [Option<u64>; 2]),
+    Tunnel(ForwardRequest),
 }
 
 pub(super) struct Verified {
@@ -142,6 +181,12 @@ impl Verified {
                     .verify_observe(&hash, nonce, user, bytes, job, offsets)
                     .ok()?,
                 Intent::Observe(job, offsets),
+            ),
+            SessionRequest::Forward(req) => (
+                authority
+                    .verify_forward(&hash, nonce, user, bytes, req)
+                    .ok()?,
+                Intent::Tunnel(req),
             ),
             SessionRequest::New(_)
             | SessionRequest::Resume(_)
@@ -198,6 +243,12 @@ impl Verified {
                 subject: self.subject,
                 job,
                 offsets,
+                validity,
+                binding,
+            })),
+            Intent::Tunnel(request) => Access::Tunnel(TunnelGrant(TunnelRequest {
+                subject: self.subject,
+                request,
                 validity,
                 binding,
             })),

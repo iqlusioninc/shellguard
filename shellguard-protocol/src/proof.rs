@@ -111,10 +111,11 @@ pub fn message(
 ) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
 
-    // The signed marker follows the Hello envelope. The experimental
-    // jobs selection has a separate domain even for a familiar operation.
+    // The signed marker follows the Hello envelope. Experimental jobs and
+    // tunnel selections each use their own domain.
     let marker = match request {
         SessionRequest::Jobs(_) => crate::protocol::JOBS_MAGIC[2],
+        SessionRequest::Forward(_) => crate::protocol::TUNNEL_MAGIC[2],
         _ => crate::protocol::MARKER,
     };
 

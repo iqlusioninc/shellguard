@@ -90,6 +90,8 @@ pub enum Admission {
     Welcome(Id, u8),
     /// Read-only output observer attachment identifier.
     ObserverWelcome(Id),
+    /// Multiplexed TCP port-forwarding attachment identifier and slot (`128..=131`).
+    TunnelWelcome(Id, u8),
     /// Resolve against the live observer grant at delivery, including retries.
     ObserveGap(ObserveGapReceipt),
     /// Resolve against the live reader grant at delivery, including retries.
@@ -160,8 +162,10 @@ pub enum Action<B> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Role {
     Owner,
+    Job,
     Status(JobRef),
     Observe(JobRef),
+    Tunnel,
 }
 
 /// The exact completing packet, retained across deferred verification.
@@ -216,10 +220,13 @@ pub struct Login<B> {
     verifying: Option<(Duration, Decision<B>)>,
     welcome: Option<Completion<B>>,
     other: Option<Completion<B>>,
-    // A reader query, even a denial, must not displace the owner's reply.
+    // Keep concurrent job, reader, observer, and tunnel receipts isolated.
+    job_welcome: Option<Completion<B>>,
     status: Option<Completion<B>>,
     observer_welcome: Option<Completion<B>>,
     observer_other: Option<Completion<B>>,
+    tunnel_welcome: Option<Completion<B>>,
+    tunnel_other: Option<Completion<B>>,
     next_check: Duration,
 }
 
@@ -230,9 +237,12 @@ impl<B> Default for Login<B> {
             verifying: None,
             welcome: None,
             other: None,
+            job_welcome: None,
             status: None,
             observer_welcome: None,
             observer_other: None,
+            tunnel_welcome: None,
+            tunnel_other: None,
             next_check: Duration::ZERO,
         }
     }
@@ -260,13 +270,22 @@ impl<B: Copy + Eq> Login<B> {
         for slot in [
             &mut self.welcome,
             &mut self.other,
+            &mut self.job_welcome,
             &mut self.status,
             &mut self.observer_welcome,
             &mut self.observer_other,
+            &mut self.tunnel_welcome,
+            &mut self.tunnel_other,
         ] {
             if slot.as_ref().is_some_and(|c| {
                 !c.live(now)
-                    || matches!(c.reply, Admission::Welcome(id, _) | Admission::ObserverWelcome(id) if !unconfirmed(id))
+                    || matches!(
+                        c.reply,
+                        Admission::Welcome(id, _)
+                            | Admission::ObserverWelcome(id)
+                            | Admission::TunnelWelcome(id, _)
+                            if !unconfirmed(id)
+                    )
             }) {
                 *slot = None;
             }
@@ -324,9 +343,12 @@ impl<B: Copy + Eq> Login<B> {
             .welcome
             .iter()
             .chain(&self.other)
+            .chain(&self.job_welcome)
             .chain(&self.status)
             .chain(&self.observer_welcome)
             .chain(&self.observer_other)
+            .chain(&self.tunnel_welcome)
+            .chain(&self.tunnel_other)
             .find(|c| c.decision.exchange.attempt == attempt)
         {
             return (c.decision.exchange == exchange && c.decision.packet == packet && c.live(now))
@@ -344,6 +366,7 @@ impl<B: Copy + Eq> Login<B> {
                 SessionRequest::New(_)
                 | SessionRequest::Resume(_)
                 | SessionRequest::Jobs(Request::Attach(_)) => valid_size(cols, rows),
+                SessionRequest::Forward(req) => size == (0, 0) && req.valid(),
                 _ => size == (0, 0),
             };
             if !valid {
@@ -394,6 +417,8 @@ impl<B: Copy + Eq> Login<B> {
                 role: match c.offer.request {
                     SessionRequest::Jobs(Request::Status(job)) => Role::Status(job),
                     SessionRequest::Jobs(Request::Observe(job, _)) => Role::Observe(job),
+                    SessionRequest::Exec(_) | SessionRequest::Recover(..) => Role::Job,
+                    SessionRequest::Forward(_) => Role::Tunnel,
                     _ => Role::Owner,
                 },
             },
@@ -449,7 +474,18 @@ impl<B: Copy + Eq> Login<B> {
             | (_, Admission::ObserverWelcome(_))
             | (_, Admission::ObserveGap(_))
             | (_, Admission::Reply(LoginReply::Jobs(Reply::ObserveGap(..)))) => denied,
-            (Role::Owner, _) => reply,
+            (Role::Tunnel, Admission::TunnelWelcome(..)) => reply,
+            (
+                Role::Tunnel,
+                Admission::Reply(
+                    LoginReply::Denied
+                    | LoginReply::Busy
+                    | LoginReply::Unavailable
+                    | LoginReply::Full,
+                ),
+            ) => reply,
+            (Role::Tunnel, _) | (_, Admission::TunnelWelcome(..)) => denied,
+            (Role::Owner | Role::Job, _) => reply,
         };
 
         let receipt = Completion {
@@ -459,23 +495,33 @@ impl<B: Copy + Eq> Login<B> {
             validity,
         };
         if !receipt.live(now) {
-            return if matches!(receipt.decision.role, Role::Status(_) | Role::Observe(_)) {
+            return if matches!(
+                receipt.decision.role,
+                Role::Status(_) | Role::Observe(_) | Role::Tunnel
+            ) {
                 denied
             } else {
                 Admission::Reply(LoginReply::Unavailable)
             };
         }
 
-        // One slot per kind keeps a reader query independent of the
-        // owner's decision, and a listing independent of a lost welcome.
+        // One slot per kind keeps reader, observer, job, and tunnel
+        // receipts independent of an unconfirmed shell welcome.
         match receipt.decision.role {
             Role::Status(_) => self.status = Some(receipt),
             Role::Observe(_) if matches!(reply, Admission::ObserverWelcome(_)) => {
                 self.observer_welcome = Some(receipt)
             }
             Role::Observe(_) => self.observer_other = Some(receipt),
+            Role::Tunnel if matches!(reply, Admission::TunnelWelcome(..)) => {
+                self.tunnel_welcome = Some(receipt)
+            }
+            Role::Tunnel => self.tunnel_other = Some(receipt),
+            Role::Job if matches!(reply, Admission::Welcome(..)) => {
+                self.job_welcome = Some(receipt)
+            }
             Role::Owner if matches!(reply, Admission::Welcome(..)) => self.welcome = Some(receipt),
-            Role::Owner => self.other = Some(receipt),
+            Role::Owner | Role::Job => self.other = Some(receipt),
         }
         reply
     }
@@ -501,7 +547,11 @@ mod tests {
     fn receive(state: &mut Login<u8>, now: Time, path: u8, msg: Msg<'_>) -> Option<Action<u8>> {
         let mut wire = [0; MAX_PAYLOAD];
         let packet = msg.encode(&mut wire).unwrap();
-        state.receive(now, path, (packet, parse(packet).unwrap()))
+        state.receive(
+            now,
+            path,
+            (packet, shellguard_protocol::parse_tunnel(packet).unwrap()),
+        )
     }
 
     fn hello() -> Msg<'static> {
@@ -554,6 +604,59 @@ mod tests {
         assert!(matches!(
             receive(&mut state, NOW, 1, first(ATTEMPT)),
             Some(Action::Retry(ATTEMPT, WELCOME))
+        ));
+    }
+
+    #[test]
+    fn tunnel_and_job_welcomes_do_not_displace_shell_welcome() {
+        let mut state = challenge();
+        let shell_dec = {
+            let Some(Action::Verify(_)) =
+                receive(&mut state, NOW, 1, Msg::Proof(ATTEMPT, b"shell"))
+            else {
+                panic!("expected shell verify");
+            };
+            state.finish(NOW.elapsed).unwrap()
+        };
+        assert_eq!(state.record(NOW, shell_dec, WELCOME, Some(10..20)), WELCOME);
+
+        // Record a tunnel welcome on a separate attempt after the rate-limit interval.
+        let later = Time {
+            elapsed: VERIFY_INTERVAL,
+            unix: NOW.unix,
+        };
+        let t_attempt = [9; 16];
+        let t_req = SessionRequest::Forward(shellguard_protocol::tunnel::ForwardRequest {
+            kind: shellguard_protocol::tunnel::ForwardKind::Local {
+                target: core::net::SocketAddr::from(([127, 0, 0, 1], 3000)).into(),
+            },
+            max_streams: 4,
+        });
+        let Some(Action::Challenge(offer)) =
+            receive(&mut state, later, 1, Msg::Hello(t_attempt, 0, 0, t_req))
+        else {
+            panic!("expected tunnel challenge");
+        };
+        state.issued(offer, NONCE, later.elapsed);
+        let Some(Action::Verify(_)) = receive(&mut state, later, 1, Msg::Proof(t_attempt, b"tun"))
+        else {
+            panic!("expected tunnel verify");
+        };
+        let t_dec = state.finish(later.elapsed).unwrap();
+        let t_welcome = Admission::TunnelWelcome([8; 16], 128);
+        assert_eq!(
+            state.record(later, t_dec, t_welcome, Some(10..20)),
+            t_welcome
+        );
+
+        // Both welcomes remain independently recoverable.
+        assert!(matches!(
+            receive(&mut state, later, 1, Msg::Proof(ATTEMPT, b"shell")),
+            Some(Action::Retry(ATTEMPT, WELCOME))
+        ));
+        assert!(matches!(
+            receive(&mut state, later, 1, Msg::Proof(t_attempt, b"tun")),
+            Some(Action::Retry(id, reply)) if id == t_attempt && reply == t_welcome
         ));
     }
 

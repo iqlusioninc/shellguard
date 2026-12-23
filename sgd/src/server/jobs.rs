@@ -781,7 +781,8 @@ impl Sessions {
                 // Releasing stored output is a separate decision. Protect
                 // an active collector even after the command has exited.
                 let releasable = self.job.as_ref().is_some_and(|j| {
-                    j.complete() && (self.active.is_none() || j.contact.elapsed() >= super::QUIET)
+                    j.complete()
+                        && (self.job_active.is_none() || j.contact.elapsed() >= super::QUIET)
                 });
                 if !guard.discard(job, releasable) {
                     return Ok(unavailable);

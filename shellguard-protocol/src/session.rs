@@ -134,6 +134,8 @@ pub enum SessionRequest {
     Recover(SessionName, [Option<u64>; 2]),
     /// Use the separate [experimental jobs protocol](crate::jobs).
     Jobs(crate::jobs::Request),
+    /// Open a multiplexed port-forwarding tunnel under the `SGT` envelope.
+    Forward(crate::tunnel::ForwardRequest),
 }
 
 /// A shell as observed when the server made its listing decision. A later
