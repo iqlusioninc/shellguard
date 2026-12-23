@@ -1,54 +1,17 @@
-// May an authenticated owner inspection advance the workflow?
-// The caller has already matched the command to the intended attempt.
-struct ExitCode(u64);
-struct Offset(u64);
-
-struct Report {
-    normal_exit: bool,
-    code: ExitCode,
-    interrupted: bool,
-}
-
-struct Stream {
-    has_eof: bool,
-    base: Offset,
-    sent: Offset,
-    end: Offset,
-    eof: Offset,
-}
-
-predicate success(report: Report, stdout: Stream, stderr: Stream) {
-    require exited_zero(report);
-    require !report.interrupted;
-    require complete(stdout);
-    require complete(stderr);
-}
-
-predicate exited_zero(report: Report) {
-    require report.normal_exit;
-    require report.code == 0;
-}
-
-// Collection must be final. Delivery can still lag behind the end.
-predicate complete(s: Stream) {
-    require s.has_eof;
-    require s.base <= s.sent;
-    require s.sent <= s.end;
-    require s.end == s.eof;
-}
-
-entry success {
-    report.normal_exit = flag:0;
-    report.interrupted = flag:1;
-    report.code = word:0;
-    stdout.has_eof = flag:2;
-    stdout.base = word:1;
-    stdout.sent = word:2;
-    stdout.end = word:3;
-    stdout.eof = word:4;
-    stderr.has_eof = flag:3;
-    stderr.base = word:5;
-    stderr.sent = word:6;
-    stderr.end = word:7;
-    stderr.eof = word:8;
-}
+; May an owner observation report success and advance a workflow?
+; An authenticated, correctly attributed State::Command is a prerequisite.
+; Flags: normal exit, collection interrupted, stdout EOF seen, stderr EOF seen, stdin closed.
+; Words: exit code, then base / sent / end / EOF for stdout and stderr.
+; Then input cursor, max argv, stdout and stderr retained lengths, window capacity.
+; Recovery does not have to be complete. Unsent output is allowed.
+(and (and flag:4
+       (and (and (le const:2 word:9) (le word:9 word:10))
+            (and (le word:11 word:13) (le word:12 word:13))))
+  (and (and flag:0 (eq.word word:0 const:0))
+    (and (not flag:1)
+      (and (and flag:2
+             (and (le word:1 word:2)
+               (and (le word:2 word:3) (eq.word word:3 word:4))))
+           (and flag:3
+             (and (le word:5 word:6)
+               (and (le word:6 word:7) (eq.word word:7 word:8))))))))

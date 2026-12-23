@@ -45,7 +45,7 @@ each. Update that list alongside new or renamed proofs.
 | [Status retry](../shellguard-server/src/jobs/proofs.rs) | A receipt can disclose a snapshot only for its original window and job. After retirement, a fresh query sees the change and a retry retains the earlier answer. Expiry and revocation disable both receipts. |
 | [Status cache](../shellguard-server/src/login/proofs.rs) | Recording a status decision preserves the pending owner Welcome and ordinary reply. Only a receipt for the signed job can survive as a successful reader decision. The reader and owner have independent retry deadlines and certificate intervals. |
 | [Terminal lifetime](#terminal-lifetimes) | A live driver's local stamp must match both the PTY and acquisition. Retiring an instance or changing drivers cannot make an old stamp current again. |
-| [Workflow success](../shellguard-client/tests/shikaku/README.md) | Activity and workflow completion agree with Shikaku on success for an owner command report. Success requires exit zero, uninterrupted collection, consistent stream positions and two final lengths. Unread output is allowed. |
+| [Workflow success](../shellguard-client/tests/shikaku/README.md) | Activity and workflow completion agree with Shikaku on success for an owner command report. Success requires closed stdin, a plausible argv length, exit zero, uninterrupted collection, bounded and ordered stream positions and two final lengths. Unread output is allowed. |
 
 ## Private TCP services
 

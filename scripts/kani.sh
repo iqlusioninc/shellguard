@@ -52,7 +52,7 @@ verify libraries '{
     -p shellguard-protocol -p shellguard-server -Z stubbing
 
 verify workflow '{
-    "workflow::proofs::success_matches_shikaku": 6
+    "workflow::proofs::success_matches_shikaku": 7
 }' cargo kani --lib --no-default-features -p shellguard-client --harness success_matches_shikaku
 
 verify network '{
