@@ -2,3 +2,8 @@
 # Linux open flags and /proc status fields.
 WRONLY = "WRONLY"
 CapInh = "CapInh"
+
+[default.extend-words]
+# Networking acronyms (Retransmission Timeout, Additive Increase / Multiplicative Decrease).
+rto = "rto"
+aimd = "aimd"
