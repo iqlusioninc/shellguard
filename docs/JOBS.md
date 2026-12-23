@@ -66,9 +66,15 @@ An observation cannot authorize dispatch. A terminal hint or a reader's
 `Complete` summary cannot establish success.
 
 Only exit zero with both final lengths and uninterrupted collection can
-advance the counter. Recovery may still have unread bytes. Retain a local
+advance the counter. Stdin must be closed and the consumed argument length
+must be between 2 and 32,768 bytes. Each stream can retain at most 30,720
+bytes between its base and buffered end. Recovery may still have unread
+bytes. Retain a local
 interruption separately from an observed process exit. A launch refusal
-has no child pipes. Treat it as final and distinct from exit code 127.
+has no child pipes, output, EOFs or independent termination. A refusal
+before argument validation can have an input offset of zero. Treat a
+consistent refusal as final and distinct from exit code 127. Contradictions
+leave the result uncertain.
 Freeze the two output ends with the result and allow late recovery within
 them. The [policy check](../shellguard-client/tests/shikaku/README.md)
 describes the verified decision and its prerequisites.
