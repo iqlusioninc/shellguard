@@ -169,7 +169,7 @@ impl Handle {
     }
 }
 
-/// Read one OpenSSH CA public key, including its optional comment.
+/// Read one OpenSSH public key or certificate, including its optional comment.
 pub(crate) fn read_pin(path: &Path) -> Result<String> {
     // Read one byte past the maximum to distinguish an exactly full file
     // from a prefix of a longer one. SSH keys can be much larger than
@@ -179,7 +179,10 @@ pub(crate) fn read_pin(path: &Path) -> Result<String> {
     Handle::open(path)?
         .take(LIMIT + 1)
         .read_to_string(&mut text)?;
-    ensure!(text.len() <= LIMIT as usize, "oversized SSH CA public key");
+    ensure!(
+        text.len() <= LIMIT as usize,
+        "oversized SSH public key or certificate"
+    );
     Ok(text)
 }
 
@@ -331,6 +334,22 @@ pub fn show(dir: &Path) -> Result<()> {
         dir.display()
     );
     Ok(())
+}
+
+/// Read an owner-only SSH signing identity using the same checked
+/// descriptor walk as device keys. Reject oversized files before parsing.
+#[cfg(feature = "network")]
+pub fn service_identity(path: &Path) -> Result<ssh_key::PrivateKey> {
+    const LIMIT: usize = 64 * 1024;
+    let file = Handle::open(path)?;
+    ensure!(
+        fstat(file.0)?.st_mode & 0o077 == 0,
+        "expected owner-only service key"
+    );
+    let mut bytes = Zeroizing::new(Vec::with_capacity(LIMIT + 1));
+    file.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= LIMIT, "oversized service key");
+    Ok(ssh_key::PrivateKey::from_openssh(&bytes[..])?)
 }
 
 #[cfg(test)]

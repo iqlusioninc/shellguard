@@ -1,0 +1,14 @@
+; Does the proposed host effect match this authorized operation?
+; Flag 0 means client. Exactly one flag 1..4 selects L, R, upload, download.
+; Exactly one flag 5..8 proposes listen, connect, send, publish.
+; Words 0..3 hold listener port, backend port, file length, proposed value.
+(or
+  (or
+    (and (and flag:5 (eq.word word:0 word:3))
+         (or (and flag:1 flag:0) (and flag:2 (not flag:0))))
+    (and (and flag:6 (eq.word word:1 word:3))
+         (or (and flag:2 flag:0) (and flag:1 (not flag:0)))))
+  (and (eq.word word:2 word:3)
+       (or
+         (and flag:7 (or (and flag:3 flag:0) (and flag:4 (not flag:0))))
+         (and flag:8 (or (and flag:4 flag:0) (and flag:3 (not flag:0)))))))

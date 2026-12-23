@@ -52,6 +52,36 @@ const HEADER: usize = 40;
 /// [data]: https://www.wireguard.com/papers/wireguard.pdf#page=12
 const MAX_DATA: usize = (HEADER + MAX_PAYLOAD).next_multiple_of(16) + 32;
 
+/// Inner IP budget after removing WireGuard's data header and tag.
+#[cfg(feature = "network")]
+pub const IP_MTU: usize = MAX_DATA - 32;
+
+// Only unfragmented TCP with a minimum IPv4 header can reach the
+// experiment. The stack checks both checksums and the service checks
+// endpoints. WireGuard padding is outside IPv4 Total Length (RFC 791).
+#[cfg(feature = "network")]
+fn tcp_packet(ip: &[u8]) -> Option<&[u8]> {
+    let (head, _) = ip.split_first_chunk::<20>()?;
+    let len = usize::from(u16::from_be_bytes([head[2], head[3]]));
+    (head[0] == 0x45
+        && head[8] == 1
+        && head[9] == 6
+        && head[6] & !0x40 == 0
+        && head[7] == 0
+        && (40..=IP_MTU).contains(&len))
+    .then_some(())?;
+    let packet = ip.get(..len)?;
+    let tcp_header = usize::from(packet[32] >> 4) * 4;
+    (20..=len - 20).contains(&tcp_header).then_some(packet)
+}
+
+#[cfg(feature = "network")]
+fn padded_tcp(data: &[u8]) -> Option<&[u8]> {
+    let ip = tcp_packet(data)?;
+    (data.len() == ip.len().next_multiple_of(16) && data[ip.len()..].iter().all(|&v| v == 0))
+        .then_some(ip)
+}
+
 /// Size a receive buffer for the largest supported UDP payload.
 ///
 /// Standard WireGuard needs at most 1,184 bytes. With `ml-kem` the
@@ -312,6 +342,17 @@ impl Peer {
     }
 
     #[cfg(feature = "test-driver")]
+    /// Install the same loopback fault injector as the Unix adapter.
+    /// A bare peer can drop packets or initiate a handshake. Only a
+    /// socket owner such as Link can change the local UDP address.
+    pub fn test_filter(
+        &mut self,
+        f: impl FnMut(bool, [u8; 32], &crate::Msg<'_>) -> TestAction + Send + 'static,
+    ) {
+        self.driver = Some((Box::new(f), TestAction::Pass));
+    }
+
+    #[cfg(feature = "test-driver")]
     fn discard(&mut self, outbound: bool, hash: [u8; 32], bytes: &[u8]) -> bool {
         let Some((filter, pending)) = self.driver.as_mut() else {
             return false;
@@ -356,6 +397,15 @@ impl Peer {
         // A clock correction cannot undo a timeout. First let the tunnel
         // advance its internal state, then drain every event now ready.
         self.now = self.now.max(now);
+        #[cfg(feature = "test-driver")]
+        if let Some((_, pending)) = self.driver.as_mut()
+            && matches!(
+                std::mem::take(pending),
+                TestAction::Rekey | TestAction::DropAndRekey
+            )
+        {
+            self.connect(&mut emit)?;
+        }
         #[cfg(feature = "ml-kem")]
         if let Some(fragments) = &mut self.fragments {
             fragments.expire(self.now);
@@ -430,13 +480,38 @@ impl Peer {
         &mut self,
         bytes: &[u8],
         expected: Option<[u8; 32]>,
-        mut emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
+        emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
     ) -> Result<Delivery> {
         ensure!(
             (1..=MAX_PAYLOAD).contains(&bytes.len()),
             "invalid shell packet size"
         );
+        let mut inner = Zeroizing::new([0u8; HEADER + MAX_PAYLOAD]);
+        let ip = &mut inner[..HEADER + bytes.len()];
+        ip[..HEADER].copy_from_slice(&header(self.client, bytes.len() as u16));
+        ip[HEADER..].copy_from_slice(bytes);
+        self.seal(ip, expected, emit)
+    }
 
+    /// Send an experimental TCP/IP packet on exactly the approved binding.
+    /// Callers must check the live service grant before each call.
+    #[cfg(feature = "network")]
+    pub fn transmit_tcp(
+        &mut self,
+        ip: &[u8],
+        binding: [u8; 32],
+        emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
+    ) -> Result<Delivery> {
+        ensure!(tcp_packet(ip) == Some(ip), "invalid TCP/IP envelope");
+        self.seal(ip, Some(binding), emit)
+    }
+
+    fn seal(
+        &mut self,
+        ip: &[u8],
+        expected: Option<[u8; 32]>,
+        mut emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
+    ) -> Result<Delivery> {
         // A known return address and usable traffic keys are separate
         // prerequisites. Starting a handshake cannot deliver this message.
         let Some(endpoint) = self.endpoint else {
@@ -459,25 +534,17 @@ impl Peer {
             return Ok(Delivery::BindingChanged);
         }
 
-        // The length in this header counts the encoded message only.
-        // sanstun adds transport padding outside that length. MAX_PAYLOAD
-        // keeps this length within the IPv6 16-bit field.
-        let mut inner = Zeroizing::new([0u8; HEADER + MAX_PAYLOAD]);
-        let ip = &mut inner[..HEADER + bytes.len()];
-        ip[..HEADER].copy_from_slice(&header(self.client, bytes.len() as u16));
-        ip[HEADER..].copy_from_slice(bytes);
-
         // Reserve one counter for this one packet. Retrying the operation
         // will encrypt the application bytes again with a fresh counter.
         let mut buf = [0; MAX_DATA];
         let packet = batch
             .finish(NonZeroUsize::MIN)?
-            .encrypt([(&*ip, buf.as_mut_slice())])
+            .encrypt([(ip, buf.as_mut_slice())])
             .next()
             .context("missing transport packet")??;
 
         #[cfg(feature = "test-driver")]
-        if self.discard(true, hash, bytes) {
+        if ip[0] == 0x60 && self.discard(true, hash, &ip[HEADER..]) {
             return Ok(Delivery::Sent(hash));
         }
         Ok(if emit(&packet, endpoint)? {
@@ -498,7 +565,31 @@ impl Peer {
         &mut self,
         src: SocketAddr,
         packet: &[u8],
+        emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
+    ) -> Result<Option<Message>> {
+        self.receive_inner(src, packet, emit, |_, _| {})
+    }
+
+    /// As with receive, but also offer authenticated IPv4 segments to
+    /// an isolated stack. The callback must authorize the receive binding,
+    /// direction, and service before admitting a segment.
+    #[cfg(feature = "network")]
+    pub fn receive_network(
+        &mut self,
+        src: SocketAddr,
+        packet: &[u8],
+        emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
+        tcp: impl FnMut([u8; 32], &[u8]),
+    ) -> Result<Option<Message>> {
+        self.receive_inner(src, packet, emit, tcp)
+    }
+
+    fn receive_inner(
+        &mut self,
+        src: SocketAddr,
+        packet: &[u8],
         mut emit: impl FnMut(&[u8], SocketAddr) -> Result<bool>,
+        _tcp: impl FnOnce([u8; 32], &[u8]),
     ) -> Result<Option<Message>> {
         // Source port zero supplies no return address. Drop it before
         // requesting a cookie reply or learning a new peer endpoint.
@@ -577,9 +668,15 @@ impl Peer {
                 // Even a keepalive can establish the new return address.
                 // Only data with our exact inner header reaches the codec.
                 self.endpoint = Some(src);
-                if let Some(Ok(Committed::Data { buffer, len })) = accepted.next()
-                    && let Some(payload) = unpack(!self.client, &buffer[..len])
-                {
+                if let Some(Ok(Committed::Data { buffer, len })) = accepted.next() {
+                    #[cfg(feature = "network")]
+                    if let Some(ip) = padded_tcp(&buffer[..len]) {
+                        _tcp(hash, ip);
+                        return Ok(None);
+                    }
+                    let Some(payload) = unpack(!self.client, &buffer[..len]) else {
+                        return Ok(None);
+                    };
                     #[cfg(feature = "test-driver")]
                     if self.discard(false, hash, payload) {
                         return Ok(None);
@@ -665,7 +762,7 @@ impl Link {
         &mut self,
         f: impl FnMut(bool, [u8; 32], &crate::Msg<'_>) -> TestAction + Send + 'static,
     ) {
-        self.peer.driver = Some((Box::new(f), TestAction::Pass));
+        self.peer.test_filter(f);
     }
 
     /// Drive retries, key rotation, and keepalives even during terminal silence.
@@ -679,17 +776,9 @@ impl Link {
         self.clock = clock;
 
         #[cfg(feature = "test-driver")]
-        if let Some((_, pending)) = self.peer.driver.as_mut() {
-            match std::mem::take(pending) {
-                TestAction::Roam => {
-                    self.socket = UdpSocket::bind("127.0.0.1:0")?;
-                    self.socket.set_nonblocking(true)?;
-                }
-                TestAction::Rekey | TestAction::DropAndRekey => {
-                    self.peer.connect(udp(&self.socket))?
-                }
-                _ => {}
-            }
+        if let Some((_, TestAction::Roam)) = self.peer.driver.as_ref() {
+            self.socket = UdpSocket::bind("127.0.0.1:0")?;
+            self.socket.set_nonblocking(true)?;
         }
         self.peer.tick(self.peer.now, udp(&self.socket))
     }
@@ -851,6 +940,47 @@ fn unpack(from_client: bool, ip: &[u8]) -> Option<&[u8]> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[cfg(feature = "network")]
+    #[test]
+    fn tcp_envelope_rejects_bad_lengths_headers_and_padding() {
+        let mut ip = [0u8; IP_MTU + 16];
+        ip[0] = 0x45;
+        ip[8] = 1;
+        ip[9] = 6;
+        ip[32] = 0x50;
+        for size in 40..=IP_MTU {
+            ip[2..4].copy_from_slice(&(size as u16).to_be_bytes());
+            let padded = size.next_multiple_of(16);
+            assert_eq!(padded_tcp(&ip[..padded]), Some(&ip[..size]));
+            assert!(padded_tcp(&ip[..padded - 1]).is_none());
+            assert!(padded_tcp(&ip[..padded + 16]).is_none());
+            if size != padded {
+                ip[size] = 1;
+                assert!(padded_tcp(&ip[..padded]).is_none());
+                ip[size] = 0;
+            }
+        }
+        ip[2..4].copy_from_slice(&40_u16.to_be_bytes());
+        for (at, value) in [
+            (0, 0x46),
+            (6, 0x80),
+            (6, 0x20),
+            (6, 1),
+            (7, 1),
+            (8, 2),
+            (9, 17),
+            (32, 0x40),
+            (32, 0x60),
+        ] {
+            let mut bad = ip;
+            bad[at] = value;
+            assert!(padded_tcp(&bad[..48]).is_none());
+        }
+        for n in 0..40 {
+            assert!(tcp_packet(&ip[..n]).is_none());
+        }
+    }
 
     // Keep the real packet queued for a second pass with its actual port.
     // Only the source metadata changes between the two receives.

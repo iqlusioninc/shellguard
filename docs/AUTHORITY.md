@@ -85,6 +85,28 @@ once. It can still be dropped. Two successful verifications can create
 two values, so the operation ledger must enforce at-most-once dispatch
 across retries. Never depend on a destructor to spend a slot.
 
+### Network service admission
+
+The [service verifier](../shellguard-protocol/src/auth/service.rs) checks
+the client proof against the server's pending selection. Its result is
+evidence. The verifier has no live connection, lease, or local file.
+Verifying the same proof twice can return two values.
+
+The [adapter](../shellguard-network/src/admission.rs) owns the live run.
+It checks the binding and certificate interval, enrolls both attachment
+IDs, and reduces the operation to the action for this host. For example,
+an upload permits the server to publish exactly the agreed byte count at
+its own destination. The client can only send from its own source.
+The private grant keeps the run, local action, and any path together.
+`execute(self)` takes no new selection. One forward can serve multiple
+connections under the original dial limit. A handover resumes that same
+operation with the original deadline and dial history.
+
+The Unix adapter remains trusted. It has ambient access to local files
+and sockets. The Rust interface limits what a caller can request through
+the grant. The [network tests](NETWORK.md#verification-and-limits) also
+check how the adapter actually uses those resources.
+
 ### The status reader as a caretaker
 
 A shared borrow of `Sessions` would let a new reader handler call other
@@ -241,7 +263,9 @@ first compile a valid caller against the non-test daemon, then require
 the expected Rust error on each [prohibited call](../sgd/tests/authority/invalid.rs).
 These include retargeting a query, reusing a reader, resolving a sealed
 answer on another window and delivering a copied receipt on a
-caller-selected path.
+caller-selected path. The [network cases](../shellguard-network/tests/authority/invalid.rs)
+check that a sibling cannot fabricate, redirect, clone, or replay a live
+grant or dispatch a verifier result directly.
 
 Kani checks that a reader decision preserves both owner cache entries
 and that the original snapshot survives changes to the job only while

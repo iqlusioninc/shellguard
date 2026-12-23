@@ -1,0 +1,13 @@
+; May the sender emit this TCP segment on the approved binding?
+; Flags describe the sender: WireGuard initiator, forward active, host listener.
+; Words are source port, destination port, then 49151, 9000, 49152 and 9001.
+; The 49151 -> 9000 setup tuple always starts on the WireGuard initiator.
+; For an active forward, only the host listener initiates private connections.
+(or
+  (or
+    (and flag:0 (and (eq.word word:0 word:2) (eq.word word:1 word:3)))
+    (and (not flag:0) (and (eq.word word:0 word:3) (eq.word word:1 word:2))))
+  (and flag:1
+    (or
+      (and flag:2 (and (within word:4 const:8 word:0) (eq.word word:1 word:5)))
+      (and (not flag:2) (and (eq.word word:0 word:5) (within word:4 const:8 word:1))))))

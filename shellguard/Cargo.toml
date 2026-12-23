@@ -15,9 +15,11 @@ name = "sg"
 path = "src/main.rs"
 
 [features]
+network = ["dep:shellguard-network"]
 ml-kem = ["shellguard-protocol/ml-kem"]
 
 [dependencies]
+shellguard-network = { workspace = true, optional = true }
 anyhow = { workspace = true, features = ["std"] }
 clap.workspace = true
 crossterm.workspace = true

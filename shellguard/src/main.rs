@@ -259,22 +259,48 @@ impl Destination {
         ensure!(!user.is_empty(), "missing login name");
         let addr = resolve(host, self.port)?;
 
-        // Follow ssh's convention even for a custom -i path. Appending
-        // preserves any filename extension and non-UTF-8 bytes in the path.
-        let key = self.identity.unwrap_or_else(|| dir.join("id_ed25519"));
-        let cert = self.certificate.unwrap_or_else(|| {
-            let mut path = key.as_os_str().to_owned();
-            path.push("-cert.pub");
-            path.into()
-        });
+        let (key, cert) = identity_paths(dir, self.identity, self.certificate);
         let identity = Identity::load(&key, &cert)?;
 
         Ok((self.transport.connect(dir, addr)?, user, identity))
     }
 }
 
+// Append the OpenSSH suffix without replacing extensions or converting
+// a possibly non-UTF-8 path. Login and networking share these defaults.
+fn identity_paths(
+    dir: &Path,
+    identity: Option<PathBuf>,
+    certificate: Option<PathBuf>,
+) -> (PathBuf, PathBuf) {
+    let key = identity.unwrap_or_else(|| dir.join("id_ed25519"));
+    let cert = certificate.unwrap_or_else(|| {
+        let mut path = key.as_os_str().to_owned();
+        path.push("-cert.pub");
+        path.into()
+    });
+    (key, cert)
+}
+
 #[derive(Subcommand)]
 enum Command {
+    /// Run one certificate-authorized network service without a shell.
+    #[cfg(feature = "network")]
+    Network {
+        #[command(flatten)]
+        transport: Transport,
+        /// Numeric UDP address of the dedicated sgd network process.
+        #[arg(long)]
+        connect: SocketAddr,
+        /// Unencrypted OpenSSH key [default: DIR/id_ed25519].
+        #[arg(short, long)]
+        identity: Option<PathBuf>,
+        /// OpenSSH user certificate [default: IDENTITY-cert.pub].
+        #[arg(long)]
+        certificate: Option<PathBuf>,
+        #[command(flatten)]
+        service: shellguard_network::Service,
+    },
     /// Create a local WireGuard key pair and print the public key.
     Init,
     /// Generate a WireGuard private key. Prefer init for local configuration.
@@ -436,6 +462,18 @@ fn main() -> Result<()> {
         Some(Command::Ssh(login)) => login.run(&dir()?),
         Some(Command::Sessions(destination)) => destination.run(&dir()?, SessionRequest::List),
         Some(Command::Jobs(jobs)) => jobs.run(&dir()?),
+        #[cfg(feature = "network")]
+        Some(Command::Network {
+            transport,
+            connect,
+            identity,
+            certificate,
+            service,
+        }) => {
+            let dir = dir()?;
+            let (key, cert) = identity_paths(&dir, identity, certificate);
+            service.connect(&dir, connect, &key, &cert, transport.protocol())
+        }
         Some(Command::Init) => keys::init(&dir()?),
         Some(Command::Genkey { output }) => keys::genkey(output.as_deref()),
         Some(Command::Pubkey) => keys::pubkey(),

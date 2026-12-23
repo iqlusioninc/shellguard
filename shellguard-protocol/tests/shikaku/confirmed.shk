@@ -1,0 +1,7 @@
+; May private TCP resume on the actual sending binding?
+; Flag 0 says it exists. Each binding occupies two 16-byte ID slots.
+; IDs 0/1 are confirmed by our receipt, 2/3 by our verification of the
+; peer's proof, and 4/5 identify the local sending binding.
+(and flag:0
+  (and (and (eq.id id:0 id:4) (eq.id id:1 id:5))
+       (and (eq.id id:2 id:4) (eq.id id:3 id:5))))

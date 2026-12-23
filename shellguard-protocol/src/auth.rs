@@ -40,6 +40,9 @@
 //! [admission]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#admission
 //! [fixture]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PROTOCOL.md#openssh-login
 
+#[cfg(feature = "network")]
+pub mod service;
+
 use crate::{
     SessionRequest,
     jobs::{JobRef, Request},
@@ -137,6 +140,15 @@ impl Identity {
         // Signing runs during a timed exchange. Require a usable key
         // before proceeding to the certificate.
         let key = PrivateKey::read_openssh(&mut file).context("read OpenSSH private key")?;
+        Self::with_certificate(key, || {
+            Certificate::read_file(certificate).context("read OpenSSH user certificate")
+        })
+    }
+
+    fn with_certificate(
+        key: PrivateKey,
+        read: impl FnOnce() -> Result<Certificate>,
+    ) -> Result<Self> {
         ensure!(
             !key.is_encrypted(),
             "expected an unencrypted SSH private key"
@@ -145,7 +157,7 @@ impl Identity {
 
         // The subject must match this signer. The issuer has its own
         // algorithm and may migrate to a new one on a different schedule.
-        let cert = Certificate::read_file(certificate).context("read OpenSSH user certificate")?;
+        let cert = read()?;
         supported(&cert.signature_key().algorithm())?;
         ensure!(
             cert.public_key() == key.public_key().key_data(),
@@ -185,7 +197,11 @@ impl Identity {
         // SSHSIG hashes the complete message with SHA-512 and signs that
         // digest together with the namespace and signature format fields.
         let data = message(binding, challenge, user, &self.certificate, request)?;
-        let signature = self.key.sign(NAMESPACE, HashAlg::Sha512, &data)?;
+        self.sign_transcript(NAMESPACE, &data)
+    }
+
+    fn sign_transcript(&self, namespace: &str, data: &[u8]) -> Result<Vec<u8>> {
+        let signature = self.key.sign(namespace, HashAlg::Sha512, data)?;
 
         // Only the certificate has an outer SSH string length. The
         // binary SSHSIG occupies the remainder of the proof, without armor.
@@ -197,6 +213,21 @@ impl Identity {
         );
         Ok(proof)
     }
+}
+
+// A scoped principal is never itself an account. Apply the same rule
+// whether or not the optional service adapter is compiled in.
+fn valid_account(user: &str) -> bool {
+    !user.is_empty() && !user.contains([':', '\0'])
+}
+
+fn account_facts(cert: &Certificate, user: &str) -> (bool, bool) {
+    let account = cert.valid_principals().iter().any(|name| name == user);
+    let pty = cert
+        .extensions()
+        .get("permit-pty")
+        .is_some_and(String::is_empty);
+    (account, pty)
 }
 
 /// The server's pinned OpenSSH user CA.
@@ -233,7 +264,8 @@ impl Authority {
 
     /// Verify the login proof and return the subject and certificate lifetime.
     ///
-    /// Use the local account for `user` and the original challenge state for
+    /// Supply a nonempty local account without colons or NULs for `user`.
+    /// Use the original challenge state for
     /// `binding`, `challenge`, and `request`. On success the interval contains
     /// Unix seconds `valid_after <= now < valid_before`. Keep it with the
     /// authorization. For example, a certificate ending at second 110 can
@@ -316,10 +348,51 @@ impl Authority {
         proof: &[u8],
         request: SessionRequest,
     ) -> Result<(Fingerprint, Range<u64>)> {
+        self.verify_signed(
+            proof,
+            NAMESPACE,
+            |cert| {
+                ensure!(valid_account(user), "invalid login account");
+                if matches!(request, SessionRequest::Jobs(Request::Status(_))) {
+                    ensure!(
+                        cert.valid_principals() == [format!("shellguard-status:{user}")]
+                            && cert.extensions().is_empty(),
+                        "expected a dedicated status certificate"
+                    );
+                } else if matches!(request, SessionRequest::Jobs(Request::Observe(..))) {
+                    ensure!(
+                        cert.valid_principals() == [format!("shellguard-observe:{user}")]
+                            && cert.extensions().is_empty(),
+                        "expected a dedicated observe certificate"
+                    );
+                } else {
+                    // Even a pipe command requires the normal PTY grant.
+                    let (account, pty) = account_facts(cert, user);
+                    ensure!(
+                        crate::proof::permits_shell(account, pty),
+                        "expected an account certificate permitting a PTY"
+                    );
+                }
+
+                Ok(())
+            },
+            |certificate| message(binding, challenge, user, certificate, request),
+        )
+    }
+
+    // Share the issuer, subject, validity, and SSHSIG checks. The caller
+    // selects a fixed namespace, policy, and transcript before decoding.
+    fn verify_signed(
+        &self,
+        proof: &[u8],
+        namespace: &str,
+        policy: impl FnOnce(&Certificate) -> Result<()>,
+        transcript: impl FnOnce(&[u8]) -> Result<Vec<u8>>,
+    ) -> Result<(Fingerprint, Range<u64>)> {
         // Retain the presented bytes alongside the decoded fields. The CA
         // signature covers certificate fields, while the user's signature
         // commits to the exact binary certificate in the login message.
-        ensure!(proof.len() <= MAX_PROOF, "oversized login proof");
+        ensure!(proof.len() <= MAX_PROOF, "oversized certificate proof");
         let mut reader = Decoder::from_bytes(proof)?;
         let certificate = Vec::<u8>::decode(&mut reader)?;
 
@@ -342,34 +415,7 @@ impl Authority {
             "unsupported critical option"
         );
 
-        // Select policy from the pending request. Even a pipe command
-        // requires the normal permit-pty grant. The status reader has a
-        // separate principal and must carry no extensions at all.
-        ensure!(!user.is_empty(), "missing account");
-        if matches!(request, SessionRequest::Jobs(Request::Status(_))) {
-            ensure!(
-                cert.valid_principals() == [format!("shellguard-status:{user}")]
-                    && cert.extensions().is_empty(),
-                "expected a dedicated status certificate"
-            );
-        } else if matches!(request, SessionRequest::Jobs(Request::Observe(..))) {
-            ensure!(
-                cert.valid_principals() == [format!("shellguard-observe:{user}")]
-                    && cert.extensions().is_empty(),
-                "expected a dedicated observe certificate"
-            );
-        } else {
-            ensure!(
-                cert.valid_principals().iter().any(|name| name == user),
-                "certificate does not name the requested account"
-            );
-            ensure!(
-                cert.extensions()
-                    .get("permit-pty")
-                    .is_some_and(String::is_empty),
-                "certificate does not permit a PTY"
-            );
-        }
+        policy(&cert)?;
 
         // Sample the certificate clock once so the inexpensive interval
         // check and full library validation below use the same instant.
@@ -384,11 +430,14 @@ impl Authority {
         // distinguishes a ShellGuard login from other uses of this key.
         let signature = SshSig::decode(&mut reader)?;
         reader.finish(())?;
+        // Keep the original login profile. Service signatures use a
+        // closed profile, including an empty SSHSIG reserved field.
         ensure!(
-            signature.namespace() == NAMESPACE
+            signature.namespace() == namespace
                 && signature.hash_alg() == HashAlg::Sha512
-                && signature.version() == SshSig::VERSION,
-            "unexpected login signature parameters"
+                && signature.version() == SshSig::VERSION
+                && (namespace == NAMESPACE || signature.reserved().is_empty()),
+            "unexpected SSHSIG parameters"
         );
 
         // Pair each signature with its own key. The CA signs the grant,
@@ -406,11 +455,11 @@ impl Authority {
             .context("invalid SSH certificate")?;
 
         // Verify with the certified key so the SSHSIG wrapper cannot select a signer.
-        let data = message(binding, challenge, user, &certificate, request)?;
+        let data = transcript(&certificate)?;
         let subject = PublicKey::new(cert.public_key().clone(), "");
         subject
-            .verify(NAMESPACE, &data, &signature)
-            .context("invalid ShellGuard login signature")?;
+            .verify(namespace, &data, &signature)
+            .context("invalid ShellGuard operation signature")?;
 
         // Only now can policy rely on this subject and its validity.
         warn_classical("authenticated user key", &cert.algorithm());
@@ -582,6 +631,32 @@ mod tests {
             key: key(2),
             certificate: builder.sign(&key(3))?.to_bytes()?,
         })
+    }
+
+    #[test]
+    fn a_reserved_principal_is_never_a_literal_login_account() -> Result<()> {
+        for name in [
+            "shellguard-network:alice",
+            "shellguard-observe:alice",
+            "shellguard-status:alice",
+        ] {
+            let mut cert = builder()?;
+            cert.valid_principal(name)?.extension("permit-pty", "")?;
+            let identity = identity(cert)?;
+            for request in [
+                SessionRequest::New(None),
+                SessionRequest::Jobs(Request::Window),
+            ] {
+                let proof = identity.sign(&[1; 32], &[2; 32], name, request)?;
+                assert!(
+                    authority(3)
+                        .verify_with_validity(&[1; 32], &[2; 32], name, &proof, request)
+                        .is_err(),
+                    "accepted {name} as a literal account for {request:?}"
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

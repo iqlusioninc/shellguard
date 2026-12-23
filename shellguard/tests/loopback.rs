@@ -6,6 +6,9 @@
 mod commands;
 #[path = "support/interactive.rs"]
 mod interactive;
+#[cfg(feature = "network")]
+#[path = "loopback/network.rs"]
+mod network;
 mod support;
 
 use anyhow::{Context, Result, ensure};
@@ -377,6 +380,7 @@ fn login_with_policy(identity: Identity, no_new_privs: bool) -> Result<()> {
     let mut lost_welcome = false;
     let mut drops = 0;
     let mut display = Vec::new();
+    let mut prepared = false;
     let mut sent = false;
     let mut restore = None;
     let mut closing = false;
@@ -439,7 +443,7 @@ fn login_with_policy(identity: Identity, no_new_privs: bool) -> Result<()> {
         }
         ensure!(display.len() < 128 * 1024, "unbounded client output");
         let seen = String::from_utf8_lossy(&display);
-        if !sent && seen.contains('$') {
+        if !prepared && seen.contains('$') {
             // Each test uses the same algorithm for the user and issuer.
             // A mixed deployment can therefore warn about either role alone.
             let warnings = seen.matches("is not post-quantum secure").count();
@@ -447,12 +451,20 @@ fn login_with_policy(identity: Identity, no_new_privs: bool) -> Result<()> {
             // Inspect the interactive shell itself, independently of PTY echo.
             #[cfg(target_os = "linux")]
             input.write_all(b"cat /proc/$$/status > shell-status; ")?;
-            // The command line itself never contains either expanded marker.
+            // Allow every part of the pasted command to be acknowledged.
+            // Otherwise a split PTY read can strand the rest of the line
+            // behind an ACK we drop until the line creates the witness.
             input.write_all(
-                b"printf 'old-%s\\n' frame; sleep 1; \
+                b"printf 'armed-%s\\n' frame; read -r trigger; \
+                  printf 'old-%s\\n' frame; sleep 1; \
                   printf '\\033[2J\\033[Hnew-%s\\n' frame; \
                   printf x >> witness\r",
             )?;
+            prepared = true;
+        }
+        if prepared && !sent && seen.contains("armed-frame") {
+            // A single byte triggers the screen change under reply loss.
+            input.write_all(b"\r")?;
             sent = true;
         }
         if restore.is_none() && witness.exists() {

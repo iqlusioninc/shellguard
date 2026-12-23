@@ -19,6 +19,18 @@ redraws. For a pipe, each end tracks how many bytes the other has accepted.
 **[Follow a shell from the first packet to the next network](docs/TOUR.md)**
 or [browse the documentation by topic](docs/README.md).
 
+The experimental [network feature](docs/NETWORK.md) is off by default.
+Build with `cargo build --locked -p shellguard -p sgd --features network`.
+Use the same SSH identity to [copy a file](docs/NETWORK.md#copy-a-regular-file-on-loopback)
+or [forward a loopback service](docs/NETWORK.md#forward-a-fixed-loopback-service).
+The user certificate grants forwarding, upload, and download independently
+of shell access. Both operators must also approve the exact operation.
+For [service-only access](docs/NETWORK.md#service-only-certificates), issue
+a dedicated network principal, especially if OpenSSH trusts the same CA.
+Established TCP connections can survive UDP roaming and
+[mutually confirmed rekeys](docs/NETWORK.md#roaming-and-rekey) within
+the original lease and certificate lifetime.
+
 ## Before you try it
 
 ShellGuard pairs one WireGuard peer with one unprivileged Unix account.
@@ -66,6 +78,7 @@ a MAC over delegated signatures.
 | --- | --- | --- | --- |
 | [shellguard](shellguard/README.md) | `sg` | Command line, terminal display, and pipe I/O | [![shellguard](https://img.shields.io/crates/v/shellguard.svg)](https://crates.io/crates/shellguard) |
 | [sgd](sgd/README.md) | `sgd` | Unprivileged listener, PTYs, commands, and cleanup | [![sgd](https://img.shields.io/crates/v/sgd.svg)](https://crates.io/crates/sgd) |
+| [shellguard-network](docs/NETWORK.md) | Optional Unix library | Service authorization, private TCP, loopback forwarding, and file I/O | Experimental |
 | [shellguard-client](shellguard-client/README.md) | [Rust library](https://docs.rs/shellguard-client) | Client login, handover, terminal input, and command streams | [![shellguard-client](https://img.shields.io/crates/v/shellguard-client.svg)](https://crates.io/crates/shellguard-client) |
 | [shellguard-server](shellguard-server/README.md) | [Rust library](https://docs.rs/shellguard-server) | Server admission, handover, session state, and command jobs | [![shellguard-server](https://img.shields.io/crates/v/shellguard-server.svg)](https://crates.io/crates/shellguard-server) |
 | [shellguard-protocol](shellguard-protocol/README.md) | [Rust library](https://docs.rs/shellguard-protocol) | WireGuard transport, SSH proofs, packet format, screens, and streams | [![shellguard-protocol](https://img.shields.io/crates/v/shellguard-protocol.svg)](https://crates.io/crates/shellguard-protocol) |
@@ -239,6 +252,8 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg jobs HOST ACTION` | [Submit, inspect or recover one operation](#recover-one-operation) on a dedicated listener. |
 | `sg jobs -i KEY HOST status JOB [--json]` | [Read lifecycle status](#grant-status-access) with a separately enrolled key. |
 | `sg jobs -i KEY HOST observe JOB` | [Follow stdout and stderr](#grant-output-observation) using a read-only observer key. |
+| `sg network --connect IP:PORT --user USER [-i KEY] ...` | Initiate one [network operation](docs/NETWORK.md) with an SSH user certificate. Requires the `network` feature. |
+| `sgd --user-ca CA --listen IP:PORT network --user USER ...` | Authorize one matching operation on a dedicated listener. Requires the `network` feature. |
 | `sgd --jobs` | Opt in to the one-operation experiment. Place `--jobs` before `privsep` when using a managed slot. |
 | `sgd init` | Create server keys and print the public key. |
 | `sgd [--listen IP:PORT]` | Listen as the current account until the last job closes. The default is `127.0.0.1:51821`. |
@@ -251,6 +266,11 @@ subcommand. The session options follow GNU Screen's conventions. Use
 specify a session. [OpenSSH's `ssh -S`](https://man.openbsd.org/ssh.1#S)
 selects a local control socket for connection sharing. ShellGuard reserves
 `-x` for future shared attachments.
+
+In the optional `network` commands, [OpenSSH's `-L` and `-R`](https://man.openbsd.org/ssh.1)
+select which end listens. ShellGuard requires the same option on **both**
+ends with explicit IPv4 loopback addresses. Every local process that can
+connect to the listener can use the forward.
 
 Each endpoint needs the other endpoint's authenticated public key in
 `peer.pub`. Use independent keys for the endpoints. Keep each configuration

@@ -55,6 +55,16 @@ verify workflow '{
     "workflow::proofs::success_matches_shikaku": 6
 }' cargo kani --lib --no-default-features -p shellguard-client --harness success_matches_shikaku
 
+verify network '{
+    "network::proofs::permissions_match_shikaku": 6,
+    "network::proofs::effect_matches_shikaku": 12,
+    "network::proofs::confirmed_matches_shikaku": 5,
+    "network::proofs::live_matches_shikaku": 6,
+    "network::proofs::tuples_match_shikaku": 7,
+    "network::proofs::dial_claims_are_permanent_and_independent": 4
+}' cargo kani --lib --no-default-features --features network \
+    -p shellguard-protocol --harness network::proofs
+
 verify resume '{
     "signals::resume::proofs::shikaku_matches_resume_transition": 5
 }' cargo kani --lib --no-default-features --features terminal \

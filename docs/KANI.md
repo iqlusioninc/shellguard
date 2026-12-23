@@ -20,7 +20,8 @@ bash scripts/kani.sh
 [CI](../.github/workflows/kani.yml) pins the Linux bundle and verifies its
 digest. The [script](../scripts/kani.sh) runs the launch policy directly,
 then the protocol and server proofs with default features disabled.
-Separate runs enable `terminal` for the resume, input, session and detach proofs.
+Separate runs enable `network` for service checks and `terminal` for the
+resume, input, session and detach proofs.
 Ordinary builds need no Kani dependency.
 
 Every harness includes `kani::cover!` checks. For example, the status
@@ -44,6 +45,64 @@ each. Update that list alongside new or renamed proofs.
 | [Status retry](../shellguard-server/src/jobs/proofs.rs) | A receipt can disclose a snapshot only for its original window and job. After retirement, a fresh query sees the change and a retry retains the earlier answer. Expiry and revocation disable both receipts. |
 | [Status cache](../shellguard-server/src/login/proofs.rs) | Recording a status decision preserves the pending owner Welcome and ordinary reply. Only a receipt for the signed job can survive as a successful reader decision. The reader and owner have independent retry deadlines and certificate intervals. |
 | [Workflow success](../shellguard-client/tests/shikaku/README.md) | Activity and workflow completion agree with Shikaku on success for an owner command report. Success requires exit zero, uninterrupted collection, consistent stream positions and two final lengths. Unread output is allowed. |
+
+## Private TCP services
+
+Run the [six checks](../shellguard-protocol/src/network/proofs.rs) with
+
+```sh
+cargo kani --lib --no-default-features --features network \
+  -p shellguard-protocol --harness network::proofs
+```
+
+* **Certificate permissions.** For any principal matches, extension flags,
+  and requested operation, compare [`Permissions::allows`](../shellguard-protocol/src/network.rs)
+  with the [permission policy](../shellguard-protocol/tests/shikaku/permissions.shk).
+  An account match and PTY permission are both necessary for a shell.
+  Each service requires an eligible principal and its own extension.
+  Clearing unrelated flags preserves the decision. The unwind bound of
+  22 covers all 21 instructions and the final loop test. Certificate
+  parsing, flag extraction, and local approval are outside this proof.
+* **Host effects.** Given an authorized operation and either host role,
+  independently propose an action and a 16-bit port or 64-bit byte count.
+  The [effect policy](../shellguard-protocol/tests/shikaku/effect.shk)
+  accepts exactly when [`Operation::effect`](../shellguard-protocol/src/network.rs)
+  returns that proposal. For every accepted proposal, the role and
+  action must also imply the permission selected by `Operation::permission`.
+  Covers require all eight successful roles and
+  rejection of a swapped port, a reversed transfer, a changed high length
+  bit, and a port used as a file length. The unwind bound of 56 covers
+  all 55 instructions. This check assumes the operation and role are
+  authentic. It excludes file paths and execution of the effect.
+* **Reciprocal handover.** Compare [`confirmed`](../shellguard-protocol/src/network.rs)
+  with [Shikaku](../shellguard-protocol/tests/shikaku/confirmed.shk) for
+  arbitrary 32-byte bindings. The receipt for our proof and the verified
+  peer proof must both name the current sending binding. Its absence
+  denies resumption. The unwind bound of 33 covers the binding comparisons
+  and all 17 instructions. Each handover maintains its own epoch.
+* **Lease and binding.** Compare [`live`](../shellguard-protocol/src/network.rs)
+  with [Shikaku](../shellguard-protocol/tests/shikaku/live.shk) for any two
+  32-byte bindings, observed binding availability, revocation flag and two
+  64-bit millisecond values. Both halves must match. Reaching the lease
+  deadline denies delivery. The unwind bound of 33 covers the full binding
+  comparison and the 16-instruction policy.
+* **Tuples.** The [sender policy](../shellguard-protocol/tests/shikaku/network.shk)
+  selects setup traffic by WireGuard role and forwarding traffic by host
+  role. Compare both the sender's egress and the receiver's ingress with
+  that decision for all pairs of 16-bit ports and all three Boolean flags.
+  The unwind bound of 46 covers 45 instructions and the final loop test.
+* **Dial budget.** Construction leaves all eight ports unspent. For every
+  prior bitmap and every 16-bit source port, one claim may spend only the
+  selected port. An invalid or repeated claim fails without changing any
+  slot. The unwind bound of nine covers all eight slots.
+
+These are local decisions. The adapter must authenticate the service,
+validate the proof and receipt, supply the actual binding, clocks and
+roles, keep one dial budget per forward across moves and check the grant
+before each effect. The harnesses exclude
+packet parsing, TCP state, host I/O, the timing of cancellation and the
+transport's final batch check. See the [fixture notes](../shellguard-protocol/tests/shikaku/README.md#private-network-policies)
+for reproduction and negative controls.
 
 ## Comparing status decisions with Shikaku
 

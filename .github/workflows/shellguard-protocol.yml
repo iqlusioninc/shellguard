@@ -49,10 +49,20 @@ jobs:
           927dbe62551df9fe7484e039367c593737317035dff816c9946667a5df5306d8  success.shk
           c65b846d8de71471ebecc1074d3ed5b27736c595a2cc1612689c0640d1cc2cf6  success.shkc
           EOF
-      - name: Check the OSC 7577 Shikaku source and program
+      - name: Check the OSC 7577 and network Shikaku policies and bytecode
         working-directory: shellguard-protocol/tests/shikaku
         run: |
           sha256sum --check <<'EOF'
+          ead97d60a0dde6dc26c561222b430d4657333691624ac8e5e3de2beaff7c061c  confirmed.shk
+          3745008ca17cc8cf8d861ed2a648739c032cdf797838211588e5fb2b7535686f  confirmed.shkc
+          1d6b8ae9b2f51cc7aa01fe88a1d6ab4baf11512937c4a04564b805545821b145  effect.shk
+          a4316bbbb65421bb13f20fd1cd0f308c2997de220db190d29bbb849f2d726243  effect.shkc
+          36a37d2f701b3df2dea4694a9053602538be58d675360a70fa139c382e435126  live.shk
+          b97b4ae4c9cf1a5966e7416cc52a5d6c609f9393adac8438204c15fe9df83981  live.shkc
+          73cef17483354c1ed3e123ad9f99d04534386b77d4cabdd88c287b1ff2f749bc  network.shk
+          2aba0881b9b9d7aad3fd135b3280caff69423c01487283693f97d5e56104fa9a  network.shkc
+          179bbdf3c7c7e31e2891d9e6de4bdabdeb51242013124151646d9e016d64e0ce  permissions.shk
+          2ff1d630ddd3c65d9cf029696d8b22929070ee633dce31dc9467bd3ecdfe2609  permissions.shkc
           5f9f86136923cc319e8c87205e9807c4538db03343ace93f03e9591abf1037a6  resume.shikaku
           97c73ca346a978b3b61156d27fa4d20c1812da2364a60a5d009c8ea02aaa7167  resume.shk
           EOF
@@ -82,3 +92,5 @@ jobs:
             -p shellguard-protocol -p shellguard-client -p shellguard-server
           cargo check --locked --target thumbv7em-none-eabi --no-default-features --features ml-kem \
             -p shellguard-protocol -p shellguard-client -p shellguard-server
+          cargo check --locked --target thumbv7em-none-eabi --no-default-features --features network \
+            -p shellguard-protocol

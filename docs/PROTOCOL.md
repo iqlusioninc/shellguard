@@ -44,6 +44,15 @@ a monotonic clock. Certificate times use Unix seconds.
 
 ## Transport
 
+The optional [private TCP profile](NETWORK.md#private-wire-profile)
+runs in separate service processes. The client signs the service request
+with its certified SSH identity. The server applies the service's own
+authorization rules. Both endpoints reuse `Welcome` and the
+[handover](#handover) messages with independent attachment credentials
+for each direction. This profile defines no new V0.1 messages or login
+permissions. Ordinary receivers continue to require the IPv6 envelope
+specified here.
+
 The client initiates a [WireGuard](https://www.wireguard.com/protocol/)
 handshake over UDP, by default to port 51821. Each endpoint pins the
 other's static public key. The reference implementation configures no
@@ -240,7 +249,9 @@ all of the following.
 1. The issuer matches the pinned CA by SHA-256 fingerprint, and the
    certificate signature verifies with that key. The certificate is a
    user certificate and explicitly names the nonempty server account
-   among its principals. It has no critical options and includes the
+   among its principals. Account names exclude NUL and colon, so a
+   scoped principal cannot double as a literal account. The certificate
+   has no critical options and includes the
    `permit-pty` extension with a zero-byte payload, even for commands.
    A nested empty SSH string has a four-byte payload and does not qualify.
 2. The time satisfies `valid_after <= now < valid_before`. Recheck this
