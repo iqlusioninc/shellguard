@@ -680,6 +680,21 @@ shell closes. New logins are disabled during this window.
 The limit applies per listener. There is no host-wide UID lock or recovery
 after the server restarts.
 
+### Synchronized scrollback
+
+Start the listener with `sgd --scrollback-lines 1000` to retain the newest
+1,000 primary-screen rows per PTY, including while detached. The default
+is zero. The maximum is 4,096 rows. At 200 columns and 32 bytes per cell,
+4,096 full rows hold 25 MiB of cell data per PTY before allocation overhead.
+History can contain sensitive text that has left the live screen.
+
+An embedded terminal opts in with `Host::scrollback_lines` and requests
+the depth it needs with `Host::scrollback_depth`. Wake the driver when the
+user scrolls. The `Host::scrollback` callback borrows complete plain-text
+rows and their soft-wrap flags. Drop cached copies when the generation
+changes or the attachment ends. See the [wire rules](docs/PROTOCOL.md#scrollback).
+The interactive `sg` client continues to request live repaints only.
+
 ### Program resume hints
 
 `sg -r` reattaches to a live shell. A separate, optional feature lets a
@@ -900,8 +915,8 @@ fixed timers. It has no local echo prediction or Mosh wire compatibility.
   verification, revocation list, PAM integration, or account switching.
   Certificate expiry stops attachment I/O and handovers. A valid new
   certificate for the same subject can resume a surviving shell.
-- Terminal support is limited to 200 columns by 80 rows with no scrollback
-  synchronization. The emulator reproduces cells, cursor, attributes,
+- Live terminals are limited to 200 columns by 80 rows. Scrollback omits
+  colors and other attributes. The live emulator reproduces cells, cursor, attributes,
   application keypad and cursor modes, and bracketed paste. Large pastes
   are limited by stop-and-wait latency and the local TTY's finite buffer.
 - Interactive login suppresses echo while awaiting authentication. Queued

@@ -2,8 +2,12 @@
 //! a malformed repaint or a cancellation can land at a precise transition.
 use anyhow::{Result, bail, ensure};
 use shellguard::{
-    client::terminal::Record,
-    protocol::{Chunk, Delivery, Hash, Msg, Packet, Scope, SessionRequest, parse},
+    client::terminal::{Record, Scrollback},
+    protocol::{
+        Chunk, Delivery, Hash, Msg, Packet, Scope, SessionRequest,
+        history::{Frame, Window},
+        parse,
+    },
     tokio::{
         Cancellation, Decision, Link,
         terminal::{End, Event, Host, Input},
@@ -140,6 +144,103 @@ async fn session(pane: &mut Pane, frame: &[u8]) -> Result<End> {
     };
     let (end, ()) = timeout(LIMIT, async { tokio::try_join!(client, server) }).await??;
     Ok(end)
+}
+
+#[derive(Default)]
+struct Reader {
+    received: bool,
+}
+
+impl Host for Reader {
+    fn input(&mut self) -> Result<Option<Input>> {
+        Ok(self.received.then_some(Input::Detach))
+    }
+
+    fn event(&mut self, _: Event) -> Result<()> {
+        Ok(())
+    }
+
+    fn scrollback_lines(&self) -> u16 {
+        8
+    }
+
+    fn scrollback_depth(&self) -> u16 {
+        1
+    }
+
+    fn scrollback(&mut self, view: &Scrollback) -> Result<()> {
+        if let Some(row) = view.get(3) {
+            ensure!(row.text == "a" && row.wrapped);
+            self.received = true;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn scrollback_retries_a_lost_page_without_typing() -> Result<()> {
+    let (mut a, mut peer) = super::pair().await?;
+    a.connect()?;
+    let client = async {
+        let sign = |_: &Hash, _: &Hash, _: SessionRequest| Ok(vec![1]);
+        let Decision::Attached(terminal) = a
+            .terminal(SHELL, (80, 24), Cancellation::default(), sign)
+            .await?
+        else {
+            bail!("terminal refused");
+        };
+        terminal.run(&mut Reader::default()).await
+    };
+    let server = async {
+        let binding = challenge(&mut peer).await?;
+        let mut dropped = None;
+        let window = Window {
+            generation: 1,
+            first: 2,
+            end: 4,
+        };
+        loop {
+            let (source, packet) = receive(&mut peer).await?;
+            ensure!(source == binding);
+            let msg = match parse(&packet) {
+                Some(Msg::Proof(id, [1])) => Msg::Welcome(id, SCOPE.id, 2, &[5; 32]),
+                Some(Msg::Pull(SCOPE, _)) => Msg::Current(SCOPE),
+                Some(Msg::HistoryPull(SCOPE, p)) if p.before == 0 => {
+                    ensure!(p.lines == 8);
+                    Msg::HistoryFrame(
+                        SCOPE,
+                        Frame {
+                            window,
+                            ..Frame::default()
+                        },
+                    )
+                }
+                Some(Msg::HistoryPull(SCOPE, p)) => {
+                    ensure!(p.known == window && p.before == 4 && p.count == 1);
+                    if dropped.is_none() {
+                        dropped = Some(p);
+                        continue;
+                    }
+                    ensure!(dropped == Some(p));
+                    Msg::HistoryFrame(
+                        SCOPE,
+                        Frame {
+                            window,
+                            before: 4,
+                            offset: 0,
+                            bytes: b"\x80\x01a",
+                        },
+                    )
+                }
+                Some(Msg::Detach(SCOPE)) => return reply(&mut peer, binding, Msg::Detached(SCOPE)),
+                _ => bail!("unexpected record during history read"),
+            };
+            reply(&mut peer, binding, msg)?;
+        }
+    };
+    let (end, ()) = timeout(LIMIT, async { tokio::try_join!(client, server) }).await??;
+    ensure!(matches!(end, End::Detached));
+    Ok(())
 }
 
 #[tokio::test]

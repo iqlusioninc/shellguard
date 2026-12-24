@@ -23,6 +23,8 @@ pub struct ServerLink {
     deferred: bool,
     #[cfg(test)]
     pub(crate) frame_attempts: usize,
+    #[cfg(test)]
+    pub(crate) history_attempts: usize,
 }
 
 impl ServerLink {
@@ -32,6 +34,8 @@ impl ServerLink {
             deferred: false,
             #[cfg(test)]
             frame_attempts: 0,
+            #[cfg(test)]
+            history_attempts: 0,
         }
     }
 
@@ -89,6 +93,10 @@ impl ReplyPath {
         #[cfg(test)]
         if matches!(&message, Msg::Frame(..)) {
             link.frame_attempts += 1;
+        }
+        #[cfg(test)]
+        if matches!(&message, Msg::HistoryFrame(..)) {
+            link.history_attempts += 1;
         }
         let result = link.endpoint.send_on(self.0, &message)?;
         link.deferred |= !matches!(result, Delivery::Sent(_));

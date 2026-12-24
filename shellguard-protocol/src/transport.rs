@@ -1230,6 +1230,7 @@ mod tests {
                 },
             ),
             Msg::Current(scope),
+            Msg::HistoryFrame(scope, Default::default()),
             Msg::Detached(scope),
             Msg::Closed(scope, 1),
             Msg::MoveChallenge(id, [1; 32]),

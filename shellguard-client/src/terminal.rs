@@ -51,6 +51,10 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
+mod scrollback;
+
+pub use scrollback::{Row, Scrollback};
+
 use crate::RETRY;
 use alloc::{boxed::Box, vec::Vec};
 use anyhow::{Context, Result, bail, ensure};
@@ -120,6 +124,7 @@ pub struct Terminal {
     id: Id,
     approved: Point,
     viewer: Viewer,
+    history: Scrollback,
     seq: u64,
     pending: Option<Record>,
     signal_rev: u64,
@@ -132,10 +137,18 @@ pub struct Terminal {
 impl Terminal {
     /// Start at epoch zero on the authenticated welcome binding.
     pub fn new(session: Id, binding: Hash, now: Duration) -> Self {
+        Self::with_scrollback(session, binding, now, 0)
+    }
+
+    /// Subscribe to at most `lines` primary history rows. A zero limit
+    /// leaves the ordinary terminal wire traffic unchanged. Call
+    /// [Self::request_scrollback] to fetch the portion needed for display.
+    pub fn with_scrollback(session: Id, binding: Hash, now: Duration, lines: u16) -> Self {
         Self {
             id: session,
             approved: Point { binding, epoch: 0 },
             viewer: Viewer::default(),
+            history: Scrollback::new(lines),
             seq: 1,
             pending: None,
             signal_rev: 0,
@@ -144,6 +157,21 @@ impl Terminal {
             next_pull: now,
             next_input: now,
         }
+    }
+
+    /// Borrow the cache associated with this attachment only.
+    pub fn scrollback(&self) -> &Scrollback {
+        &self.history
+    }
+
+    /// Set the desired depth beneath the live grid, within the local limit.
+    pub fn request_scrollback(&mut self, depth: u16) {
+        self.history.request(depth);
+    }
+
+    /// Check whether the host should refresh its view, including after a clear.
+    pub fn scrollback_changed(&mut self) -> bool {
+        self.history.take_changed()
     }
 
     fn scope(&self) -> Scope {
@@ -172,6 +200,12 @@ impl Terminal {
         let scope = self.scope();
         let mut event = Event::None;
         match message {
+            Msg::HistoryFrame(s, frame) if s == scope => {
+                // Background reads never acknowledge input, count as live
+                // screen contact or alter the current repaint schedule.
+                self.history.accept(frame);
+                return Ok(Event::None);
+            }
             Msg::Frame(s, part) if s == scope => {
                 // The viewer needs a complete image before the host can
                 // validate a repaint. A chunk boundary can fall inside
@@ -241,10 +275,12 @@ impl Terminal {
     /// for a binding, an overdue key must not keep the host awake.
     pub fn deadline(&self, ready: bool) -> Duration {
         let next = self.next_pull.min(self.last_reply.saturating_add(IDLE));
-        if ready && self.pending() {
+        if !ready {
+            next
+        } else if self.pending() {
             next.min(self.next_input)
         } else {
-            next
+            next.min(self.history.deadline())
         }
     }
 
@@ -277,6 +313,7 @@ impl Terminal {
         // so the server can finish its pending write or repeat its ACK.
         self.approved = confirmed;
         self.viewer = Viewer::default();
+        self.history.moved();
         // The same PTY survives. A repeated snapshot on the new epoch
         // merits another ACK, but must not replay a notification.
         self.pending_signal_ack = None;
@@ -332,8 +369,18 @@ impl Terminal {
             }
         }
         if now >= self.next_pull {
-            send(binding, Msg::Pull(scope, self.viewer.request_at(now)))?;
+            let sent = send(binding, Msg::Pull(scope, self.viewer.request_at(now)))?;
             self.next_pull = now.saturating_add(RETRY);
+            if sent != Delivery::Sent(binding) {
+                return Ok(());
+            }
+        }
+        // Input and live repaints have priority. Retrieve at most one
+        // history page per turn and never queue it behind a blocked key.
+        if !self.pending()
+            && let Some(pull) = self.history.pull(now)
+        {
+            send(binding, Msg::HistoryPull(scope, pull))?;
         }
         Ok(())
     }
@@ -421,6 +468,47 @@ mod tests {
     const START: Duration = Duration::from_secs(7);
     const FIRST: Scope = Scope { id: ID, epoch: 0 };
     const NEXT: Scope = Scope { id: ID, epoch: 1 };
+
+    #[test]
+    fn history_needs_both_bindings_and_the_live_scope() -> Result<()> {
+        use shellguard_protocol::history::{Frame, Window};
+
+        let mut shell = Terminal::with_scrollback(ID, A, START, 3);
+        let frame = Frame {
+            window: Window {
+                generation: 1,
+                first: 0,
+                end: 1,
+            },
+            ..Frame::default()
+        };
+        shell.request_scrollback(1);
+        shell.transmit(START, |_, _| Ok(Delivery::Sent(A)))?;
+        for (received, local, scope) in [(B, A, FIRST), (A, B, FIRST), (A, A, NEXT)] {
+            shell.accept(
+                START,
+                received,
+                Some(local),
+                Msg::HistoryFrame(scope, frame),
+            )?;
+            assert!(!shell.scrollback_changed());
+        }
+        shell.accept(START, A, Some(A), Msg::HistoryFrame(FIRST, frame))?;
+        assert!(shell.scrollback_changed());
+        assert_eq!(shell.scrollback().available(), 0..1);
+
+        shell.moved(
+            Point {
+                binding: B,
+                epoch: 1,
+            },
+            START,
+        );
+        assert!(shell.scrollback_changed());
+        shell.accept(START, B, Some(B), Msg::HistoryFrame(FIRST, frame))?;
+        assert_eq!(shell.scrollback().generation(), 0);
+        Ok(())
+    }
 
     #[test]
     fn only_an_approved_path_wakes_for_pending_input() -> Result<()> {

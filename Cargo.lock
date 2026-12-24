@@ -771,9 +771,9 @@ dependencies = [
 
 [[package]]
 name = "iq-vt100"
-version = "0.18.0"
+version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc5df2a75de49eba8631aa358ac9303a2c914a3fd41a443ac3340908b9e7906a"
+checksum = "76f3759a423bbc7f8bccb6d7791f022beeb5816e5140c4389475a21adb4c18f9"
 dependencies = [
  "itoa",
  "unicode-width",

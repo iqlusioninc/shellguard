@@ -36,23 +36,38 @@ use anyhow::{Context, Result, bail, ensure};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::unistd::{Uid, User};
 use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
-use shellguard_protocol::signals::{ResumeContext, SignalParser, TerminalSignals};
+use shellguard_protocol::{
+    MAX_INPUT,
+    history::{Frame, Pull},
+    signals::{ResumeContext, SignalParser, TerminalSignals},
+};
 use zeroize::Zeroizing;
+
+mod history;
+
+type Parser = vt100::Parser<history::Cursor>;
 
 const DRAIN_BUDGET: Duration = Duration::from_millis(2);
 
 /// Never use a partially updated screen after an unwinding panic. Discard
 /// the parser and let the session owner close the PTY on the resulting error.
 /// This boundary requires unwinding and cannot contain process aborts.
-struct Emulator(Option<vt100::Parser>);
+struct Emulator(Option<Parser>);
 
 impl Emulator {
-    fn new(rows: NonZeroU16, cols: NonZeroU16) -> Result<Self> {
-        catch_unwind(|| Self(Some(vt100::Parser::new(rows, cols, 0))))
-            .map_err(|_| anyhow::anyhow!("terminal emulator initialization failed"))
+    fn new(rows: NonZeroU16, cols: NonZeroU16, lines: u16) -> Result<Self> {
+        catch_unwind(|| {
+            Self(Some(Parser::new_with_callbacks(
+                rows,
+                cols,
+                usize::from(lines),
+                history::Cursor::new(lines),
+            )))
+        })
+        .map_err(|_| anyhow::anyhow!("terminal emulator initialization failed"))
     }
 
-    fn with<T>(&mut self, op: impl FnOnce(&mut vt100::Parser) -> T) -> Result<T> {
+    fn with<T>(&mut self, op: impl FnOnce(&mut Parser) -> T) -> Result<T> {
         let parser = self.0.as_mut().context("terminal emulator unavailable")?;
         // The parser and its pending input both belong to this PTY. After
         // an unwind neither will be used again. Keep the payload out of
@@ -156,12 +171,13 @@ impl Terminal {
         reaper: &Reaper,
         grant: &Validity,
         programs: &ResumePrograms,
+        lines: u16,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if reaper.split() {
             ensure!(programs.is_empty(), "resume hints unavailable in privsep");
             let (cols, rows) = dimensions(cols, rows)?;
-            let emulator = Emulator::new(rows, cols)?;
+            let emulator = Emulator::new(rows, cols, lines)?;
             let slot = reaper.take_slot()?;
             let (master, slave) = slot.open_pty()?;
             let master = Self::prepare(master, cols, rows)?;
@@ -175,7 +191,7 @@ impl Terminal {
         let mut cmd = Worker::command()?;
         configure(&mut cmd)?;
         cmd.arg("--interactive").env("TERM", "xterm-256color");
-        Self::start(cols, rows, cmd, reaper, grant, programs)
+        Self::start(cols, rows, cmd, reaper, grant, programs, lines)
     }
 
     fn start(
@@ -185,9 +201,10 @@ impl Terminal {
         reaper: &Reaper,
         grant: &Validity,
         programs: &ResumePrograms,
+        lines: u16,
     ) -> Result<Self> {
         let (cols, rows) = dimensions(cols, rows)?;
-        let emulator = Emulator::new(rows, cols)?;
+        let emulator = Emulator::new(rows, cols, lines)?;
         let pair = nix::pty::openpty(None, None)?;
         for fd in [&pair.master, &pair.slave] {
             rustix::io::fcntl_setfd(fd, rustix::io::FdFlags::CLOEXEC)?;
@@ -261,7 +278,8 @@ impl Terminal {
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         let (cols, rows) = dimensions(cols, rows)?;
         tcsetwinsize(self.reader.get_ref(), size(cols, rows))?;
-        self.emulator.with(|parser| parser.set_size(rows, cols))
+        self.emulator
+            .with(|parser| history::resize(parser, rows, cols))
     }
 
     /// With job control, a foreground pipeline gets the terminal until
@@ -280,6 +298,17 @@ impl Terminal {
     /// can then omit bytes already present in the viewer's acknowledged image.
     pub fn snapshot(&mut self) -> Result<Vec<u8>> {
         self.emulator.with(|parser| render(parser.screen()))
+    }
+
+    /// Borrow rows only while building this one response. The returned
+    /// bytes live in the caller's packet buffer, independent of the grid.
+    pub(super) fn history<'a>(
+        &mut self,
+        pull: Pull,
+        out: &'a mut [u8; MAX_INPUT],
+    ) -> Result<Option<Frame<'a>>> {
+        self.emulator
+            .with(move |parser| history::reply(parser, pull, out))?
     }
 
     #[cfg(test)]
@@ -356,7 +385,7 @@ enum Drain {
 /// time after each byte. One parser operation can still overrun this
 /// cooperative budget.
 fn drain(
-    parser: &mut vt100::Parser,
+    parser: &mut vt100::Parser<impl vt100::Callbacks>,
     signals: &mut SignalParser,
     resume: Option<(&ResumeSession, u64)>,
     reader: &mut impl BufRead,
@@ -473,6 +502,7 @@ fn test_terminal_with_programs(
         &Reaper::default(),
         &Validity(0..u64::MAX),
         programs,
+        0,
     )
 }
 
@@ -495,6 +525,7 @@ mod tests {
             &Reaper::default(),
             &Validity(0..1),
             &demo_programs(),
+            0,
         );
         assert!(matches!(result, Err(e) if e.to_string() == "expired shell grant"));
         Ok(())
@@ -533,7 +564,7 @@ mod tests {
         // drain and snapshot operations that drive a real ShellGuard PTY.
         for (cols, rows) in [(1, 2), (80, 24)] {
             let (cols, rows) = dimensions(cols, rows)?;
-            let mut emulator = Emulator::new(rows, cols)?;
+            let mut emulator = Emulator::new(rows, cols, 0)?;
             let line = format!(
                 "{}\u{2764}\u{fe0f}",
                 "x".repeat(usize::from(cols.get()) - 1)

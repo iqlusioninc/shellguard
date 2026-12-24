@@ -11,6 +11,7 @@ fn fabricate(request: OwnerRequest, stamp: Tenure, path: ReplyPath, scope: Scope
 
 fn bypass(s: &mut Sessions, link: &mut ServerLink, request: OwnerRequest, path: ReplyPath, msg: Msg<'_>) {
     let _ = s.terminals.entries[0].terminal.input(b"x"); //~ E0616
+    let _ = s.terminals.entries[0].terminal.history(Default::default(), &mut [0; 960]); //~ E0616
     let _ = &mut s.terminals.instances; //~ E0616
     let _ = s.route(link, path, msg); //~ E0624
     let _ = s.finish_terminal(0, link); //~ E0624

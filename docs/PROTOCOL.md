@@ -151,10 +151,12 @@ In the message tables, C denotes the client and S the server.
 | 24 | Both | `Pipe(scope: Scope, message: PipeMessage)` |
 | 28 | S | `Signals(scope: Scope, signals: TerminalSignals)` |
 | 29 | C | `SignalsAck(scope: Scope, rev: u64)` |
+| 30 | C | `HistoryPull(scope: Scope, pull: HistoryPull)` |
+| 31 | S | `HistoryFrame(scope: Scope, frame: HistoryFrame)` |
 
 Tags 25, 26, and 27 use the [experimental jobs envelope](#experimental-job-operations).
-[Terminal signals](#terminal-signals) use tags 28 and 29 with the ordinary
-V0.1 marker.
+[Terminal signals](#terminal-signals) and [scrollback](#scrollback)
+use tags 28 through 31 with the ordinary V0.1 marker.
 
 The server echoes a `Ping` identifier in `Pong`. This exchange grants no
 access to jobs or inventory. Generate each new `Id`, challenge nonce, and
@@ -360,9 +362,9 @@ Unknown and mismatched scopes receive the same `Unavailable(scope)` reply,
 subject to the bounded detach and close receipts below.
 
 The only scoped client request for a command is `Pipe`. Shells accept
-`Input`, `Resize`, `Pull`, `SignalsAck`, `Detach`, and `Close`. A request for
-the wrong kind of job MUST NOT confirm the attachment or refresh its
-contact timer.
+`Input`, `Resize`, `Pull`, `HistoryPull`, `SignalsAck`, `Detach`, and `Close`.
+A request for the wrong kind of job MUST NOT confirm the attachment or
+refresh its contact timer.
 
 In `sgd`, contact starts at attachment. Authorized shell requests and
 command `Input` or `Poll` messages refresh it, including duplicates.
@@ -507,6 +509,65 @@ copying. The prefix and suffix together MUST fit the base, and the complete
 image MUST fit 2,097,152 bytes. A chunk can split a UTF-8 character or
 terminal operation. Render only a complete, validated image. After 800 ms
 without progress, `sg` abandons that ID and pulls again with `seen` intact.
+
+### Scrollback
+
+A shell MAY retain physical rows that leave its primary screen. Only the
+current authorized PTY driver can request them. Recheck the instance,
+tenure, certificate, scope, and binding before each disclosure. Pipe
+collectors, status readers, and job observers have no history access.
+History never acknowledges input or changes the live screen base.
+
+| Record | Fields in wire order |
+| --- | --- |
+| Window | `generation: u64, first: u64, end: u64` |
+| HistoryPull | `lines: u16, known: Window, before: u64, offset: u16, count: u8` |
+| HistoryFrame | `window: Window, before: u64, offset: u16, bytes: bytes` |
+
+The client opts in with a fixed limit of 1 to 4,096 rows and an all-zero
+initial window. Without a subscription the server sends no history.
+The server bounds retention independently. A smaller viewer limit narrows
+the visible suffix without truncating the PTY's history. A disabled
+listener returns an empty window. A peer that ignores these messages
+continues ordinary screen synchronization. The reference client makes
+at most three initial attempts on each binding.
+
+Row numbers start at zero. A positive generation identifies a sequence
+of immutable rows in one attachment. Both bounds of `[first, end)` can
+only increase within that generation. The server advances the generation
+on primary history erase, reset, resize, or a change of the visible
+screen between reads. The alternate screen has an empty window. Counters
+MUST NOT wrap. On a newer generation, discard cached rows and outstanding
+requests. On eviction, discard rows below `first` and any partial request
+crossing that boundary. A gap is missing history, never a blank row.
+Discard state on rekey and attachment retirement. A fresh driver can
+read only the rows still retained by its authorized PTY. Remote clears
+cannot revoke copies a recipient has already made.
+
+A pull with zero `before`, `offset`, and `count` subscribes to changes and
+acknowledges `known`. Reply with metadata alone (zero cursor and empty
+bytes) if the bounds differ. Until acknowledged, the server can repeat
+the latest metadata alongside an ordinary screen pull. No independent
+poll timer is required. A client ignores older bounds and acknowledges
+duplicate notifications.
+
+For data, ask for 1 to 32 rows starting at `before - 1` and proceeding
+backwards. The entire range MUST fall within the known and current
+windows of the same generation. A stale read returns current metadata
+alone. A data reply echoes the cursor and carries at most 960 bytes.
+Every row starts with a big-endian two-byte length. Bit 15 records a soft
+wrap into the following physical row. The low 15 bits count up to 4,400
+UTF-8 bytes. This inner header has a fixed size even though the outer
+message uses postcard. Preserve blanks and omit wide continuation cells.
+Reject invalid UTF-8 and control characters. Treat text as untrusted
+display data. Never replay it as PTY input or terminal controls.
+
+The offset includes the header and can split even a single character.
+After a complete row, decrement `before` and `count` and reset the offset.
+Otherwise advance the offset by the bytes received for the partial row.
+Keep one read outstanding. Retry the same cursor on loss and accept only
+matching responses on the approved binding and scope. Publish complete
+rows only. Give live input and screen traffic priority.
 
 ### Terminal signals
 
@@ -890,6 +951,17 @@ check both directions.
 | Signals | `53 47 05 1c I 03 05 01 02 01 00 01 04 64 65 6d 6f 00 01 02 6f 6b 00 00 00 00` |
 | Signals with profile `demo` | `53 47 05 1c I 03 06 00 00 01 04 64 65 6d 6f 64 01` |
 | SignalsAck | `53 47 05 1d I 03 05` |
+
+### Scrollback vectors
+
+With the same `I` and epoch as above, request two rows from window
+`[2, 4)` of generation 1 with a local limit of eight. Row 3 contains
+a soft-wrapped `a`, and row 2 is empty.
+
+| Message | Hex bytes |
+| --- | --- |
+| HistoryPull | `53 47 05 1e I 03 08 01 02 04 04 00 02` |
+| HistoryFrame | `53 47 05 1f I 03 01 02 04 04 00 05 80 01 61 00 00` |
 
 ### Command and recovery
 
