@@ -1,0 +1,40 @@
+[package]
+name = "iq-vt100"
+version = "0.18.2"
+authors = ["Jesse Luehrs <doy@tozt.net>"]
+edition.workspace = true
+rust-version = "1.85"
+description = "VT100 terminal emulation, scrollback, and incremental screen updates for Rust"
+readme = "README.md"
+documentation = "https://docs.rs/iq-vt100"
+keywords = ["terminal", "vt100", "ansi", "scrollback", "shellguard"]
+categories = ["command-line-interface", "encoding", "no-std"]
+license = "MIT"
+repository = "https://github.com/iqlusioninc/shellguard"
+include = ["src/**/*", "LICENSE", "README.md", "CHANGELOG.md"]
+
+[lib]
+name = "vt100"
+
+[features]
+default = ["std"]
+std = ["vte/std"]
+
+[dependencies]
+embedded-io = { version = "0.7.1", optional = true }
+itoa = "1.0.18"
+unicode-width = "0.2.2"
+vte = { version = "0.15.0", default-features = false }
+
+[dev-dependencies]
+quickcheck = "1.1"
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { version = "0.31.3", features = ["term"] }
+terminal_size = "0.4.4"
+
+[lints]
+workspace = true

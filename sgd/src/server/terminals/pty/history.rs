@@ -125,6 +125,33 @@ mod tests {
     }
 
     #[test]
+    fn one_row_history_distinguishes_soft_wrap_from_newline() -> Result<()> {
+        // Both inputs leave Z on screen and the same two rows in history.
+        // History sends F first. The high bit of the length for abcde tells
+        // the viewer whether to join that row to F when copying text.
+        for (input, expected) in [
+            (b"abcdeF\r\nZ".as_slice(), b"\x00\x01F\x80\x05abcde"),
+            (b"abcde\r\nF\r\nZ", b"\x00\x01F\x00\x05abcde"),
+        ] {
+            let mut parser = parser(2);
+            resize(&mut parser, 1u16.try_into()?, 5u16.try_into()?);
+            parser.process(input);
+
+            let mut out = [0; MAX_INPUT];
+            let known = reply(&mut parser, subscribe(2), &mut out)?.unwrap().window;
+            let pull = Pull {
+                known,
+                before: known.end,
+                count: 2,
+                ..subscribe(2)
+            };
+            let frame = reply(&mut parser, pull, &mut out)?.unwrap();
+            assert_eq!(frame.bytes, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn eviction_and_narrower_views_leave_the_live_screen_alone() -> Result<()> {
         let mut parser = parser(2);
         parser.process(b"1\r\n2\r\n3\r\n4\r\n5");

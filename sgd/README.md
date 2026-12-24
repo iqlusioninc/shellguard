@@ -44,8 +44,8 @@ sgd --help
 ```
 
 Use a matching client and daemon. For prereleases, pass the same `--version`
-to both install commands. The daemon uses [iq-vt100](https://crates.io/crates/iq-vt100)
-to preserve [wide emoji during a scrolling wrap](https://github.com/doy/vt100-rust/pull/56).
+to both install commands. The daemon uses [iq-vt100](https://github.com/iqlusioninc/shellguard/tree/main/iq-vt100)
+to maintain the live screen and retained scrollback for each PTY.
 
 ## Run on loopback
 

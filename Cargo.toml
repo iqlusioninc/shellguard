@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "cap-async",
+    "iq-vt100",
     "shellguard",
     "shellguard-client",
     "shellguard-network",
@@ -52,8 +53,7 @@ ssh-encoding = { version = "0.4.2", default-features = false, features = ["alloc
 ssh-key = { version = "0.7.1", default-features = false, features = ["std", "mldsa-standalone", "mldsa44-ed25519", "mldsa87-p384"] }
 tempfile = "3"
 tokio = { version = "1.55", default-features = false }
-# Borrow retained rows and invalidate cursors on explicit history clears.
-vt100 = { package = "iq-vt100", version = "0.18.1", default-features = false }
+vt100 = { package = "iq-vt100", version = "0.18.2", path = "iq-vt100", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]
