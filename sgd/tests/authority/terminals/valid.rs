@@ -9,3 +9,7 @@ fn enter(s: &mut Sessions, permit: Admitted) -> anyhow::Result<Admission> {
 fn deliver(s: &mut Sessions, link: &mut ServerLink, record: Record<'_>) -> anyhow::Result<()> {
     s.receive_terminal(link, record)
 }
+
+fn command(s: &mut Sessions, permit: Admitted) -> anyhow::Result<Admission> {
+    s.login_job(permit)
+}
