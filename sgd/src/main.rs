@@ -104,6 +104,12 @@ struct Cli {
     /// allow more IDs. Ordinary PTYs only. This never launches a program.
     #[arg(long, value_name = "ID", value_parser = resume_id)]
     resume_allow: Vec<String>,
+    /// Allow write-only OSC 52 clipboard updates for opted-in clients.
+    #[arg(long)]
+    allow_clipboard: bool,
+    /// Allow validated http(s):// OSC 7578 open-url requests for opted-in clients.
+    #[arg(long)]
+    allow_open_url: bool,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
     #[arg(long, default_value = "127.0.0.1:51821")]
     listen: SocketAddr,
@@ -138,6 +144,11 @@ impl Cli {
         ensure!(
             self.resume_allow.is_empty() || self.command.is_none(),
             "--resume-allow requires an ordinary listener"
+        );
+        ensure!(
+            (!self.allow_clipboard && !self.allow_open_url)
+                || (self.command.is_none() && !self.jobs),
+            "--allow-clipboard and --allow-open-url require an ordinary listener"
         );
         Ok(())
     }
@@ -432,7 +443,14 @@ fn main() -> Result<()> {
             let slot = slot::Slot::connect(&login, tty_gid, cli.no_new_privs, &monitor)?;
             (login, server::Sessions::split(subject, slot))
         }
-        None => (account()?, server::Sessions::ordinary(cli.resume_allow)),
+        None => (
+            account()?,
+            server::Sessions::ordinary_with_effects(
+                cli.resume_allow,
+                cli.allow_clipboard,
+                cli.allow_open_url,
+            ),
+        ),
         _ => anyhow::bail!("invalid listener mode"),
     };
 
@@ -754,5 +772,18 @@ mod tests {
                 .unwrap()
                 .no_new_privs
         );
+    }
+
+    #[test]
+    fn local_effects_require_an_ordinary_listener() {
+        let ok = Cli::try_parse_from(["sgd", "--allow-clipboard", "--allow-open-url"]).unwrap();
+        assert!(ok.allow_clipboard && ok.allow_open_url);
+        assert!(ok.validate_resume_allow().is_ok());
+
+        let jobs = Cli::try_parse_from(["sgd", "--jobs", "--allow-clipboard"]).unwrap();
+        assert!(jobs.validate_resume_allow().is_err());
+
+        let init = Cli::try_parse_from(["sgd", "--allow-open-url", "init"]).unwrap();
+        assert!(init.validate_resume_allow().is_err());
     }
 }

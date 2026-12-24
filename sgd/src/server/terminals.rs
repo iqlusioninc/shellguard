@@ -7,14 +7,18 @@ mod pty;
 pub(super) mod tests;
 
 use super::*;
-pub(super) use pty::ResumePrograms;
 use pty::Terminal;
 pub(crate) use pty::configure;
+pub(super) use pty::{LocalEffectsPolicy, ResumePrograms};
 use shellguard_protocol::{
     MAX_SHELLS, SessionInfo, SessionList, SessionName,
     display::Screens,
+    effects::{EffectMsg, MAX_CLIPBOARD_CHUNK},
     jobs::{JobRef, Request, State},
 };
+
+const EFFECT_RETRY: Duration = Duration::from_millis(180);
+const MAX_EFFECT_ATTEMPTS: u8 = 8;
 use shellguard_server::session::{
     Decision, Session,
     authority::{Instance, Instances, Tenure},
@@ -49,6 +53,13 @@ struct Driver {
     screens: Screens,
     acked_signals: u64,
     next_signals: Instant,
+    acked_clipboard: u64,
+    clipboard_sent_seq: u64,
+    clipboard_attempts: u8,
+    acked_open_url: u64,
+    open_url_sent_seq: u64,
+    open_url_attempts: u8,
+    next_effects: Instant,
 }
 
 impl Driver {
@@ -103,6 +114,9 @@ impl Table {
         driver.screens = Screens::default();
         driver.acked_signals = 0;
         driver.next_signals = Instant::now();
+        driver.clipboard_attempts = 0;
+        driver.open_url_attempts = 0;
+        driver.next_effects = Instant::now();
         true
     }
 
@@ -110,7 +124,13 @@ impl Table {
         self.entries.iter_mut().find_map(Shell::retire)
     }
 
-    pub(super) fn interests(&self, wait: &mut Interests, deadlines: &mut Deadlines) -> Result<()> {
+    pub(super) fn interests(
+        &self,
+        wait: &mut Interests,
+        deadlines: &mut Deadlines,
+        local_effects: LocalEffectsPolicy,
+        link: &ServerLink,
+    ) -> Result<()> {
         for shell in &self.entries {
             deadlines.include(shell.started.checked_add(shell.session.deadline()));
             if !shell.session.ended() {
@@ -120,6 +140,14 @@ impl Table {
                         .as_ref()
                         .is_some_and(|d| d.live(&shell.instance));
                 shell.terminal.interests(wait, write)?;
+            }
+            if local_effects.enabled()
+                && let Some(driver) = &shell.driver
+                && driver.channel.confirmed
+                && driver.live(&shell.instance)
+                && shell.has_pending_effect(local_effects, driver)
+            {
+                deadlines.output(driver.next_effects, link);
             }
         }
         Ok(())
@@ -164,7 +192,14 @@ impl Table {
             .instances
             .allocate()
             .ok_or_else(|| anyhow::anyhow!("terminal identities exhausted"))?;
-        let terminal = Terminal::spawn(cols, rows, reaper, &grant.validity, programs)?;
+        let terminal = Terminal::spawn(
+            cols,
+            rows,
+            reaper,
+            &grant.validity,
+            programs,
+            LocalEffectsPolicy::default(),
+        )?;
         self.entries.push(Shell::new(
             instance,
             Some(job),
@@ -225,13 +260,114 @@ impl Shell {
             .acquire()
             .ok_or_else(|| anyhow::anyhow!("terminal driver unavailable"))?;
         self.session = Session::new(self.started.elapsed());
+        let acked_clipboard = self.terminal.clipboard().map_or(0, |(seq, _)| seq);
+        let acked_open_url = self.terminal.open_url().map_or(0, |(seq, _)| seq);
         self.driver = Some(Driver {
             tenure,
             channel,
             screens: Screens::default(),
             acked_signals: 0,
             next_signals: Instant::now(),
+            acked_clipboard,
+            clipboard_sent_seq: acked_clipboard,
+            clipboard_attempts: 0,
+            acked_open_url,
+            open_url_sent_seq: acked_open_url,
+            open_url_attempts: 0,
+            next_effects: Instant::now(),
         });
+        Ok(())
+    }
+
+    fn has_pending_effect(&self, policy: LocalEffectsPolicy, driver: &Driver) -> bool {
+        let clip_pending = policy.allow_clipboard
+            && self.terminal.clipboard().is_some_and(|(seq, _)| {
+                seq > driver.acked_clipboard
+                    && (seq != driver.clipboard_sent_seq
+                        || driver.clipboard_attempts < MAX_EFFECT_ATTEMPTS)
+            });
+        let url_pending = policy.allow_open_url
+            && self.terminal.open_url().is_some_and(|(seq, _)| {
+                seq > driver.acked_open_url
+                    && (seq != driver.open_url_sent_seq
+                        || driver.open_url_attempts < MAX_EFFECT_ATTEMPTS)
+            });
+        clip_pending || url_pending
+    }
+
+    fn poll_effects(
+        &mut self,
+        link: &mut ServerLink,
+        policy: LocalEffectsPolicy,
+        now: Instant,
+    ) -> Result<()> {
+        if !policy.enabled() {
+            return Ok(());
+        }
+        let Some(driver) = &mut self.driver else {
+            return Ok(());
+        };
+        if !driver.channel.confirmed || !driver.live(&self.instance) || now < driver.next_effects {
+            return Ok(());
+        }
+        let scope = driver.channel.scope;
+        let binding = driver.channel.binding;
+        let mut sent = false;
+        if policy.allow_clipboard
+            && let Some((seq, text)) = self.terminal.clipboard()
+            && seq > driver.acked_clipboard
+        {
+            if seq != driver.clipboard_sent_seq {
+                driver.clipboard_sent_seq = seq;
+                driver.clipboard_attempts = 0;
+            }
+            if driver.clipboard_attempts < MAX_EFFECT_ATTEMPTS {
+                driver.clipboard_attempts = driver.clipboard_attempts.saturating_add(1);
+                let raw = text.as_bytes();
+                let total = raw.len() as u16;
+                let mut offset = 0usize;
+                while offset < raw.len() {
+                    if !driver.live(&self.instance) {
+                        return Ok(());
+                    }
+                    let end = (offset + MAX_CLIPBOARD_CHUNK).min(raw.len());
+                    binding.send(
+                        link,
+                        Msg::LocalEffect(
+                            scope,
+                            EffectMsg::Clipboard {
+                                seq,
+                                offset: offset as u16,
+                                total,
+                                bytes: &raw[offset..end],
+                            },
+                        ),
+                    )?;
+                    offset = end;
+                }
+                sent = true;
+            }
+        }
+        if policy.allow_open_url
+            && let Some((seq, url)) = self.terminal.open_url()
+            && seq > driver.acked_open_url
+        {
+            if seq != driver.open_url_sent_seq {
+                driver.open_url_sent_seq = seq;
+                driver.open_url_attempts = 0;
+            }
+            if driver.open_url_attempts < MAX_EFFECT_ATTEMPTS && driver.live(&self.instance) {
+                driver.open_url_attempts = driver.open_url_attempts.saturating_add(1);
+                binding.send(
+                    link,
+                    Msg::LocalEffect(scope, EffectMsg::OpenUrl { seq, url }),
+                )?;
+                sent = true;
+            }
+        }
+        if sent {
+            driver.next_effects = now + EFFECT_RETRY;
+        }
         Ok(())
     }
 
@@ -306,6 +442,7 @@ impl Sessions {
                         &self.reaper,
                         &channel.validity,
                         &self.resume_programs,
+                        self.local_effects,
                     ) {
                         Ok(terminal) => terminal,
                         Err(error) => {
@@ -381,10 +518,14 @@ impl Sessions {
 
     pub(super) fn poll_terminals(&mut self, link: &mut ServerLink) -> Result<()> {
         let now = Instant::now();
+        let effects = self.local_effects;
         for i in (0..self.terminals.entries.len()).rev() {
             let shell = &mut self.terminals.entries[i];
             match shell.finished(now) {
-                Ok(false) => continue,
+                Ok(false) => {
+                    shell.poll_effects(link, effects, now)?;
+                    continue;
+                }
                 Ok(true) => {}
                 Err(error) => eprintln!("session {}: {error}", shell.number),
             }
@@ -485,6 +626,28 @@ impl Sessions {
                     driver.acked_signals = rev;
                 }
             }
+            Msg::LocalEffect(_, effect) => match effect {
+                EffectMsg::ClipboardAck(seq) => {
+                    if self.local_effects.allow_clipboard
+                        && seq > driver.acked_clipboard
+                        && shell
+                            .terminal
+                            .clipboard()
+                            .is_some_and(|(cur, _)| seq <= cur)
+                    {
+                        driver.acked_clipboard = seq;
+                    }
+                }
+                EffectMsg::OpenUrlAck(seq) => {
+                    if self.local_effects.allow_open_url
+                        && seq > driver.acked_open_url
+                        && shell.terminal.open_url().is_some_and(|(cur, _)| seq <= cur)
+                    {
+                        driver.acked_open_url = seq;
+                    }
+                }
+                EffectMsg::Clipboard { .. } | EffectMsg::OpenUrl { .. } => {}
+            },
             Msg::Detach(_) => {
                 if let Some(channel) = shell.retire()
                     && channel.validity.live()

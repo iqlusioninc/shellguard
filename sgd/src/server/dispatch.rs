@@ -58,6 +58,7 @@ impl Sessions {
             | Msg::Resize(scope, ..)
             | Msg::Pull(scope, _)
             | Msg::SignalsAck(scope, _)
+            | Msg::LocalEffect(scope, _)
             | Msg::Pipe(scope, _)
             | Msg::Close(scope)
             | Msg::Detach(scope) => scope,
@@ -141,6 +142,8 @@ pub async fn serve(
     let signals = Signals::new(sessions.revocable())?;
     let decode = if sessions.jobs.is_some() {
         shellguard_protocol::parse_jobs
+    } else if sessions.local_effects_enabled() {
+        shellguard_protocol::parse_effects
     } else {
         parse
     };

@@ -658,3 +658,149 @@ fn rekey_preserves_queued_bytes_but_retires_unsubmitted_records() -> Result<()> 
     assert_eq!(shell.session.accepted(), 1);
     Ok(())
 }
+
+fn effects_sessions(allow_clipboard: bool, allow_open_url: bool) -> Result<(Sessions, ServerLink)> {
+    let effects = LocalEffectsPolicy {
+        allow_clipboard,
+        allow_open_url,
+    };
+    let mut sessions = Sessions {
+        local_effects: effects,
+        ..Sessions::default()
+    };
+    let instance = sessions.terminals.instances.allocate().unwrap();
+    let terminal = pty::test_terminal_with_effects("/bin/sh", &[], effects)?;
+    sessions.terminals.entries.push(Shell::new(
+        instance,
+        None,
+        1,
+        None,
+        Owner::Sha256([1; 32]),
+        terminal,
+    ));
+    sessions.terminals.entries[0].install(Attachment {
+        scope: INITIAL,
+        binding: ReplyPath::fixture(3),
+        key: Arc::new(HandoverKey::generate()?),
+        validity: Validity(0..u64::MAX),
+        confirmed: true,
+    })?;
+    Ok((sessions, test_link()?))
+}
+
+#[test]
+fn local_effects_ack_requires_live_binding_and_caps_retries() -> Result<()> {
+    let (mut s, mut link) = effects_sessions(true, true)?;
+    let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
+    let script = b"printf '\\033]52;c;aGVsbG8=\\007\\033]7578;open;https://example.com/ok\\007'\r";
+    s.terminals.entries[0].terminal.input(script)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.terminals.entries[0].terminal.clipboard().is_none()
+        || s.terminals.entries[0].terminal.open_url().is_none()
+    {
+        let _ = s.terminals.entries[0].terminal.exited()?;
+        assert!(Instant::now() < deadline, "effects never parsed");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Wrong binding cannot advance ACKs.
+    s.receive(
+        &mut link,
+        b,
+        Msg::LocalEffect(INITIAL, EffectMsg::ClipboardAck(1)),
+    )?;
+    assert_eq!(
+        s.terminals.entries[0]
+            .driver
+            .as_ref()
+            .unwrap()
+            .acked_clipboard,
+        0
+    );
+
+    // Exhaust retries without ACK -> has_pending_effect becomes false so
+    // Tokio stops arming a periodic deadline.
+    let now = Instant::now();
+    for step in 0..MAX_EFFECT_ATTEMPTS {
+        let t = now + EFFECT_RETRY * u32::from(step);
+        s.terminals.entries[0].poll_effects(&mut link, s.local_effects, t)?;
+    }
+    assert!(!s.terminals.entries[0].has_pending_effect(
+        s.local_effects,
+        s.terminals.entries[0].driver.as_ref().unwrap(),
+    ));
+
+    // Rekey resets retry budget so an unacked effect can be delivered on B,
+    // and valid ACKs on B retire both effects.
+    assert!(s.try_move(INITIAL.id, a, 0, b));
+    assert!(s.terminals.entries[0].has_pending_effect(
+        s.local_effects,
+        s.terminals.entries[0].driver.as_ref().unwrap(),
+    ));
+    let moved = Scope {
+        id: INITIAL.id,
+        epoch: 1,
+    };
+    s.receive(
+        &mut link,
+        b,
+        Msg::LocalEffect(moved, EffectMsg::ClipboardAck(1)),
+    )?;
+    s.receive(
+        &mut link,
+        b,
+        Msg::LocalEffect(moved, EffectMsg::OpenUrlAck(1)),
+    )?;
+    assert!(!s.terminals.entries[0].has_pending_effect(
+        s.local_effects,
+        s.terminals.entries[0].driver.as_ref().unwrap(),
+    ));
+
+    // Resuming the same shell initializes ACKs to the current sequences so
+    // historical clipboard/URL events are never replayed.
+    s.terminals.retire();
+    s.terminals.entries[0].install(Attachment {
+        scope: Scope {
+            id: [9; 16],
+            epoch: 0,
+        },
+        binding: b,
+        key: Arc::new(HandoverKey::generate()?),
+        validity: Validity(0..u64::MAX),
+        confirmed: true,
+    })?;
+    let driver = s.terminals.entries[0].driver.as_ref().unwrap();
+    assert_eq!(driver.acked_clipboard, 1);
+    assert_eq!(driver.acked_open_url, 1);
+    assert!(!s.terminals.entries[0].has_pending_effect(s.local_effects, driver));
+    Ok(())
+}
+
+#[test]
+fn retired_or_expired_driver_never_emits_local_effects() -> Result<()> {
+    let (mut s, mut link) = effects_sessions(true, true)?;
+    let script = b"printf '\\033]52;c;aGVsbG8=\\007'\r";
+    s.terminals.entries[0].terminal.input(script)?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while s.terminals.entries[0].terminal.clipboard().is_none() {
+        let _ = s.terminals.entries[0].terminal.exited()?;
+        assert!(Instant::now() < deadline, "clipboard never parsed");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+
+    // Expire certificate before polling -> no frame emitted.
+    s.terminals.entries[0]
+        .driver
+        .as_mut()
+        .unwrap()
+        .channel
+        .validity = Validity(0..1);
+    s.terminals.entries[0].poll_effects(&mut link, s.local_effects, Instant::now())?;
+    assert_eq!(link.frame_attempts, 0);
+
+    // Retire driver -> no frame emitted.
+    s.terminals.retire();
+    s.terminals.entries[0].poll_effects(&mut link, s.local_effects, Instant::now())?;
+    assert_eq!(link.frame_attempts, 0);
+    Ok(())
+}
