@@ -23,15 +23,6 @@ $start.CreateNoWindow = $true
 $process = [Diagnostics.Process]::Start($start)
 $ended = $process.WaitForExit($Minutes * 60000)
 
-if (-not $ended) {
-    "=== still running after $Minutes minutes"
-    foreach ($item in Get-CimInstance Win32_Process) {
-        $owner = Invoke-CimMethod $item GetOwner -ErrorAction SilentlyContinue
-        if ($owner.User -eq 'sgtest') {
-            "$($item.ProcessId) parent $($item.ParentProcessId) since $($item.CreationDate): $($item.CommandLine)"
-        }
-    }
-}
 foreach ($name in 'user.txt', 'run.txt') {
     "=== $name"
     Get-Content "$Bundle\$name" -ErrorAction Continue
@@ -43,6 +34,15 @@ if (-not $ended -or $process.ExitCode -ne 0 -or $passed -ne $expected) {
     Get-ChildItem "$Bundle\logs\*.log" -ErrorAction SilentlyContinue | ForEach-Object {
         "=== $($_.Name)"
         Get-Content $_.FullName -ErrorAction Continue
+    }
+    if (-not $ended) {
+        "=== still running after $Minutes minutes"
+        foreach ($item in Get-CimInstance -ClassName Win32_Process) {
+            $owner = Invoke-CimMethod -InputObject $item -MethodName GetOwner -ErrorAction SilentlyContinue
+            if ($owner.User -eq 'sgtest') {
+                "$($item.ProcessId) parent $($item.ParentProcessId) since $($item.CreationDate): $($item.CommandLine)"
+            }
+        }
     }
     throw "$passed of $expected test programs passed"
 }
