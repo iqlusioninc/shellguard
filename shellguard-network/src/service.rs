@@ -8,6 +8,7 @@ mod stack;
 #[cfg(test)]
 mod tests;
 mod transfer;
+mod unix_forward;
 
 use crate::udp::{send, transient};
 use anyhow::{Context, Result, ensure};
@@ -15,7 +16,7 @@ use clap::Parser;
 use reactor::Stop;
 use shellguard_protocol::auth::{
     Authority, Identity,
-    service::{Operation, ServiceRequest},
+    service::{Operation, ServiceRequest, UnixOperation, UnixServiceRequest},
 };
 use shellguard_protocol::{
     Delivery, HandshakeProtocol, MAX_DATAGRAM, Msg, Peer, Timestamp, keys, network, parse,
@@ -35,7 +36,7 @@ const DEFAULT_LEASE: u64 = 90;
 
 /// Locally selected service and account. Both ends must explicitly agree.
 #[derive(Parser)]
-#[command(group(clap::ArgGroup::new("operation").required(true).args(["local","remote","upload","download"])))]
+#[command(group(clap::ArgGroup::new("operation").required(true).args(["local","remote","upload","download","unix_local","unix_remote","agent"])))]
 pub struct Service {
     /// Account authorized by the client certificate, agreed on both ends.
     #[arg(long)]
@@ -58,36 +59,102 @@ pub struct Service {
     /// Local path. Server sends, client receives.
     #[arg(long, requires = "bytes")]
     download: Option<PathBuf>,
+    /// Local Unix socket path. Client listens, server connects to its own path.
+    #[arg(long, value_name = "PATH")]
+    unix_local: Option<PathBuf>,
+    /// Local Unix socket path. Server listens, client connects to its own path.
+    #[arg(long, value_name = "PATH")]
+    unix_remote: Option<PathBuf>,
+    /// Local SSH agent socket path. Server listens (0700 dir, 0600 socket), client connects.
+    #[arg(long, value_name = "PATH")]
+    agent: Option<PathBuf>,
     /// Exact file length agreed in advance.
-    #[arg(long,conflicts_with_all=["local","remote"])]
+    #[arg(long,conflicts_with_all=["local","remote","unix_local","unix_remote","agent"])]
     bytes: Option<u64>,
+}
+
+pub(super) enum ServiceSelection<'a> {
+    Tcp(ServiceRequest<'a>),
+    Unix(UnixServiceRequest<'a>),
+}
+
+impl ServiceSelection<'_> {
+    pub(super) fn operation_bytes(&self) -> Vec<u8> {
+        match self {
+            Self::Tcp(r) => r.operation_bytes(),
+            Self::Unix(r) => r.operation_bytes(),
+        }
+    }
 }
 
 impl Service {
     // Only local values enter the signed selection. No host path appears
     // on the wire. The local owner retains it through consuming dispatch.
-    fn request(&self) -> Result<ServiceRequest<'_>> {
+    fn request(&self) -> Result<ServiceSelection<'_>> {
         // Clap checks a single parse. Its public update API can also
         // combine selectors from separate parses. Reject ambiguity before
         // signing or approving an operation.
-        let operation = match (
+        match (
             self.local,
             self.remote,
             &self.upload,
             &self.download,
+            &self.unix_local,
+            &self.unix_remote,
+            &self.agent,
             self.bytes,
         ) {
-            (Some(p), None, None, None, None) => Operation::Local(p.listen, p.target),
-            (None, Some(p), None, None, None) => Operation::Remote(p.listen, p.target),
-            (None, None, Some(_), None, Some(n)) => Operation::Upload(n),
-            (None, None, None, Some(_), Some(n)) => Operation::Download(n),
+            (Some(p), None, None, None, None, None, None, None) => {
+                Ok(ServiceSelection::Tcp(ServiceRequest {
+                    user: &self.user,
+                    name: &self.name,
+                    operation: Operation::Local(p.listen, p.target),
+                }))
+            }
+            (None, Some(p), None, None, None, None, None, None) => {
+                Ok(ServiceSelection::Tcp(ServiceRequest {
+                    user: &self.user,
+                    name: &self.name,
+                    operation: Operation::Remote(p.listen, p.target),
+                }))
+            }
+            (None, None, Some(_), None, None, None, None, Some(n)) => {
+                Ok(ServiceSelection::Tcp(ServiceRequest {
+                    user: &self.user,
+                    name: &self.name,
+                    operation: Operation::Upload(n),
+                }))
+            }
+            (None, None, None, Some(_), None, None, None, Some(n)) => {
+                Ok(ServiceSelection::Tcp(ServiceRequest {
+                    user: &self.user,
+                    name: &self.name,
+                    operation: Operation::Download(n),
+                }))
+            }
+            (None, None, None, None, Some(_), None, None, None) => {
+                Ok(ServiceSelection::Unix(UnixServiceRequest {
+                    user: &self.user,
+                    name: &self.name,
+                    operation: UnixOperation::Local,
+                }))
+            }
+            (None, None, None, None, None, Some(_), None, None) => {
+                Ok(ServiceSelection::Unix(UnixServiceRequest {
+                    user: &self.user,
+                    name: &self.name,
+                    operation: UnixOperation::Remote,
+                }))
+            }
+            (None, None, None, None, None, None, Some(_), None) => {
+                Ok(ServiceSelection::Unix(UnixServiceRequest {
+                    user: &self.user,
+                    name: &self.name,
+                    operation: UnixOperation::Agent,
+                }))
+            }
             _ => anyhow::bail!("expected exactly one complete local selection"),
-        };
-        Ok(ServiceRequest {
-            user: &self.user,
-            name: &self.name,
-            operation,
-        })
+        }
     }
 }
 

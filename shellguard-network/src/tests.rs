@@ -57,7 +57,9 @@ async fn pair_until(
     cert.valid_principal("shellguard-network:alice")?
         .extension("permit-port-forwarding", "")?
         .extension("permit-upload@shellguard.sh", "")?
-        .extension("permit-download@shellguard.sh", "")?;
+        .extension("permit-download@shellguard.sh", "")?
+        .extension("permit-unix-forwarding@shellguard.sh", "")?
+        .extension("permit-agent-forwarding", "")?;
     cert.sign(&ca)?.write_file(&a.join("sign-cert.pub"))?;
     let start = async |dir: PathBuf, udp: UdpSocket, connect: Option<SocketAddr>| {
         let mut args = Service::try_parse_from(
@@ -950,5 +952,261 @@ async fn rekey_keeps_one_partially_written_file() -> Result<()> {
     assert_eq!(bytes.len(), 16385);
     assert_eq!(&bytes[..16384], &[0x42; 16384]);
     assert_eq!(bytes[16384], b'!');
+    Ok(())
+}
+
+#[test]
+fn unix_and_agent_cli_options_reject_conflicts() {
+    for bad in [
+        &[
+            "network",
+            "--user",
+            "alice",
+            "--name",
+            "s",
+            "--unix-local",
+            "a",
+            "--agent",
+            "b",
+        ][..],
+        &[
+            "network",
+            "--user",
+            "alice",
+            "--name",
+            "s",
+            "--unix-local",
+            "a",
+            "-L",
+            "127.0.0.1:0:127.0.0.1:80",
+        ],
+        &[
+            "network", "--user", "alice", "--name", "s", "--agent", "a", "--bytes", "5",
+        ],
+        &[
+            "network",
+            "--user",
+            "alice",
+            "--name",
+            "s",
+            "--unix-remote",
+            "a",
+            "--unix-local",
+            "b",
+        ],
+    ] {
+        assert!(Service::try_parse_from(bad).is_err(), "{bad:?}");
+    }
+    assert!(
+        Service::try_parse_from([
+            "network",
+            "--user",
+            "alice",
+            "--name",
+            "s",
+            "--unix-local",
+            "/tmp/a.sock"
+        ])
+        .is_ok()
+    );
+    assert!(
+        Service::try_parse_from([
+            "network",
+            "--user",
+            "alice",
+            "--name",
+            "s",
+            "--agent",
+            "/tmp/agent.sock"
+        ])
+        .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use tokio::net::{UnixListener, UnixStream};
+    use unix_forward::UnixEndpoint;
+
+    let root = tempdir()?;
+    let base = root.path().canonicalize()?;
+    let dir = base.join("socks");
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+
+    // --unix-local: client listens, server connects to backend socket.
+    let backend_path = dir.join("backend.sock");
+    let listen_path = dir.join("front.sock");
+    let backend = UnixListener::bind(&backend_path)?;
+    let (mut client_run, mut server_run) =
+        pair(&["--unix-local", listen_path.to_str().unwrap()], false).await?;
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let client_task = async {
+        unix_forward::serve(
+            &mut client_run,
+            UnixEndpoint::Listen {
+                path: listen_path.clone(),
+                owner_only_dir: false,
+            },
+            |_| {
+                let _ = ready_tx.send(());
+            },
+        )
+        .await
+    };
+    let server_task = async {
+        unix_forward::serve(
+            &mut server_run,
+            UnixEndpoint::Connect {
+                path: backend_path.clone(),
+                require_same_uid: false,
+            },
+            |_| {},
+        )
+        .await
+    };
+    let test_io = async {
+        ready_rx.await?;
+        let mut front = UnixStream::connect(&listen_path).await?;
+        let (mut back, _) = backend.accept().await?;
+        front.write_all(b"unix-ping").await?;
+        front.shutdown().await?;
+        let mut got = Vec::new();
+        back.read_to_end(&mut got).await?;
+        ensure!(got == b"unix-ping");
+        back.write_all(b"unix-pong").await?;
+        back.shutdown().await?;
+        let mut reply = Vec::new();
+        front.read_to_end(&mut reply).await?;
+        ensure!(reply == b"unix-pong");
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        res = test_io => res?,
+        res = client_task => res?,
+        res = server_task => res?,
+    }
+
+    // --unix-remote: server listens, client connects; drain > 64 KiB across windows.
+    let remote_backend_path = dir.join("remote-backend.sock");
+    let remote_listen_path = dir.join("remote-front.sock");
+    let remote_backend = UnixListener::bind(&remote_backend_path)?;
+    let (mut client_run, mut server_run) = pair(
+        &["--unix-remote", remote_listen_path.to_str().unwrap()],
+        false,
+    )
+    .await?;
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let client_task = async {
+        unix_forward::serve(
+            &mut client_run,
+            UnixEndpoint::Connect {
+                path: remote_backend_path.clone(),
+                require_same_uid: false,
+            },
+            |_| {},
+        )
+        .await
+    };
+    let server_task = async {
+        unix_forward::serve(
+            &mut server_run,
+            UnixEndpoint::Listen {
+                path: remote_listen_path.clone(),
+                owner_only_dir: false,
+            },
+            |_| {
+                let _ = ready_tx.send(());
+            },
+        )
+        .await
+    };
+    let payload: Vec<u8> = (0u8..=250).cycle().take(80 * 1024 + 3).collect();
+    let test_io = async {
+        ready_rx.await?;
+        let mut front = UnixStream::connect(&remote_listen_path).await?;
+        let (mut back, _) = remote_backend.accept().await?;
+        let writer = async {
+            front.write_all(&payload).await?;
+            front.shutdown().await?;
+            let mut ack = [0u8; 2];
+            front.read_exact(&mut ack).await?;
+            ensure!(&ack == b"ok");
+            Ok::<_, anyhow::Error>(())
+        };
+        let reader = async {
+            let mut got = Vec::new();
+            back.read_to_end(&mut got).await?;
+            ensure!(got == payload);
+            back.write_all(b"ok").await?;
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(writer, reader)?;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        res = test_io => res?,
+        res = client_task => res?,
+        res = server_task => res?,
+    }
+
+    // --agent: server listens in 0700 dir with 0600 socket, relays SSH agent wire frame.
+    let real_agent_path = dir.join("real-agent.sock");
+    let fwd_agent_path = dir.join("fwd-agent.sock");
+    let real_agent = UnixListener::bind(&real_agent_path)?;
+    let (mut client_run, mut server_run) =
+        pair(&["--agent", fwd_agent_path.to_str().unwrap()], false).await?;
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let client_task = async {
+        unix_forward::serve(
+            &mut client_run,
+            UnixEndpoint::Connect {
+                path: real_agent_path.clone(),
+                require_same_uid: true,
+            },
+            |_| {},
+        )
+        .await
+    };
+    let server_task = async {
+        unix_forward::serve(
+            &mut server_run,
+            UnixEndpoint::Listen {
+                path: fwd_agent_path.clone(),
+                owner_only_dir: true,
+            },
+            |_| {
+                let _ = ready_tx.send(());
+            },
+        )
+        .await
+    };
+    let test_io = async {
+        ready_rx.await?;
+        assert_eq!(
+            fs::symlink_metadata(&fwd_agent_path)?.permissions().mode() & 0o777,
+            0o600
+        );
+        let mut caller = UnixStream::connect(&fwd_agent_path).await?;
+        let (mut agent, _) = real_agent.accept().await?;
+        // SSH_AGENTC_REQUEST_IDENTITIES
+        let req = [0u8, 0, 0, 1, 11];
+        caller.write_all(&req).await?;
+        let mut got_req = [0u8; 5];
+        agent.read_exact(&mut got_req).await?;
+        ensure!(got_req == req);
+        // SSH_AGENT_IDENTITIES_ANSWER (0 keys)
+        let resp = [0u8, 0, 0, 5, 12, 0, 0, 0, 0];
+        agent.write_all(&resp).await?;
+        let mut got_resp = [0u8; 9];
+        caller.read_exact(&mut got_resp).await?;
+        ensure!(got_resp == resp);
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::select! {
+        res = test_io => res?,
+        res = client_task => res?,
+        res = server_task => res?,
+    }
     Ok(())
 }

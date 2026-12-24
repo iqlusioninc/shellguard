@@ -1,21 +1,46 @@
 //! The trusted bridge between credential evidence and one local effect.
 //! Only this module can combine a live run, an approved endpoint, and
 //! the local file chosen before the signed exchange.
-use super::{Credential, Operation, Run, Service, ServiceRequest, State, forward, keys, transfer};
+use super::{
+    Credential, Operation, Run, Service, ServiceSelection, State, forward, keys, transfer,
+    unix_forward::{self, UnixEndpoint},
+};
 use anyhow::{Context, Result, ensure};
 use shellguard_protocol::{
-    auth::service::ServiceChallenge,
+    Hash, Id,
+    auth::service::{ServiceChallenge, UnixOperation, UnixServiceChallenge},
     network::{Effect, Endpoint},
     proof::MAX_PROOF,
 };
 use std::path::PathBuf;
 
+enum Authenticated<'a> {
+    Tcp(ServiceChallenge<'a>),
+    Unix(UnixServiceChallenge<'a>),
+}
+
+impl Authenticated<'_> {
+    fn binding(&self) -> Hash {
+        match self {
+            Self::Tcp(c) => c.binding,
+            Self::Unix(c) => c.binding,
+        }
+    }
+
+    fn ids(&self) -> (Id, Id) {
+        match self {
+            Self::Tcp(c) => (c.client, c.server),
+            Self::Unix(c) => (c.client, c.server),
+        }
+    }
+}
+
 impl Run {
     async fn authenticate<'a>(
         &mut self,
-        request: ServiceRequest<'a>,
+        request: ServiceSelection<'a>,
         credential: Credential,
-    ) -> Result<ServiceChallenge<'a>> {
+    ) -> Result<Authenticated<'a>> {
         self.check()?;
         let binding = self.stack.binding;
         let issued = keys::random()?;
@@ -40,14 +65,31 @@ impl Run {
                 let mut server = [0; 16];
                 self.read(&mut nonce).await?;
                 self.read(&mut server).await?;
-                let ctx = ServiceChallenge {
-                    binding,
-                    nonce,
-                    client: issued,
-                    server,
-                    request,
+                let expected = request.operation_bytes();
+                let (proof, validity, approved) = match request {
+                    ServiceSelection::Tcp(req) => {
+                        let ctx = ServiceChallenge {
+                            binding,
+                            nonce,
+                            client: issued,
+                            server,
+                            request: req,
+                        };
+                        let (proof, validity) = identity.sign_service(&ctx)?;
+                        (proof, validity, Authenticated::Tcp(ctx))
+                    }
+                    ServiceSelection::Unix(req) => {
+                        let ctx = UnixServiceChallenge {
+                            binding,
+                            nonce,
+                            client: issued,
+                            server,
+                            request: req,
+                        };
+                        let (proof, validity) = identity.sign_unix_service(&ctx)?;
+                        (proof, validity, Authenticated::Unix(ctx))
+                    }
                 };
-                let (proof, validity) = identity.sign_service(&ctx)?;
                 drop(identity);
                 self.clock.restrict(validity)?;
                 self.write(&issued).await?;
@@ -56,11 +98,10 @@ impl Run {
                 self.write(&proof).await?;
                 // The server returns its own selection only after verifying
                 // the proof. An early Welcome cannot bypass this decision.
-                let expected = request.operation_bytes();
                 let mut accepted = vec![0; expected.len()];
                 self.read(&mut accepted).await?;
                 ensure!(accepted == expected, "service confirmation mismatch");
-                Ok(ctx)
+                Ok(approved)
             }
             Credential::Server(authority) => {
                 ensure!(!self.stack.client(), "wrong service role");
@@ -78,23 +119,52 @@ impl Run {
                 );
                 let mut proof = vec![0; len];
                 self.read(&mut proof).await?;
-                let ctx = ServiceChallenge {
-                    binding,
-                    nonce,
-                    client,
-                    server: issued,
-                    request,
-                };
-                let (approved, validity) = match request.operation {
-                    Operation::Local(..) | Operation::Remote(..) => {
-                        authority.verify_forward(ctx, &proof)?.into_parts()
+                let (approved, validity, confirmation) = match request {
+                    ServiceSelection::Tcp(req) => {
+                        let ctx = ServiceChallenge {
+                            binding,
+                            nonce,
+                            client,
+                            server: issued,
+                            request: req,
+                        };
+                        let (approved, validity) = match req.operation {
+                            Operation::Local(..) | Operation::Remote(..) => {
+                                authority.verify_forward(ctx, &proof)?.into_parts()
+                            }
+                            Operation::Upload(_) => {
+                                authority.verify_upload(ctx, &proof)?.into_parts()
+                            }
+                            Operation::Download(_) => {
+                                authority.verify_download(ctx, &proof)?.into_parts()
+                            }
+                        };
+                        let confirmation = approved.request.operation_bytes();
+                        (Authenticated::Tcp(approved), validity, confirmation)
                     }
-                    Operation::Upload(_) => authority.verify_upload(ctx, &proof)?.into_parts(),
-                    Operation::Download(_) => authority.verify_download(ctx, &proof)?.into_parts(),
+                    ServiceSelection::Unix(req) => {
+                        let ctx = UnixServiceChallenge {
+                            binding,
+                            nonce,
+                            client,
+                            server: issued,
+                            request: req,
+                        };
+                        let (approved, validity) = match req.operation {
+                            UnixOperation::Local | UnixOperation::Remote => {
+                                authority.verify_unix_forward(ctx, &proof)?.into_parts()
+                            }
+                            UnixOperation::Agent => {
+                                authority.verify_agent(ctx, &proof)?.into_parts()
+                            }
+                        };
+                        let confirmation = approved.request.operation_bytes();
+                        (Authenticated::Unix(approved), validity, confirmation)
+                    }
                 };
                 self.clock.restrict(validity)?;
                 self.check()?;
-                self.write(&approved.request.operation_bytes()).await?;
+                self.write(&confirmation).await?;
                 Ok(approved)
             }
         }
@@ -105,36 +175,76 @@ impl Run {
         args: Service,
         credential: Credential,
     ) -> Result<Grant> {
-        let approved = match self.authenticate(args.request()?, credential).await {
-            Ok(approved) => approved,
-            Err(error) => {
-                // End setup without sending verifier diagnostics to the peer.
-                self.stream().abort();
-                let _ = self.step().await;
-                return Err(error);
-            }
+        // Extract plain copyable fields so the borrow of `args` ends before
+        // moving its local path fields into the single-use `Grant`.
+        enum ApprovedOp {
+            Tcp(Effect),
+            Unix(UnixOperation),
+        }
+        let (approved_binding, (client_id, server_id), approved_op) = {
+            let approved = match self.authenticate(args.request()?, credential).await {
+                Ok(approved) => approved,
+                Err(error) => {
+                    // End setup without sending verifier diagnostics to the peer.
+                    self.stream().abort();
+                    let _ = self.step().await;
+                    return Err(error);
+                }
+            };
+            let op = match &approved {
+                Authenticated::Tcp(a) => {
+                    ApprovedOp::Tcp(a.request.operation.effect(self.stack.client()))
+                }
+                Authenticated::Unix(a) => ApprovedOp::Unix(a.request.operation),
+            };
+            (approved.binding(), approved.ids(), op)
         };
         self.check()?;
         ensure!(
-            approved.binding == self.stack.binding,
+            approved_binding == self.stack.binding,
             "stale service proof"
         );
         let client = self.stack.client();
         let (issued, received) = if client {
-            (approved.client, approved.server)
+            (client_id, server_id)
         } else {
-            (approved.server, approved.client)
+            (server_id, client_id)
         };
         self.enroll(issued, received).await?;
         self.check()?;
 
         // Use the verified selection. Only the local path is intentionally
         // absent from the signed transcript. No CLI selector reaches dispatch.
-        let effect = approved.request.operation.effect(client);
-        let action = match (effect, args.upload.or(args.download)) {
-            (Effect::Forward(endpoint), None) => Action::Forward(endpoint),
-            (Effect::Send(n), Some(path)) => Action::Send(path, n),
-            (Effect::Publish(n), Some(path)) => Action::Publish(path, n),
+        let action = match (
+            approved_op,
+            args.upload.or(args.download),
+            args.unix_local.or(args.unix_remote).or(args.agent),
+        ) {
+            (ApprovedOp::Tcp(effect), file, None) => match (effect, file) {
+                (Effect::Forward(endpoint), None) => Action::Forward(endpoint),
+                (Effect::Send(n), Some(path)) => Action::Send(path, n),
+                (Effect::Publish(n), Some(path)) => Action::Publish(path, n),
+                _ => anyhow::bail!("local selection differs from approved service"),
+            },
+            (ApprovedOp::Unix(op), None, Some(path)) => {
+                let is_agent = op == UnixOperation::Agent;
+                let endpoint = if op.is_listener(client) {
+                    UnixEndpoint::Listen {
+                        path,
+                        owner_only_dir: is_agent,
+                    }
+                } else {
+                    UnixEndpoint::Connect {
+                        path,
+                        require_same_uid: is_agent,
+                    }
+                };
+                if is_agent {
+                    Action::Agent(endpoint)
+                } else {
+                    Action::UnixForward(endpoint)
+                }
+            }
             _ => anyhow::bail!("local selection differs from approved service"),
         };
         Ok(Grant { run: self, action })
@@ -145,6 +255,8 @@ impl Run {
 // role, path and byte count together before starting any file future.
 pub(super) enum Action {
     Forward(Endpoint),
+    UnixForward(UnixEndpoint),
+    Agent(UnixEndpoint),
     Send(PathBuf, u64),
     Publish(PathBuf, u64),
 }
@@ -166,6 +278,12 @@ impl Grant {
         match action {
             Action::Forward(endpoint) => {
                 forward::serve(&mut run, endpoint, |addr| eprintln!("Listening on {addr}")).await
+            }
+            Action::UnixForward(endpoint) | Action::Agent(endpoint) => {
+                unix_forward::serve(&mut run, endpoint, |path| {
+                    eprintln!("Listening on unix:{}", path.display())
+                })
+                .await
             }
             Action::Send(src, size) => transfer::send(&mut run, &src, size)
                 .await

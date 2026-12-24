@@ -14,20 +14,20 @@ use std::{
 
 pub(super) async fn source(pool: &Pool, path: &Path, size: u64) -> Result<Source> {
     let path = path.to_owned();
-    let (dir, leaf) = pool.blocking(move || select(&path)).await?;
+    let (dir, leaf) = pool.blocking(move || open_parent(&path)).await?;
     Source::open(pool, dir, leaf, size).await
 }
 
 pub(super) async fn target(pool: &Pool, path: &Path, size: u64) -> Result<Target> {
     let path = path.to_owned();
-    let (dir, leaf) = pool.blocking(move || select(&path)).await?;
+    let (dir, leaf) = pool.blocking(move || open_parent(&path)).await?;
     Target::open(pool, dir, leaf, size).await
 }
 
 // Every ancestor must be readable and only a root-owned sticky
 // intermediate directory can be writable by others. Source and Target
 // independently enforce the stricter immediate parent policy.
-fn select(path: &Path) -> Result<(Dir, OsString)> {
+pub(crate) fn open_parent(path: &Path) -> Result<(Dir, OsString)> {
     let name = path.file_name().context("missing filename")?;
     ensure!(
         path.as_os_str().as_bytes().ends_with(name.as_bytes()),

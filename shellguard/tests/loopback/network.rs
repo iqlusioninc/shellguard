@@ -446,3 +446,233 @@ fn service_mode_rejects_login_policy() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unix_forward_requires_unix_extension_and_relays_streams() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    // Denied when certificate only grants TCP forwarding.
+    let denied_root = tempfile::tempdir()?;
+    let denied_dir = denied_root.path();
+    let denied_socks = denied_dir.join("socks");
+    fs::DirBuilder::new().mode(0o700).create(&denied_socks)?;
+    let (mut server, mut client) = pair(denied_dir, false, "permit-port-forwarding")?;
+    let log = denied_dir.join("sgd.log");
+    let _daemon = Process(Box::new(
+        server
+            .args([
+                "--name",
+                "unix",
+                "--lease-seconds",
+                "5",
+                "--unix-local",
+                denied_socks.join("back.sock").to_str().unwrap(),
+            ])
+            .stderr(fs::File::create(&log)?)
+            .spawn()?,
+    ));
+    let target = wait(|| reported(&log, "UDP bound ")).context("daemon startup")?;
+    let out = client
+        .args([
+            "--connect",
+            &target.to_string(),
+            "--name",
+            "unix",
+            "--lease-seconds",
+            "5",
+            "--unix-local",
+            denied_socks.join("front.sock").to_str().unwrap(),
+        ])
+        .output()?;
+    ensure!(
+        !out.status.success(),
+        "unix forward succeeded without unix extension"
+    );
+
+    // Allowed with permit-unix-forwarding@shellguard.sh.
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let socks = dir.join("socks");
+    fs::DirBuilder::new().mode(0o700).create(&socks)?;
+    let back_path = socks.join("back.sock");
+    let front_path = socks.join("front.sock");
+    let backend = UnixListener::bind(&back_path)?;
+    backend.set_nonblocking(true)?;
+    let (mut server, mut client) =
+        pair(dir, false, "extension:permit-unix-forwarding@shellguard.sh")?;
+    let s_log = dir.join("sgd.log");
+    let c_log = dir.join("sg.log");
+    let _daemon = Process(Box::new(
+        server
+            .args([
+                "--name",
+                "unix",
+                "--lease-seconds",
+                "30",
+                "--unix-local",
+                "socks/back.sock",
+            ])
+            .stderr(fs::File::create(&s_log)?)
+            .spawn()?,
+    ));
+    let target = wait(|| reported(&s_log, "UDP bound ")).context("daemon startup")?;
+    let _client = Process(Box::new(
+        client
+            .args([
+                "--connect",
+                &target.to_string(),
+                "--name",
+                "unix",
+                "--lease-seconds",
+                "30",
+                "--unix-local",
+                "socks/front.sock",
+            ])
+            .stderr(fs::File::create(&c_log)?)
+            .spawn()?,
+    ));
+    wait(|| {
+        let log = fs::read_to_string(&c_log)?;
+        Ok(log.contains("Listening on unix:").then_some(()))
+    })
+    .with_context(|| {
+        format!(
+            "unix listener startup: sgd={}, sg={}",
+            fs::read_to_string(&s_log).unwrap_or_default(),
+            fs::read_to_string(&c_log).unwrap_or_default()
+        )
+    })?;
+
+    let mut front = UnixStream::connect(&front_path)?;
+    let (mut back, _) = wait(|| available(backend.accept())).context("unix backend accept")?;
+    front.write_all(b"hello-unix")?;
+    front.shutdown(Shutdown::Write)?;
+    let mut got = Vec::new();
+    back.read_to_end(&mut got)?;
+    ensure!(got == b"hello-unix", "unexpected unix payload {got:?}");
+    back.write_all(b"reply-unix")?;
+    back.shutdown(Shutdown::Write)?;
+    let mut reply = Vec::new();
+    front.read_to_end(&mut reply)?;
+    ensure!(reply == b"reply-unix", "unexpected unix reply {reply:?}");
+    Ok(())
+}
+
+#[test]
+fn agent_forward_requires_agent_extension_and_serves_owner_only_socket() -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    // Denied when certificate only grants Unix forwarding.
+    let denied_root = tempfile::tempdir()?;
+    let denied_dir = denied_root.path();
+    let denied_socks = denied_dir.join("socks");
+    fs::DirBuilder::new().mode(0o700).create(&denied_socks)?;
+    let (mut server, mut client) = pair(
+        denied_dir,
+        false,
+        "extension:permit-unix-forwarding@shellguard.sh",
+    )?;
+    let log = denied_dir.join("sgd.log");
+    let _daemon = Process(Box::new(
+        server
+            .args([
+                "--name",
+                "agent",
+                "--lease-seconds",
+                "5",
+                "--agent",
+                denied_socks.join("fwd.sock").to_str().unwrap(),
+            ])
+            .stderr(fs::File::create(&log)?)
+            .spawn()?,
+    ));
+    let target = wait(|| reported(&log, "UDP bound ")).context("daemon startup")?;
+    let out = client
+        .args([
+            "--connect",
+            &target.to_string(),
+            "--name",
+            "agent",
+            "--lease-seconds",
+            "5",
+            "--agent",
+            denied_socks.join("real.sock").to_str().unwrap(),
+        ])
+        .output()?;
+    ensure!(
+        !out.status.success(),
+        "agent forward succeeded without agent extension"
+    );
+
+    // Allowed with permit-agent-forwarding.
+    let root = tempfile::tempdir()?;
+    let dir = root.path();
+    let socks = dir.join("socks");
+    fs::DirBuilder::new().mode(0o700).create(&socks)?;
+    let real_agent_path = socks.join("real.sock");
+    let fwd_agent_path = socks.join("fwd.sock");
+    let real_agent = UnixListener::bind(&real_agent_path)?;
+    real_agent.set_nonblocking(true)?;
+    let (mut server, mut client) = pair(dir, false, "permit-agent-forwarding")?;
+    let s_log = dir.join("sgd.log");
+    let _daemon = Process(Box::new(
+        server
+            .args([
+                "--name",
+                "agent",
+                "--lease-seconds",
+                "30",
+                "--agent",
+                "socks/fwd.sock",
+            ])
+            .stderr(fs::File::create(&s_log)?)
+            .spawn()?,
+    ));
+    let target = wait(|| reported(&s_log, "UDP bound ")).context("daemon startup")?;
+    let _client = Process(Box::new(
+        client
+            .args([
+                "--connect",
+                &target.to_string(),
+                "--name",
+                "agent",
+                "--lease-seconds",
+                "30",
+                "--agent",
+                "socks/real.sock",
+            ])
+            .spawn()?,
+    ));
+    wait(|| {
+        let log = fs::read_to_string(&s_log)?;
+        Ok(log.contains("Listening on unix:").then_some(()))
+    })
+    .with_context(|| {
+        format!(
+            "agent listener startup: sgd={}",
+            fs::read_to_string(&s_log).unwrap_or_default()
+        )
+    })?;
+
+    ensure!(
+        fs::symlink_metadata(&fwd_agent_path)?.permissions().mode() & 0o777 == 0o600,
+        "agent socket must be 0600"
+    );
+    let mut caller = UnixStream::connect(&fwd_agent_path)?;
+    let (mut agent, _) = wait(|| available(real_agent.accept())).context("real agent accept")?;
+    // SSH_AGENTC_REQUEST_IDENTITIES
+    let req = [0u8, 0, 0, 1, 11];
+    caller.write_all(&req)?;
+    let mut got_req = [0u8; 5];
+    agent.read_exact(&mut got_req)?;
+    ensure!(got_req == req);
+    // SSH_AGENT_IDENTITIES_ANSWER (0 keys)
+    let resp = [0u8, 0, 0, 5, 12, 0, 0, 0, 0];
+    agent.write_all(&resp)?;
+    let mut got_resp = [0u8; 9];
+    caller.read_exact(&mut got_resp)?;
+    ensure!(got_resp == resp);
+    Ok(())
+}
