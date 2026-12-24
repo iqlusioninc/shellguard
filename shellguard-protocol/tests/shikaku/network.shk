@@ -1,13 +1,57 @@
-; May the sender emit this TCP segment on the approved binding?
-; Flags describe the sender: WireGuard initiator, forward active, host listener.
-; Words are source port, destination port, then 49151, 9000, 49152 and 9001.
-; The 49151 -> 9000 setup tuple always starts on the WireGuard initiator.
-; For an active forward, only the host listener initiates private connections.
-(or
-  (or
-    (and flag:0 (and (eq.word word:0 word:2) (eq.word word:1 word:3)))
-    (and (not flag:0) (and (eq.word word:0 word:3) (eq.word word:1 word:2))))
-  (and flag:1
-    (or
-      (and flag:2 (and (within word:4 const:8 word:0) (eq.word word:1 word:5)))
-      (and (not flag:2) (and (eq.word word:0 word:5) (within word:4 const:8 word:1))))))
+// May the sender emit this TCP segment on the approved binding?
+struct Port(u64);
+struct Sender { initiator: bool, active: bool, listener: bool }
+struct Segment { src: Port, dst: Port }
+struct Ports { setup_src: Port, setup_dst: Port, first: Port, service: Port }
+
+predicate permitted(sender: Sender, tcp: Segment, ports: Ports) {
+    require setup(sender, tcp, ports) || forward(sender, tcp, ports);
+}
+
+// The WireGuard initiator starts setup from port 49151 to port 9000.
+predicate setup(s: Sender, tcp: Segment, p: Ports) {
+    require request(s, tcp, p) || reply(s, tcp, p);
+}
+
+predicate request(s: Sender, tcp: Segment, p: Ports) {
+    require s.initiator;
+    require tcp.src == p.setup_src;
+    require tcp.dst == p.setup_dst;
+}
+
+predicate reply(s: Sender, tcp: Segment, p: Ports) {
+    require !s.initiator;
+    require tcp.src == p.setup_dst;
+    require tcp.dst == p.setup_src;
+}
+
+// Only the listener opens connections from the eight ports starting
+// at 49152. The service replies from port 9001 on the reverse tuple.
+predicate forward(s: Sender, tcp: Segment, p: Ports) {
+    require s.active;
+    require from_listener(s, tcp, p) || from_service(s, tcp, p);
+}
+
+predicate from_listener(s: Sender, tcp: Segment, p: Ports) {
+    require s.listener;
+    require within(p.first, 8, tcp.src);
+    require tcp.dst == p.service;
+}
+
+predicate from_service(s: Sender, tcp: Segment, p: Ports) {
+    require !s.listener;
+    require tcp.src == p.service;
+    require within(p.first, 8, tcp.dst);
+}
+
+entry permitted {
+    sender.initiator = flag:0;
+    sender.active = flag:1;
+    sender.listener = flag:2;
+    tcp.src = word:0;
+    tcp.dst = word:1;
+    ports.setup_src = word:2;
+    ports.setup_dst = word:3;
+    ports.first = word:4;
+    ports.service = word:5;
+}

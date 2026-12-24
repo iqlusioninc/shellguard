@@ -1,8 +1,56 @@
-; Flags 0 and 1 report an account match and a dedicated network match.
-; Flags 2 through 5 report empty PTY, forwarding, upload, and download extensions.
-; Flags 6 through 9 select exactly one of shell, forward, upload, and download.
-(or
-  (and flag:6 (and flag:0 flag:2))
-  (and (or flag:0 flag:1)
-    (or (and flag:7 flag:3)
-        (or (and flag:8 flag:4) (and flag:9 flag:5)))))
+// The host selects exactly one request. Each extension flag records
+// the presence of the corresponding extension with an empty value.
+struct Certificate {
+    account: bool,
+    dedicated_network: bool,
+    pty: bool,
+    forward: bool,
+    upload: bool,
+    download: bool,
+}
+
+struct Request { shell: bool, forward: bool, upload: bool, download: bool }
+
+predicate permitted(cert: Certificate, req: Request) {
+    require shell(cert, req) || network(cert, req);
+}
+
+predicate shell(cert: Certificate, req: Request) {
+    require req.shell;
+    require cert.account;
+    require cert.pty;
+}
+
+// A dedicated network principal can qualify only for network requests.
+predicate network(cert: Certificate, req: Request) {
+    require cert.account || cert.dedicated_network;
+    require forward(cert, req) || upload(cert, req) || download(cert, req);
+}
+
+predicate forward(cert: Certificate, req: Request) {
+    require req.forward;
+    require cert.forward;
+}
+
+predicate upload(cert: Certificate, req: Request) {
+    require req.upload;
+    require cert.upload;
+}
+
+predicate download(cert: Certificate, req: Request) {
+    require req.download;
+    require cert.download;
+}
+
+entry permitted {
+    cert.account = flag:0;
+    cert.dedicated_network = flag:1;
+    cert.pty = flag:2;
+    cert.forward = flag:3;
+    cert.upload = flag:4;
+    cert.download = flag:5;
+    req.shell = flag:6;
+    req.forward = flag:7;
+    req.upload = flag:8;
+    req.download = flag:9;
+}

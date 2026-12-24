@@ -1,14 +1,82 @@
-; Does the proposed host effect match this authorized operation?
-; Flag 0 means client. Exactly one flag 1..4 selects L, R, upload, download.
-; Exactly one flag 5..8 proposes listen, connect, send, publish.
-; Words 0..3 hold listener port, backend port, file length, proposed value.
-(or
-  (or
-    (and (and flag:5 (eq.word word:0 word:3))
-         (or (and flag:1 flag:0) (and flag:2 (not flag:0))))
-    (and (and flag:6 (eq.word word:1 word:3))
-         (or (and flag:2 flag:0) (and flag:1 (not flag:0)))))
-  (and (eq.word word:2 word:3)
-       (or
-         (and flag:7 (or (and flag:3 flag:0) (and flag:4 (not flag:0))))
-         (and flag:8 (or (and flag:4 flag:0) (and flag:3 (not flag:0)))))))
+// Does the proposed host effect match the approved operation?
+// The host selects exactly one operation and one proposed action.
+struct Side { client: bool }
+struct Mode { selected: bool }
+
+// The action determines the unit of its argument. A listener or backend
+// takes a port. Sending or publishing a file takes its length in bytes.
+struct Approved { listener: u64, backend: u64, length: u64 }
+struct Action { listen: bool, connect: bool, send: bool, publish: bool, value: u64 }
+
+predicate permitted(side: Side, local: Mode, reverse: Mode, upload: Mode,
+                    download: Mode, op: Approved, action: Action) {
+    require forwarding(side, local, reverse, op, action)
+        || transfer(side, upload, download, op, action);
+}
+
+predicate client(mode: Mode, side: Side) {
+    require mode.selected;
+    require side.client;
+}
+
+predicate server(mode: Mode, side: Side) {
+    require mode.selected;
+    require !side.client;
+}
+
+// Reversing a forward swaps which side listens and which connects.
+predicate forwarding(s: Side, local: Mode, reverse: Mode, op: Approved, a: Action) {
+    require listen(s, local, reverse, op, a) || connect(s, local, reverse, op, a);
+}
+
+predicate listen(s: Side, local: Mode, reverse: Mode, op: Approved, a: Action) {
+    require listener_matches(op, a);
+    require client(local, s) || server(reverse, s);
+}
+
+predicate listener_matches(op: Approved, a: Action) {
+    require a.listen;
+    require op.listener == a.value;
+}
+
+predicate connect(s: Side, local: Mode, reverse: Mode, op: Approved, a: Action) {
+    require backend_matches(op, a);
+    require client(reverse, s) || server(local, s);
+}
+
+predicate backend_matches(op: Approved, a: Action) {
+    require a.connect;
+    require op.backend == a.value;
+}
+
+// Both sides must agree on the length. Only the receiver publishes.
+predicate transfer(s: Side, upload: Mode, download: Mode, op: Approved, a: Action) {
+    require op.length == a.value;
+    require send(s, upload, download, a) || publish(s, upload, download, a);
+}
+
+predicate send(s: Side, upload: Mode, download: Mode, a: Action) {
+    require a.send;
+    require client(upload, s) || server(download, s);
+}
+
+predicate publish(s: Side, upload: Mode, download: Mode, a: Action) {
+    require a.publish;
+    require client(download, s) || server(upload, s);
+}
+
+entry permitted {
+    side.client = flag:0;
+    local.selected = flag:1;
+    reverse.selected = flag:2;
+    upload.selected = flag:3;
+    download.selected = flag:4;
+    action.listen = flag:5;
+    action.connect = flag:6;
+    action.send = flag:7;
+    action.publish = flag:8;
+    op.listener = word:0;
+    op.backend = word:1;
+    op.length = word:2;
+    action.value = word:3;
+}
