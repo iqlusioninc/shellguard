@@ -156,7 +156,7 @@ impl Terminal {
         reaper: &Reaper,
         grant: &Validity,
         programs: &ResumePrograms,
-        #[cfg(feature = "network")] agent: Option<&shellguard_network::ShellAgentSocket>,
+        #[cfg(feature = "network")] agent: Option<&std::path::Path>,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if reaper.split() {
@@ -180,7 +180,7 @@ impl Terminal {
         cmd.arg("--interactive").env("TERM", "xterm-256color");
         #[cfg(feature = "network")]
         if let Some(agent) = agent {
-            cmd.env("SSH_AUTH_SOCK", agent.path()?);
+            cmd.env("SSH_AUTH_SOCK", agent);
         }
         Self::start(cols, rows, cmd, reaper, grant, programs)
     }

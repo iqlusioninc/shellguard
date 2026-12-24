@@ -29,13 +29,17 @@ fn test_sessions() -> Result<Sessions> {
             terminal,
         ));
     }
-    sessions.terminals.entries[1].install(Attachment {
-        scope: INITIAL,
-        binding: ReplyPath::fixture(3),
-        key: Arc::new(HandoverKey::generate()?),
-        validity: Validity(0..u64::MAX),
-        confirmed: false,
-    })?;
+    sessions.terminals.entries[1].install(
+        Attachment {
+            scope: INITIAL,
+            binding: ReplyPath::fixture(3),
+            key: Arc::new(HandoverKey::generate()?),
+            validity: Validity(0..u64::MAX),
+            confirmed: false,
+        },
+        #[cfg(feature = "network")]
+        None,
+    )?;
     Ok(sessions)
 }
 
@@ -159,6 +163,7 @@ fn pipe_and_pty_records_cannot_operate_on_each_other() -> Result<()> {
     let (spec, _) = Command::encode(name, &["true".into()], 5)?;
     let grant = |owner, request| {
         OwnerGrant::fixture(OwnerRequest {
+            agent_workspace: None,
             owner,
             binding: a,
             size: (0, 0),
@@ -232,6 +237,7 @@ fn recovery_after_expiry_changes_attachment_and_preserves_owner() -> Result<()> 
     let name = "retained".parse().unwrap();
     let grant = |owner, binding, request| {
         OwnerGrant::fixture(OwnerRequest {
+            agent_workspace: None,
             owner,
             binding,
             size: (0, 0),
@@ -466,6 +472,7 @@ fn expiry_retires_io_and_handover_but_preserves_the_job_for_fresh_resume() -> Re
     assert!(sessions.terminals.entries[1].session.pending().is_none());
     assert_eq!(sessions.terminals.entries[1].session.accepted(), 0);
     let resume = OwnerGrant::fixture(OwnerRequest {
+        agent_workspace: None,
         owner: Owner::Sha256([1; 32]),
         binding: b,
         size: (80, 24),
@@ -535,6 +542,7 @@ fn deferred(target: Target) -> Result<()> {
     let name = Some("build".parse().unwrap());
     let open = |s: &mut Sessions, owner: u8, request| -> Result<()> {
         let grant = OwnerGrant::fixture(OwnerRequest {
+            agent_workspace: None,
             owner: Owner::Sha256([owner; 32]),
             binding: path,
             size: (80, 24),
@@ -656,5 +664,75 @@ fn rekey_preserves_queued_bytes_but_retires_unsubmitted_records() -> Result<()> 
     shell.flush()?;
     assert_eq!(shell.terminal.input_attempts, 1);
     assert_eq!(shell.session.accepted(), 1);
+    Ok(())
+}
+
+#[cfg(feature = "network")]
+#[tokio::test(flavor = "current_thread")]
+async fn agent_route_requires_confirmation_survives_rekey_and_expires_with_driver() -> Result<()> {
+    use std::fs;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{UnixListener, UnixStream},
+        time::timeout,
+    };
+
+    let root = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    let target = root.path().canonicalize()?.join("blue.sock");
+    let mut sessions = test_sessions()?;
+    let mapping = format!("blue={}", target.display());
+    for invalid in [
+        "bad".to_string(),
+        "0=/bad".into(),
+        "blue=relative".into(),
+        mapping.clone(),
+    ] {
+        assert!(Agents::new(None, vec![mapping.clone(), invalid]).is_err());
+    }
+    sessions.shell_agent = Agents::new(None, vec![mapping])?;
+    let (path, dir) = sessions.shell_agent.shell()?;
+    let path = path.unwrap();
+    let mut link = test_link()?;
+    let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
+    sessions.retire();
+    sessions.terminals.entries[1].agent_dir = dir;
+    let expiry = SystemTime::now() + Duration::from_secs(300);
+    let grant = OwnerGrant::fixture(OwnerRequest {
+        owner: Owner::Sha256([1; 32]),
+        binding: a,
+        size: (80, 24),
+        request: SessionRequest::Resume(Some("2".parse().unwrap())),
+        agent_workspace: Some("blue".parse().unwrap()),
+        validity: Validity(0..expiry.duration_since(SystemTime::UNIX_EPOCH)?.as_secs()),
+    });
+    let Admission::Welcome(id, 2) = sessions.login(grant)? else {
+        panic!("resume failed")
+    };
+    let scope = Scope { id, epoch: 0 };
+    sessions.receive(&mut link, b, Msg::Pull(scope, Default::default()))?;
+    assert!(!path.try_exists()?);
+    sessions.receive(&mut link, a, Msg::Pull(scope, Default::default()))?;
+    let socket = fs::symlink_metadata(&path)?;
+    assert!(socket.file_type().is_socket());
+    // The target can start after the PTY. A handover must preserve the
+    // listener and open streams, and a stale detach cannot revoke either.
+    let listener = UnixListener::bind(&target)?;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+    let deadline = Duration::from_secs(3);
+    let mut local = UnixStream::connect(&path).await?;
+    let (mut remote, _) = timeout(deadline, listener.accept()).await??;
+    assert!(sessions.try_move(id, a, 0, b));
+    sessions.receive(&mut link, a, Msg::Detach(scope))?;
+    assert_eq!(fs::symlink_metadata(&path)?.ino(), socket.ino());
+    local.write_all(b"x").await?;
+    assert_eq!(timeout(deadline, remote.read_u8()).await??, b'x');
+    sessions.expire(expiry);
+    assert!(!path.try_exists()?);
+    for mut stream in [local, remote] {
+        assert_eq!(timeout(deadline, stream.read(&mut [0])).await??, 0);
+    }
     Ok(())
 }

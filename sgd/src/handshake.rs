@@ -47,6 +47,8 @@ pub(crate) struct OwnerRequest {
     pub owner: Owner,
     pub size: (u16, u16),
     pub request: SessionRequest,
+    /// The verified certificate's local agent selector for New or Resume.
+    pub agent_workspace: Option<shellguard_protocol::SessionName>,
     pub binding: ReplyPath,
     pub validity: Validity,
 }

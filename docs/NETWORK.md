@@ -40,7 +40,8 @@ The daemon runs as its existing Unix identity throughout.
 
 [OpenSSH's certificate defaults](https://man.openbsd.org/ssh-keygen.1#CERTIFICATES)
 include port forwarding. Start with `-O clear` and add only the intended
-extensions. Even with `permit-port-forwarding`, both operators must
+extensions. Each permission must have a zero-byte payload. Even with
+`permit-port-forwarding`, both operators must
 select the exact forward. A PTY permission grants no network
 operation. Upload permission grants no download.
 
@@ -100,6 +101,59 @@ omit `SSH_AUTH_SOCK`. Use an isolated account and a dedicated agent with
 only the intended keys. The login daemon ignores its own inherited
 `SSH_AUTH_SOCK`. Pipe commands never receive this setting, and the option
 is incompatible with `--jobs`, `privsep` and all subcommands.
+
+### Switch agents on resume
+
+Use this mode to move a running shell between two trusted workspaces with
+different agents. Start a separate forward for each workspace as above,
+with its own service port and socket. On the ordinary login listener,
+map each label to the server end of its forward.
+
+```sh
+sgd --shell-agent-workspace "blue=$HOME/.sg-agent/blue.sock" \
+    --shell-agent-workspace "green=$HOME/.sg-agent/green.sock"
+```
+
+Use the same private directory and socket permissions as for
+`--shell-agent-socket`. The options are mutually exclusive. Workspace
+labels follow the [shell naming rules](../README.md#cli). The login
+certificate selects one label. The client never sends a socket path.
+
+On the issuer, sign the **same login public key** for both workspaces.
+This example uses the account `alice` and a CA called `user_ca`.
+
+```sh
+for name in blue green; do
+    cp id_ed25519.pub "$name.pub"
+    ssh-keygen -s user_ca -I "$name" -n alice -V -1m:+1h \
+        -O clear -O permit-pty -O "extension:agent-workspace-$name@shellguard.sh" \
+        "$name.pub"
+done
+```
+
+Give each workspace its own certificate. With the paired device keys and
+login key configured on the client, start the shell in blue. Run
+`echo "$$ $SSH_AUTH_SOCK"` and `ssh-add -l` in the shell, then press
+**Ctrl-]** to detach. Resume from green and repeat the two checks.
+
+```sh
+sg --certificate blue-cert.pub -S build alice@127.0.0.1
+sg --certificate green-cert.pub -r -S build alice@127.0.0.1
+```
+
+The shell PID and socket path stay the same. New connections now reach
+green. An unknown label is refused. An unlabeled login in workspace mode
+gets the stable path with no listener. An unavailable target cannot cause
+the daemon to choose a different agent. A verified transport rekey keeps
+the current route. Detach, driver replacement, certificate expiry and shell
+exit revoke it and close existing streams. An already delivered signing
+request cannot be recalled.
+
+The private per-shell listener accepts up to eight simultaneous relays.
+Each forward still needs its own authorization, lease and connection
+budget. The workspace label does not isolate processes sharing a Unix
+account. They can use a backend socket directly. Keep mutually untrusted
+workspaces under different UIDs.
 
 ### Agent connection limits
 

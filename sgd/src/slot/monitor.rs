@@ -285,6 +285,7 @@ pub(super) mod tests {
             let (spec, _) =
                 pipe::Command::encode("build".parse().unwrap(), &["true".into()], seconds)?;
             Ok(OwnerGrant::fixture(OwnerRequest {
+                agent_workspace: None,
                 owner,
                 request: SessionRequest::Exec(spec),
                 binding: ReplyPath::fixture(1),
