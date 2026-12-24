@@ -67,6 +67,45 @@ keep the receive binding with a reply and pass it to `send_on`. Supply
 the earliest application deadline to `wait`. The link also accounts for
 the transport timer.
 
+### Embed a Tailscale client
+
+On Unix, enable `tailscale` with `default-features = false` and Rust 1.92
+or later. This includes the Tokio driver and leaves the CLI and private
+TCP services disabled. First [provision a test auth key](https://github.com/iqlusioninc/shellguard#embedded-tailscale-client).
+While testing the unreleased dependencies, use the workspace lockfile.
+An external workspace must carry the same `iq-sanstun` override at its
+[Cargo root](https://doc.rust-lang.org/cargo/reference/overriding-dependencies.html#the-patch-section).
+
+Approve enrollment and load the local ShellGuard keys before calling
+`Target::connect`. This call sends a registration request, which can
+consume a one-off auth key even if the caller cancels the future.
+The host supplies a trusted configuration directory and an approved
+peer name or address.
+
+```rust
+use anyhow::Result;
+use shellguard::{
+    protocol::{HandshakeProtocol, keys},
+    tokio::{Link, tailscale::Target},
+};
+use std::path::Path;
+
+pub async fn prepare_link(dir: &Path, host: &str) -> Result<Link> {
+    let target = Target::parse(host, None)?;
+    let secret = keys::secret(dir)?;
+    let pin = keys::peer(dir)?;
+    let (socket, remote) = target.connect(dir).await?;
+    Link::initiator_with_datagrams(socket, remote, secret, pin, HandshakeProtocol::WireGuard)
+}
+```
+
+Recheck local approval after the await. Call `link.connect()?` to begin
+the ShellGuard handshake, then use the same terminal, pipe, or control
+drivers. The transport permits UDP only to and from the selected address
+and port. Use `target.connect_on(network, dir)` to supply your own
+[network policy](https://github.com/iqlusioninc/shellguard/blob/main/docs/FIREWALL.md).
+Dropping the transport requests asynchronous shutdown.
+
 ## Install
 
 ```sh

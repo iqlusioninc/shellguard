@@ -34,6 +34,8 @@ verify launch '{
 }' kani sgd/src/worker/launch.rs
 
 verify libraries '{
+    "firewall::proofs::rule_step_matches_shikaku": 5,
+    "firewall::proofs::replacement_cannot_revive_an_attachment": 3,
     "handover::proofs::a_lost_reply_allows_only_the_two_adjacent_histories": 3,
     "jobs::proofs::command_reservation_respects_the_signed_budget": 3,
     "jobs::proofs::shell_retry_cannot_reopen_a_claim_even_after_retirement": 2,

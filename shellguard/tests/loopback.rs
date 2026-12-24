@@ -64,6 +64,7 @@ fn help_and_wireguard_key_pipeline() -> Result<()> {
     ] {
         assert!(usage.contains(command), "missing {command} in --help");
     }
+    assert_eq!(usage.contains("--tailscale"), cfg!(feature = "tailscale"));
 
     // Exercise sg genkey | sg pubkey without writing the private key to disk.
     let mut generator = Command::new(SG)
@@ -80,6 +81,37 @@ fn help_and_wireguard_key_pipeline() -> Result<()> {
     let line = std::str::from_utf8(&public.stdout)?;
     assert_eq!(Base64::decode_vec(line.trim()).unwrap().len(), 32);
     Ok(())
+}
+
+#[cfg(feature = "tailscale")]
+#[test]
+fn embedded_route_checks_local_requirements_before_enrollment() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("client");
+    run(dir.path(), SG, &["--config-dir", "client", "init"])?;
+    let rejected = |args: &[&str], expected: &str| -> Result<()> {
+        let probe = Command::new(SG)
+            .env_clear()
+            .current_dir(dir.path())
+            .args(["--config-dir", "client"])
+            .args(args)
+            .output()?;
+        assert!(!probe.status.success());
+        assert!(probe.stdout.is_empty());
+        let error = String::from_utf8(probe.stderr)?;
+        assert!(error.contains(expected), "expected {expected}, got {error}");
+        Ok(())
+    };
+
+    rejected(
+        &["--tailscale", "me@absent.invalid"],
+        "interactive terminal",
+    )?;
+    let ping = ["ping", "--tailscale", "absent.invalid"];
+    rejected(&ping, "peer.pub")?;
+    fs::write(config.join("peer.pub"), Base64::encode_string(&[42; 32]))?;
+    fs::set_permissions(config.join("peer.pub"), fs::Permissions::from_mode(0o600))?;
+    rejected(&ping, "tailscale.authkey")
 }
 
 #[test]
