@@ -128,37 +128,11 @@ jobs:
         run: cargo clippy $PORTED --all-targets -- -D warnings
       - shell: bash
         run: scripts/cross-tests.sh x86_64-pc-windows-msvc /c/sg-tests
-      # The runner is an elevated administrator, which sgd refuses. Run the
-      # tests as a new standard user, with that user's own environment.
+      # The runner is an elevated administrator, which sgd refuses.
       - name: Test as an ordinary user
         shell: powershell
-        timeout-minutes: 20
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $password = ConvertTo-SecureString "Aa1!$([guid]::NewGuid())" -AsPlainText -Force
-          New-LocalUser sgtest -Password $password | Out-Null
-          Add-LocalGroupMember -SID S-1-5-32-545 -Member sgtest
-          icacls C:\sg-tests /grant 'sgtest:(OI)(CI)M' | Out-Null
-          if ($LASTEXITCODE) { throw 'icacls failed' }
-          $start = New-Object Diagnostics.ProcessStartInfo "$env:SystemRoot\System32\cmd.exe"
-          $start.Arguments = '/d /c "whoami /groups > user.txt & call run.cmd > run.txt 2>&1"'
-          $start.WorkingDirectory = 'C:\sg-tests'
-          $start.UserName = 'sgtest'
-          $start.Domain = $env:COMPUTERNAME
-          $start.Password = $password
-          $start.LoadUserProfile = $true
-          $start.UseShellExecute = $false
-          $start.CreateNoWindow = $true
-          $process = [Diagnostics.Process]::Start($start)
-          $process.WaitForExit()
-          Get-Content C:\sg-tests\user.txt, C:\sg-tests\run.txt
-          # A run that stops early must not pass for lack of failures.
-          $expected = (Get-ChildItem C:\sg-tests\test-*.exe).Count
-          $finished = @(Select-String -Path C:\sg-tests\run.txt -Pattern '^test-\S+ exit 0').Count
-          if ($process.ExitCode -ne 0 -or $finished -ne $expected) {
-              Get-ChildItem C:\sg-tests\logs\*.log | ForEach-Object { "=== $($_.Name)"; Get-Content $_ }
-              throw "exit $($process.ExitCode), $finished of $expected test programs passed"
-          }
+        timeout-minutes: 12
+        run: scripts/windows-tests.ps1 C:\sg-tests
 
   rustfmt:
     runs-on: ubuntu-latest
