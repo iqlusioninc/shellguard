@@ -134,6 +134,8 @@ pub enum SessionRequest {
     Recover(SessionName, [Option<u64>; 2]),
     /// Use the separate [experimental jobs protocol](crate::jobs).
     Jobs(crate::jobs::Request),
+    /// Deliver one exact serialized input payload to a PTY under `SGI`.
+    SendInput(crate::send::SendSpec),
 }
 
 /// A shell as observed when the server made its listing decision. A later

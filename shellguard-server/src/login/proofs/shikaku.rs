@@ -198,6 +198,7 @@ fn check_cache(
     assert!(cache.pending.is_none() && cache.verifying.is_none());
     assert!(cache.welcome.is_none() && cache.other.is_none());
     assert!(cache.observer_welcome.is_none() && cache.observer_other.is_none());
+    assert!(cache.send_welcome.is_none() && cache.send_other.is_none());
     assert!(cache.next_check == Duration::ZERO);
     assert!(cache.status.is_some() == retained);
     if let Some(c) = &cache.status {

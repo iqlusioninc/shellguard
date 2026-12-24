@@ -27,6 +27,33 @@ impl<'a> Record<'a> {
     }
 }
 
+/// Authenticated single-use payload for a `SendInput` attachment.
+/// Cannot carry `Input`, `Resize`, `Pull`, `Detach`, or `Close`.
+pub(super) struct SendRecord<'a>(Tenure, ReplyPath, Scope, &'a [u8]);
+
+impl<'a> SendRecord<'a> {
+    fn bind(table: &terminals::Table, path: ReplyPath, scope: Scope, msg: Msg<'a>) -> Option<Self> {
+        let Msg::Send(_, SendMsg::Bytes(bytes)) = msg else {
+            return None;
+        };
+        Some(Self(table.send_stamp(path, scope)?, path, scope, bytes))
+    }
+
+    pub(super) fn into_parts(self) -> (Tenure, ReplyPath, Scope, &'a [u8]) {
+        (self.0, self.1, self.2, self.3)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(
+        table: &terminals::Table,
+        path: ReplyPath,
+        scope: Scope,
+        msg: Msg<'a>,
+    ) -> Self {
+        Self::bind(table, path, scope, msg).unwrap()
+    }
+}
+
 impl Sessions {
     #[cfg(test)]
     pub(super) fn receive(
@@ -44,6 +71,29 @@ impl Sessions {
         self.expire(SystemTime::now());
         if let Msg::Observe(scope, message) = msg {
             return self.observe_receive(link, binding, scope, message);
+        }
+        if let Msg::Send(scope, SendMsg::Bytes(bytes)) = msg {
+            if self.send_acked.as_ref().is_some_and(|r| {
+                r.scope == scope
+                    && r.binding == binding
+                    && r.at.elapsed() < QUIET
+                    && r.validity.live()
+                    && bytes.len() == usize::from(r.len)
+                    && shellguard_protocol::send::digest(bytes) == r.digest
+            }) {
+                binding.send(link, Msg::Send(scope, SendMsg::Ack))?;
+                return Ok(());
+            }
+            if let Some(record) = SendRecord::bind(
+                &self.terminals,
+                binding,
+                scope,
+                Msg::Send(scope, SendMsg::Bytes(bytes)),
+            ) {
+                return self.receive_send(link, record);
+            }
+            binding.send(link, Msg::Unavailable(scope))?;
+            return Ok(());
         }
         let scope = match msg {
             Msg::Detach(scope)
@@ -111,6 +161,11 @@ impl Sessions {
         if self.job.is_some() {
             return Ok(());
         }
+        // A SendInput attachment accepts ONLY Msg::Send(Bytes) above.
+        // Never allow Input, Resize, Pull, SignalsAck, Detach, or Close.
+        if self.terminals.send_stamp(binding, scope).is_some() {
+            return Ok(());
+        }
         if let Some(record) = Record::bind(&self.terminals, binding, scope, msg) {
             self.receive_terminal(link, record)?;
         }
@@ -141,8 +196,10 @@ pub async fn serve(
     let signals = Signals::new(sessions.revocable())?;
     let decode = if sessions.jobs.is_some() {
         shellguard_protocol::parse_jobs
-    } else {
+    } else if sessions.subject.is_some() {
         parse
+    } else {
+        shellguard_protocol::parse_send
     };
     loop {
         // Advance local time before accepting more work. A worker may

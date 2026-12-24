@@ -211,6 +211,10 @@ async fn control_rejects_every_attachment_before_login() -> Result<()> {
         SessionRequest::Jobs(Request::Attach(job)),
         SessionRequest::Jobs(Request::Recover(job, [None; 2])),
         SessionRequest::Jobs(Request::Observe(job, [None; 2])),
+        SessionRequest::SendInput(shellguard::protocol::send::SendSpec::new(
+            "build".parse().unwrap(),
+            b"x",
+        )?),
     ] {
         let stop = Cancellation::default();
         let outcome = timeout(
@@ -225,5 +229,111 @@ async fn control_rejects_every_attachment_before_login() -> Result<()> {
         };
         ensure!(error.to_string() == "expected a non-attaching control request");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn send_input_retries_until_ack_and_fails_on_close() -> Result<()> {
+    use shellguard::protocol::{
+        parse_send,
+        send::{SEND_SLOT, SendMsg, SendSpec},
+    };
+
+    let target = "build".parse().unwrap();
+    let payload = b"echo hi\n";
+    let spec = SendSpec::new(target, payload)?;
+
+    // Case 1: drop first Bytes packet, ACK second attempt.
+    let (mut a, mut peer) = super::pair().await?;
+    a.connect()?;
+    let client = async {
+        let sign = |_: &Hash, nonce: &Hash, request: SessionRequest| {
+            ensure!(*nonce == NONCE && request == SessionRequest::SendInput(spec));
+            Ok(vec![1])
+        };
+        let Decision::Attached(permit) = a
+            .send_input(target, payload, Cancellation::default(), sign)
+            .await?
+        else {
+            bail!("send refused");
+        };
+        permit.run().await
+    };
+    let server = async {
+        let (binding, packet) = receive(&mut peer).await?;
+        let Some(Msg::Hello(id, 0, 0, SessionRequest::SendInput(got))) = parse_send(&packet) else {
+            bail!("expected SGI Hello");
+        };
+        ensure!(got == spec);
+        reply(&mut peer, binding, Msg::Challenge(id, NONCE))?;
+        let mut seen = 0;
+        loop {
+            let (source, packet) = receive(&mut peer).await?;
+            ensure!(source == binding);
+            match parse_send(&packet) {
+                Some(Msg::Proof(id, [1])) => {
+                    reply(
+                        &mut peer,
+                        binding,
+                        Msg::Welcome(id, SCOPE.id, SEND_SLOT, &[5; 32]),
+                    )?;
+                }
+                Some(Msg::Send(SCOPE, SendMsg::Bytes(b))) => {
+                    ensure!(b == payload);
+                    seen += 1;
+                    if seen == 2 {
+                        reply(&mut peer, binding, Msg::Send(SCOPE, SendMsg::Ack))?;
+                        return Ok(());
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    timeout(LIMIT, async { tokio::try_join!(client, server) }).await??;
+
+    // Case 2: server closes shell before accepting input.
+    let (mut a, mut peer) = super::pair().await?;
+    a.connect()?;
+    let client = async {
+        let sign = |_: &Hash, nonce: &Hash, request: SessionRequest| {
+            ensure!(*nonce == NONCE && request == SessionRequest::SendInput(spec));
+            Ok(vec![1])
+        };
+        let Decision::Attached(permit) = a
+            .send_input(target, payload, Cancellation::default(), sign)
+            .await?
+        else {
+            bail!("send refused");
+        };
+        permit.run().await
+    };
+    let server = async {
+        let (binding, packet) = receive(&mut peer).await?;
+        let Some(Msg::Hello(id, 0, 0, SessionRequest::SendInput(_))) = parse_send(&packet) else {
+            bail!("expected SGI Hello");
+        };
+        reply(&mut peer, binding, Msg::Challenge(id, NONCE))?;
+        loop {
+            let (source, packet) = receive(&mut peer).await?;
+            ensure!(source == binding);
+            match parse_send(&packet) {
+                Some(Msg::Proof(id, [1])) => {
+                    reply(
+                        &mut peer,
+                        binding,
+                        Msg::Welcome(id, SCOPE.id, SEND_SLOT, &[5; 32]),
+                    )?;
+                }
+                Some(Msg::Send(SCOPE, SendMsg::Bytes(_))) => {
+                    reply(&mut peer, binding, Msg::Closed(SCOPE, 0))?;
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+    };
+    let (res, _) = timeout(LIMIT, async { tokio::join!(client, server) }).await?;
+    ensure!(res.is_err());
     Ok(())
 }

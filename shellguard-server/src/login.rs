@@ -90,6 +90,8 @@ pub enum Admission {
     Welcome(Id, u8),
     /// Read-only output observer attachment identifier.
     ObserverWelcome(Id),
+    /// Ephemeral serialized `SendInput` attachment identifier (slot `SEND_SLOT`).
+    SendWelcome(Id),
     /// Resolve against the live observer grant at delivery, including retries.
     Observer(ObserverReceipt),
     /// Resolve against the live reader grant at delivery, including retries.
@@ -162,6 +164,7 @@ enum Role {
     Owner,
     Status(JobRef),
     Observe(JobRef),
+    SendInput,
 }
 
 /// The exact completing packet, retained across deferred verification.
@@ -220,6 +223,8 @@ pub struct Login<B> {
     status: Option<Completion<B>>,
     observer_welcome: Option<Completion<B>>,
     observer_other: Option<Completion<B>>,
+    send_welcome: Option<Completion<B>>,
+    send_other: Option<Completion<B>>,
     next_check: Duration,
 }
 
@@ -233,6 +238,8 @@ impl<B> Default for Login<B> {
             status: None,
             observer_welcome: None,
             observer_other: None,
+            send_welcome: None,
+            send_other: None,
             next_check: Duration::ZERO,
         }
     }
@@ -258,6 +265,8 @@ impl<B: Copy + Eq> Login<B> {
             .chain(&self.status)
             .chain(&self.observer_welcome)
             .chain(&self.observer_other)
+            .chain(&self.send_welcome)
+            .chain(&self.send_other)
     }
 
     /// Retire state on timeout and after every change to the attachment,
@@ -269,7 +278,7 @@ impl<B: Copy + Eq> Login<B> {
     }
 
     /// Retire state checking each unconfirmed welcome against a predicate
-    /// so owner and observer welcomes expire independently.
+    /// so owner, observer, and send welcomes expire independently.
     pub fn expire_with(&mut self, now: Time, unconfirmed: impl Fn(Id) -> bool) {
         if self
             .pending
@@ -284,10 +293,18 @@ impl<B: Copy + Eq> Login<B> {
             &mut self.status,
             &mut self.observer_welcome,
             &mut self.observer_other,
+            &mut self.send_welcome,
+            &mut self.send_other,
         ] {
             if slot.as_ref().is_some_and(|c| {
                 !c.live(now)
-                    || matches!(c.reply, Admission::Welcome(id, _) | Admission::ObserverWelcome(id) if !unconfirmed(id))
+                    || matches!(
+                        c.reply,
+                        Admission::Welcome(id, _)
+                            | Admission::ObserverWelcome(id)
+                            | Admission::SendWelcome(id)
+                        if !unconfirmed(id)
+                    )
             }) {
                 *slot = None;
             }
@@ -347,6 +364,7 @@ impl<B: Copy + Eq> Login<B> {
                 SessionRequest::New(_)
                 | SessionRequest::Resume(_)
                 | SessionRequest::Jobs(Request::Attach(_)) => valid_size(cols, rows),
+                SessionRequest::SendInput(spec) => size == (0, 0) && spec.valid(),
                 _ => size == (0, 0),
             };
             if !valid {
@@ -394,6 +412,7 @@ impl<B: Copy + Eq> Login<B> {
                 role: match c.offer.request {
                     SessionRequest::Jobs(Request::Status(job)) => Role::Status(job),
                     SessionRequest::Jobs(Request::Observe(job, _)) => Role::Observe(job),
+                    SessionRequest::SendInput(_) => Role::SendInput,
                     _ => Role::Owner,
                 },
             },
@@ -448,6 +467,12 @@ impl<B: Copy + Eq> Login<B> {
             | (_, Admission::ObserverWelcome(_))
             | (_, Admission::Observer(_))
             | (_, Admission::Reply(LoginReply::Jobs(Reply::ObserveGap(..)))) => denied,
+            (Role::SendInput, Admission::SendWelcome(_)) => reply,
+            (
+                Role::SendInput,
+                Admission::Reply(LoginReply::Denied | LoginReply::Busy | LoginReply::Unavailable),
+            ) => reply,
+            (Role::SendInput, _) | (_, Admission::SendWelcome(_)) => denied,
             (Role::Owner, _) => reply,
         };
 
@@ -458,7 +483,10 @@ impl<B: Copy + Eq> Login<B> {
             validity,
         };
         if !receipt.live(now) {
-            return if matches!(receipt.decision.role, Role::Status(_) | Role::Observe(_)) {
+            return if matches!(
+                receipt.decision.role,
+                Role::Status(_) | Role::Observe(_) | Role::SendInput
+            ) {
                 denied
             } else {
                 Admission::Reply(LoginReply::Unavailable)
@@ -473,6 +501,10 @@ impl<B: Copy + Eq> Login<B> {
                 self.observer_welcome = Some(receipt)
             }
             Role::Observe(_) => self.observer_other = Some(receipt),
+            Role::SendInput if matches!(reply, Admission::SendWelcome(_)) => {
+                self.send_welcome = Some(receipt)
+            }
+            Role::SendInput => self.send_other = Some(receipt),
             Role::Owner if matches!(reply, Admission::Welcome(..)) => self.welcome = Some(receipt),
             Role::Owner => self.other = Some(receipt),
         }
@@ -897,5 +929,76 @@ mod tests {
         assert!(cache.welcome.is_some());
         assert!(cache.observer_welcome.is_some());
         assert!(cache.observer_other.is_some());
+    }
+
+    #[test]
+    fn send_input_welcome_is_isolated_and_validates_hello() {
+        use shellguard_protocol::send::SendSpec;
+
+        let mut cache = Login::default();
+        let denied = Admission::Reply(LoginReply::Denied);
+        let send_id = [9; 16];
+        let send_welcome = Admission::SendWelcome(send_id);
+        let send_decision = |attempt| Decision {
+            role: Role::SendInput,
+            ..decision(attempt)
+        };
+
+        let spec = SendSpec::new("build".parse().unwrap(), b"hi\n").unwrap();
+        let bad_spec = SendSpec { len: 0, ..spec };
+        let receive_send = |state: &mut Login<u8>, msg: Msg<'_>| {
+            let mut wire = [0; MAX_PAYLOAD];
+            let packet = msg.encode(&mut wire).unwrap();
+            state.receive(
+                NOW,
+                1,
+                (packet, shellguard_protocol::parse_send(packet).unwrap()),
+            )
+        };
+        assert!(
+            receive_send(
+                &mut cache,
+                Msg::Hello(ATTEMPT, 80, 24, SessionRequest::SendInput(spec))
+            )
+            .is_none()
+        );
+        assert!(
+            receive_send(
+                &mut cache,
+                Msg::Hello(ATTEMPT, 0, 0, SessionRequest::SendInput(bad_spec))
+            )
+            .is_none()
+        );
+        assert!(matches!(
+            receive_send(
+                &mut cache,
+                Msg::Hello(ATTEMPT, 0, 0, SessionRequest::SendInput(spec))
+            ),
+            Some(Action::Challenge(_))
+        ));
+
+        assert_eq!(
+            cache.record(NOW, decision(ATTEMPT), WELCOME, Some(10..20)),
+            WELCOME
+        );
+        assert_eq!(
+            cache.record(NOW, send_decision([7; 16]), WELCOME, Some(10..20)),
+            denied
+        );
+        assert_eq!(
+            cache.record(NOW, decision([6; 16]), send_welcome, Some(10..20)),
+            denied
+        );
+        assert_eq!(
+            cache.record(NOW, send_decision([8; 16]), send_welcome, Some(10..20)),
+            send_welcome
+        );
+        assert!(cache.welcome.is_some());
+        assert!(cache.send_welcome.is_some());
+        assert!(cache.send_other.is_some());
+
+        cache.expire_with(NOW, |id| id == ID);
+        assert!(cache.welcome.is_some());
+        assert!(cache.send_welcome.is_none());
     }
 }

@@ -42,6 +42,9 @@ pub(crate) const MAGIC: &[u8; 3] = &[b'S', b'G', MARKER];
 // experiment (SGJ), whose Stop and reader Cancel destroyed output.
 pub(crate) const JOBS_MAGIC: &[u8; 3] = b"SGK";
 
+// Serialized single-payload PTY automation input uses its own envelope and domain.
+pub(crate) const SEND_MAGIC: &[u8; 3] = b"SGI";
+
 /// Largest terminal input record or pipe data frame in bytes. Even the
 /// widest counters must fit alongside it in [`MAX_PAYLOAD`].
 pub const MAX_INPUT: usize = 960;
@@ -171,6 +174,8 @@ pub enum Msg<'a> {
     Signals(Scope, crate::signals::TerminalSignals),
     /// Acknowledge the most recent terminal signal revision.
     SignalsAck(Scope, u64),
+    /// Deliver or acknowledge serialized single-payload PTY input (`SGI`).
+    Send(Scope, #[serde(borrow)] crate::send::SendMsg<'a>),
 }
 
 /// A viewer's progress on a screen transfer. Start with [`Request::default`]
@@ -219,6 +224,7 @@ impl Msg<'_> {
             | Self::JobPart(..)
             | Self::JobAck(..)
             | Self::Observe(..) => JOBS_MAGIC,
+            Self::Hello(_, _, _, SessionRequest::SendInput(_)) | Self::Send(..) => SEND_MAGIC,
             _ => MAGIC,
         }
     }
@@ -271,22 +277,27 @@ impl Msg<'_> {
 /// still checks direction, field values, and authority in the current
 /// state. See [`Msg`] for a local round trip.
 pub fn parse(packet: &[u8]) -> Option<Msg<'_>> {
-    decode(packet, false)
+    decode(packet, false, false)
 }
 
 /// Also accept the opt-in jobs envelopes. Require the exact marker for
 /// each message, including the nested request or result of a login.
 /// A jobs listener still has to reject ordinary login selections.
 pub fn parse_jobs(packet: &[u8]) -> Option<Msg<'_>> {
-    decode(packet, true)
+    decode(packet, true, false)
 }
 
-fn decode(packet: &[u8], jobs: bool) -> Option<Msg<'_>> {
+/// Also accept serialized `SGI` send-input envelopes while rejecting `SGK`.
+pub fn parse_send(packet: &[u8]) -> Option<Msg<'_>> {
+    decode(packet, false, true)
+}
+
+fn decode(packet: &[u8], jobs: bool, send: bool) -> Option<Msg<'_>> {
     if packet.len() > MAX_PAYLOAD {
         return None;
     }
     let (prefix, body) = packet.split_at_checked(MAGIC.len())?;
-    if prefix != MAGIC && !(jobs && prefix == JOBS_MAGIC) {
+    if prefix != MAGIC && !(jobs && prefix == JOBS_MAGIC) && !(send && prefix == SEND_MAGIC) {
         return None;
     }
 

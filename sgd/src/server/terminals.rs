@@ -11,9 +11,10 @@ pub(super) use pty::ResumePrograms;
 use pty::Terminal;
 pub(crate) use pty::configure;
 use shellguard_protocol::{
-    MAX_SHELLS, SessionInfo, SessionList, SessionName,
+    Hash, MAX_SHELLS, SessionInfo, SessionList, SessionName,
     display::Screens,
     jobs::{JobRef, Request, State},
+    send::{self, SendSpec},
 };
 use shellguard_server::session::{
     Decision, Session,
@@ -46,9 +47,20 @@ struct Shell {
 struct Driver {
     tenure: Tenure,
     channel: Attachment,
-    screens: Screens,
-    acked_signals: u64,
-    next_signals: Instant,
+    kind: DriverKind,
+}
+
+enum DriverKind {
+    Interactive {
+        screens: Screens,
+        acked_signals: u64,
+        next_signals: Instant,
+    },
+    SendInput {
+        len: u16,
+        digest: Hash,
+        submitted: bool,
+    },
 }
 
 impl Driver {
@@ -75,7 +87,19 @@ impl Table {
     pub(super) fn stamp(&self, path: ReplyPath, scope: Scope) -> Option<Tenure> {
         self.entries.iter().find_map(|s| {
             let driver = s.driver.as_ref()?;
-            (driver.channel.scope == scope
+            (matches!(driver.kind, DriverKind::Interactive { .. })
+                && driver.channel.scope == scope
+                && driver.channel.binding == path
+                && driver.live(&s.instance))
+            .then_some(driver.tenure)
+        })
+    }
+
+    pub(super) fn send_stamp(&self, path: ReplyPath, scope: Scope) -> Option<Tenure> {
+        self.entries.iter().find_map(|s| {
+            let driver = s.driver.as_ref()?;
+            (matches!(driver.kind, DriverKind::SendInput { .. })
+                && driver.channel.scope == scope
                 && driver.channel.binding == path
                 && driver.live(&s.instance))
             .then_some(driver.tenure)
@@ -85,8 +109,18 @@ impl Table {
     pub(super) fn welcome(&self, approved: Tenure) -> Option<(&Attachment, u8)> {
         self.entries.iter().find_map(|s| {
             let driver = s.driver.as_ref()?;
-            permits(&s.instance, &approved, &driver.channel.validity)
-                .then_some((&driver.channel, s.number))
+            (matches!(driver.kind, DriverKind::Interactive { .. })
+                && permits(&s.instance, &approved, &driver.channel.validity))
+            .then_some((&driver.channel, s.number))
+        })
+    }
+
+    pub(super) fn send_welcome(&self, approved: Tenure) -> Option<&Attachment> {
+        self.entries.iter().find_map(|s| {
+            let driver = s.driver.as_ref()?;
+            (matches!(driver.kind, DriverKind::SendInput { .. })
+                && permits(&s.instance, &approved, &driver.channel.validity))
+            .then_some(&driver.channel)
         })
     }
 
@@ -100,9 +134,16 @@ impl Table {
         if !driver.live(&shell.instance) || !driver.channel.advance(proposed) {
             return false;
         }
-        driver.screens = Screens::default();
-        driver.acked_signals = 0;
-        driver.next_signals = Instant::now();
+        if let DriverKind::Interactive {
+            screens,
+            acked_signals,
+            next_signals,
+        } = &mut driver.kind
+        {
+            *screens = Screens::default();
+            *acked_signals = 0;
+            *next_signals = Instant::now();
+        }
         true
     }
 
@@ -113,6 +154,17 @@ impl Table {
     pub(super) fn interests(&self, wait: &mut Interests, deadlines: &mut Deadlines) -> Result<()> {
         for shell in &self.entries {
             deadlines.include(shell.started.checked_add(shell.session.deadline()));
+            if let Some(driver) = &shell.driver
+                && matches!(driver.kind, DriverKind::SendInput { .. })
+            {
+                deadlines.include(
+                    shell
+                        .started
+                        .checked_add(shell.session.last_contact())
+                        .and_then(|at| at.checked_add(QUIET)),
+                );
+                deadlines.certificate(&driver.channel.validity);
+            }
             if !shell.session.ended() {
                 let write = shell.session.pending().is_some()
                     && shell
@@ -228,9 +280,29 @@ impl Shell {
         self.driver = Some(Driver {
             tenure,
             channel,
-            screens: Screens::default(),
-            acked_signals: 0,
-            next_signals: Instant::now(),
+            kind: DriverKind::Interactive {
+                screens: Screens::default(),
+                acked_signals: 0,
+                next_signals: Instant::now(),
+            },
+        });
+        Ok(())
+    }
+
+    fn install_send(&mut self, channel: Attachment, spec: SendSpec) -> Result<()> {
+        let tenure = self
+            .instance
+            .acquire()
+            .ok_or_else(|| anyhow::anyhow!("terminal driver unavailable"))?;
+        self.session = Session::new(self.started.elapsed());
+        self.driver = Some(Driver {
+            tenure,
+            channel,
+            kind: DriverKind::SendInput {
+                len: spec.len,
+                digest: spec.digest,
+                submitted: false,
+            },
         });
         Ok(())
     }
@@ -361,6 +433,114 @@ impl Sessions {
         Ok(Admission::Welcome(id, number))
     }
 
+    pub(super) fn admit_send(&mut self, permit: AdmittedSend) -> Result<Admission> {
+        let SendRequest {
+            owner,
+            binding,
+            spec,
+            validity,
+        } = permit.into_request();
+        let now = Instant::now();
+        let table = &mut self.terminals;
+        if table
+            .entries
+            .iter()
+            .any(|s| s.busy(now) || s.session.pending().is_some())
+        {
+            return Ok(Admission::Reply(LoginReply::Busy));
+        }
+        let Some(selected) = table.entries.iter().position(|s| {
+            s.job.is_none()
+                && match spec.target {
+                    shellguard_protocol::Selector::Name(name) => s.name == Some(name),
+                    shellguard_protocol::Selector::Number(number) => s.number == number.get(),
+                }
+        }) else {
+            return Ok(Admission::Reply(LoginReply::Unavailable));
+        };
+        let shell = &table.entries[selected];
+        if shell.owner != owner
+            || shell.input_blocked
+            || shell.session.ended()
+            || !shell.instance.has_capacity()
+        {
+            return Ok(Admission::Reply(LoginReply::Unavailable));
+        }
+        let channel = Attachment::new(binding, validity)?;
+        if !channel.validity.live() {
+            return Ok(Admission::Reply(LoginReply::Denied));
+        }
+        let id = channel.scope.id;
+        table.retire();
+        table.entries[selected].install_send(channel, spec)?;
+        self.detached = None;
+        Ok(Admission::SendWelcome(id))
+    }
+
+    pub(super) fn receive_send(
+        &mut self,
+        link: &mut ServerLink,
+        record: dispatch::SendRecord<'_>,
+    ) -> Result<()> {
+        let (approved, binding, scope, bytes) = record.into_parts();
+        let Some(index) = self.terminals.entries.iter().position(|s| {
+            s.driver.as_ref().is_some_and(|d| {
+                matches!(d.kind, DriverKind::SendInput { .. })
+                    && d.channel.scope == scope
+                    && d.channel.binding == binding
+                    && permits(&s.instance, &approved, &d.channel.validity)
+            })
+        }) else {
+            return Ok(());
+        };
+        let shell = &mut self.terminals.entries[index];
+        let Some(driver) = &mut shell.driver else {
+            return Ok(());
+        };
+        let DriverKind::SendInput {
+            len,
+            digest,
+            submitted,
+        } = &mut driver.kind
+        else {
+            return Ok(());
+        };
+        if bytes.len() != usize::from(*len) || send::digest(bytes) != *digest {
+            return Ok(());
+        }
+        driver.channel.confirmed = true;
+        shell.session.contact(shell.started.elapsed());
+        if !*submitted {
+            *submitted = true;
+            shell.session.queue(1, bytes);
+        }
+        if let Err(error) = shell.flush() {
+            eprintln!("send input: {error}");
+            return self.finish_terminal(index, link);
+        }
+        if shell.session.accepted() == 1 {
+            return self.complete_send(index, link);
+        }
+        Ok(())
+    }
+
+    fn complete_send(&mut self, index: usize, link: &mut ServerLink) -> Result<()> {
+        let shell = &mut self.terminals.entries[index];
+        let Some((len, digest, live)) = shell.driver.as_ref().and_then(|d| {
+            let DriverKind::SendInput { len, digest, .. } = d.kind else {
+                return None;
+            };
+            Some((len, digest, d.live(&shell.instance)))
+        }) else {
+            return Ok(());
+        };
+        let channel = shell.retire().filter(|_| live);
+        if let Some(channel) = channel {
+            self.ack_send(link, channel, len, digest)?;
+        }
+        Ok(())
+    }
+
     /// Drop the exact shell before issuing an inert final receipt. Never
     /// return a flag asking a later turn to close the then-current viewer.
     fn finish_terminal(&mut self, index: usize, link: &mut ServerLink) -> Result<()> {
@@ -384,7 +564,32 @@ impl Sessions {
         for i in (0..self.terminals.entries.len()).rev() {
             let shell = &mut self.terminals.entries[i];
             match shell.finished(now) {
-                Ok(false) => continue,
+                Ok(false) => {
+                    let completed = shell.driver.as_ref().is_some_and(|d| {
+                        matches!(
+                            d.kind,
+                            DriverKind::SendInput {
+                                submitted: true,
+                                ..
+                            }
+                        ) && shell.session.accepted() == 1
+                    });
+                    if completed {
+                        self.complete_send(i, link)?;
+                    } else if shell.driver.as_ref().is_some_and(|d| {
+                        matches!(
+                            d.kind,
+                            DriverKind::SendInput {
+                                submitted: false,
+                                ..
+                            }
+                        )
+                    }) && !shell.busy(now)
+                    {
+                        shell.retire();
+                    }
+                    continue;
+                }
                 Ok(true) => {}
                 Err(error) => eprintln!("session {}: {error}", shell.number),
             }
@@ -403,7 +608,8 @@ impl Sessions {
         // destination is accepted. Everything below is one listener turn.
         let Some(index) = self.terminals.entries.iter().position(|s| {
             s.driver.as_ref().is_some_and(|d| {
-                d.channel.scope == scope
+                matches!(d.kind, DriverKind::Interactive { .. })
+                    && d.channel.scope == scope
                     && d.channel.binding == binding
                     && permits(&s.instance, &approved, &d.channel.validity)
             })
@@ -414,6 +620,9 @@ impl Sessions {
         let Some(driver) = &mut shell.driver else {
             return Ok(());
         };
+        if !matches!(driver.kind, DriverKind::Interactive { .. }) {
+            return Ok(());
+        }
         driver.channel.confirmed = true;
         shell.session.contact(shell.started.elapsed());
         match msg {
@@ -438,12 +647,20 @@ impl Sessions {
                 shell.acknowledge(link)?;
             }
             Msg::Pull(_, req) => {
+                let DriverKind::Interactive {
+                    screens,
+                    acked_signals,
+                    next_signals,
+                } = &mut driver.kind
+                else {
+                    return Ok(());
+                };
                 // Re-check before every disclosure, including each fragment.
                 let instance = &shell.instance;
                 let channel = &driver.channel;
                 let tenure = &driver.tenure;
                 let live = || permits(instance, tenure, &channel.validity);
-                let current = match driver.screens.reply(
+                let current = match screens.reply(
                     req,
                     || shell.terminal.snapshot(),
                     |part| {
@@ -469,20 +686,19 @@ impl Sessions {
                 }
                 let sigs = shell.terminal.signals();
                 let now = Instant::now();
-                if sigs.rev > driver.acked_signals
-                    && now >= driver.next_signals
-                    && sigs.valid()
-                    && live()
-                {
+                if sigs.rev > *acked_signals && now >= *next_signals && sigs.valid() && live() {
                     channel
                         .binding
                         .send(link, Msg::Signals(channel.scope, sigs.clone()))?;
-                    driver.next_signals = now + Duration::from_millis(180);
+                    *next_signals = now + Duration::from_millis(180);
                 }
             }
             Msg::SignalsAck(_, rev) => {
-                if rev > driver.acked_signals && rev <= shell.terminal.signals().rev {
-                    driver.acked_signals = rev;
+                let DriverKind::Interactive { acked_signals, .. } = &mut driver.kind else {
+                    return Ok(());
+                };
+                if rev > *acked_signals && rev <= shell.terminal.signals().rev {
+                    *acked_signals = rev;
                 }
             }
             Msg::Detach(_) => {

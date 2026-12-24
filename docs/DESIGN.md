@@ -43,6 +43,19 @@ operation, certificate validity interval, local lease, and connection
 budget still apply. The V0.1 login and handover rules below describe
 ordinary endpoints.
 
+## Serialized automation input
+
+Ordinary `sgd` listeners support ephemeral single-payload PTY input
+(`sg send -S SELECTOR HOST [TEXT]`) under the `SGI` envelope. A signed
+`SendSpec` pins the target shell selector, exact byte length (`1..=960`),
+and BLAKE2s-256 digest. `SendGrant`, `AdmittedSend`, and the sealed
+`dispatch::SendRecord` permit only `Msg::Send(SendMsg::Bytes)` — never
+close, resize, screen pull, or extra writes. Payloads flow through the
+same ordered `Session` input queue as interactive typing and preserve
+their pending suffix across verified WireGuard handovers. Retrying an
+already-acknowledged payload returns `SendMsg::Ack` from a bounded
+`SendAckReceipt` without writing to the PTY a second time.
+
 ## Security goal and deployment
 
 **Controlling the network and possessing the paired device credential

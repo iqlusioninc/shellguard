@@ -9,6 +9,7 @@ use shellguard_protocol::{
     Id, SessionRequest,
     auth::{Authority, Owner},
     jobs::{JobRef, Request},
+    send::SendSpec,
 };
 use shellguard_server::{jobs::StatusReceipt, login::Proof};
 use std::time::SystemTime;
@@ -97,10 +98,33 @@ impl ObserverGrant {
     }
 }
 
+/// One signed request to deliver an exact serialized payload to a PTY.
+/// Only this module can construct the request or its single-use grant.
+pub(crate) struct SendRequest {
+    pub owner: Owner,
+    pub binding: ReplyPath,
+    pub spec: SendSpec,
+    pub validity: Validity,
+}
+
+pub(crate) struct SendGrant(SendRequest);
+
+impl SendGrant {
+    pub(crate) fn into_request(self) -> SendRequest {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(request: SendRequest) -> Self {
+        Self(request)
+    }
+}
+
 pub(super) enum Access {
     Owner(OwnerGrant),
     Status(StatusQuery),
     Observe(ObserverGrant),
+    Send(SendGrant),
 }
 
 /// Keep owner-only data out of the reader variant, even in transit.
@@ -108,6 +132,7 @@ enum Intent {
     Owner(SessionRequest, (u16, u16)),
     Status(JobRef),
     Observe(JobRef, [Option<u64>; 2]),
+    SendInput(SendSpec),
 }
 
 pub(super) struct Verified {
@@ -142,6 +167,12 @@ impl Verified {
                     .verify_observe(&hash, nonce, user, bytes, job, offsets)
                     .ok()?,
                 Intent::Observe(job, offsets),
+            ),
+            SessionRequest::SendInput(spec) => (
+                authority
+                    .verify_with_validity(&hash, nonce, user, bytes, proof.request)
+                    .ok()?,
+                Intent::SendInput(spec),
             ),
             SessionRequest::New(_)
             | SessionRequest::Resume(_)
@@ -201,6 +232,12 @@ impl Verified {
                 validity,
                 binding,
             })),
+            Intent::SendInput(spec) => Access::Send(SendGrant(SendRequest {
+                owner: self.subject,
+                binding,
+                spec,
+                validity,
+            })),
             Intent::Owner(request, size) => Access::Owner(OwnerGrant(OwnerRequest {
                 owner: self.subject,
                 binding,
@@ -250,10 +287,13 @@ mod tests {
                 let reader = open(Intent::Status(job));
                 let offsets = [Some(4), None];
                 let observer = open(Intent::Observe(job, offsets));
+                let spec = SendSpec::new("build".parse().unwrap(), b"hi\n").unwrap();
+                let send = open(Intent::SendInput(spec));
                 let allowed = live && attempt == [5; 16] && binding == a;
                 assert_eq!(owner.is_some(), allowed);
                 assert_eq!(reader.is_some(), allowed);
                 assert_eq!(observer.is_some(), allowed);
+                assert_eq!(send.is_some(), allowed);
                 if allowed {
                     assert!(matches!(owner, Some((Access::Owner(g), v))
                         if g.0.owner == subject && g.0.request == SessionRequest::List && v.0 == (10..20)));
@@ -264,6 +304,9 @@ mod tests {
                     );
                     assert!(matches!(reader, Some((Access::Status(q), v))
                         if q.reader == subject && q.job == job && v.0 == (10..20)));
+                    assert!(matches!(send, Some((Access::Send(SendGrant(q)), v))
+                        if q.owner == subject && q.spec == spec
+                        && q.binding == binding && q.validity.0 == (10..20) && v.0 == (10..20)));
                 }
             }
         }

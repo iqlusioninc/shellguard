@@ -3,7 +3,8 @@
 
 use crate::{
     handshake::{
-        Admission, LoginDelivery, ObserverGrant, ObserverRequest, OwnerGrant, OwnerRequest, StatusAnswer, StatusQuery, Validity,
+        Admission, LoginDelivery, ObserverGrant, ObserverRequest, OwnerGrant, OwnerRequest,
+        SendGrant, SendRequest, StatusAnswer, StatusQuery, Validity,
     },
     reply::{ReplyPath, ServerLink},
     server::Sessions,
@@ -114,4 +115,19 @@ fn reuse_slot(s: &mut Sessions, first: ObserverGrant, second: ObserverGrant) {
     let slot = s.observer_slot().unwrap();
     let _ = first.join(slot);
     let _ = second.join(slot); //~ E0382
+}
+
+#[rustfmt::skip]
+fn forge_send(request: SendRequest) {
+    let _ = SendGrant(request); //~ E0423
+    let _ = SendGrant::fixture(request); //~ E0599
+}
+
+fn misuse_send(s: &mut Sessions, grant: SendGrant, owner: OwnerGrant) {
+    let _ = grant.clone(); //~ E0599
+    let _ = &grant.0; //~ E0616
+    let _ = s.login(grant); //~ E0308
+    let _ = s.login_send(owner); //~ E0308
+    let _ = s.login_send(grant);
+    let _ = s.login_send(grant); //~ E0382
 }
