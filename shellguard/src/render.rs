@@ -8,7 +8,8 @@
 //!
 //! The [viewer](shellguard_protocol::display::Viewer) reconstructs that
 //! image from chunks, sometimes using parts of the previous frame. Only
-//! then can [`screen`](crate::render::screen) check UTF-8 and the [repaint grammar][grammar].
+//! then can [the repaint validator](crate::render::screen) check UTF-8
+//! and the [repaint grammar][grammar].
 //! A chunk can end in the middle of either a character or a cursor command.
 //! Build the entire repaint in memory before writing so an invalid suffix
 //! cannot leave the terminal partway through a command.

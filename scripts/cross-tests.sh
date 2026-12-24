@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Cross-build every test with its binaries. Collect them into a directory
-# that runs on the target without Cargo or a source checkout.
+# Build every test with its binaries, for this host or another target.
+# Collect them into a directory that runs without Cargo or a source checkout.
 #   scripts/cross-tests.sh aarch64-apple-darwin OUT
 #   scripts/cross-tests.sh x86_64-pc-windows-gnu OUT
 set -euo pipefail
@@ -9,23 +9,32 @@ target=$1 out=$2
 [[ ! -e $out ]] || { echo "$out already exists" >&2; exit 1; }
 mkdir -p "$out"
 export CARGO_PROFILE_DEV_DEBUG=0
-build=(cargo zigbuild --locked --workspace --all-features --target "$target")
+build=(cargo zigbuild)
+if [[ $(rustc -vV | sed -n 's/^host: //p') == "$target" ]]; then
+    build=(cargo build)
+fi
+build+=(--locked --workspace --all-features --target "$target")
+# On Windows, Cargo prints backslashes and jq ends lines with CRLF.
+artifacts() {
+    jq -r 'select(.reason == "compiler-artifact" and .executable != null)
+        | (.manifest_path, .executable) |= gsub("\\\\"; "/")
+        | '"$1" "$out/build.json" | tr -d '\r'
+}
 programs=(sg sgd) exe=
 if [[ $target == *windows* ]]; then
     exe=.exe
 fi
 "${build[@]}" --bins
 "${build[@]}" --tests --message-format=json > "$out/build.json"
-jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null)
-    | [(.manifest_path | split("/")[-2]), .target.name, .executable] | @tsv' "$out/build.json" |
+artifacts 'select(.profile.test)
+    | [(.manifest_path | split("/")[-2]), .target.name, .executable] | @tsv' |
 while IFS=$'\t' read -r package name path; do
     [[ ! -e $out/test-$package-$name$exe ]] || name+=-bin
     cp "$path" "$out/test-$package-$name$exe"
 done
 # A target with harness = false reports profile.test as well. Copy the two
 # ordinary programs separately, without the test configuration.
-dir=$(jq -r 'select(.reason == "compiler-artifact" and .target.name == "sg"
-    and .executable != null and (.profile.test | not)) | .executable' "$out/build.json" | head -1)
+dir=$(artifacts 'select(.target.name == "sg" and (.profile.test | not)) | .executable' | sed -n 1p)
 for program in "${programs[@]}"; do
     cp "$(dirname "$dir")/$program$exe" "$out/"
 done
