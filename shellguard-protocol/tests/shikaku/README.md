@@ -2,7 +2,7 @@
 
 ## OSC 7577 resume policy
 
-[resume.shikaku](resume.shikaku) answers one question. May an authenticated
+[resume.shk](resume.shk) answers one question. May an authenticated
 report on an opted-in PTY replace or clear its resume hint? Both operations
 share the previous timestamp and sequence, including after a clear. A set
 also needs an exact match in local policy. The window is half-open with
@@ -10,7 +10,7 @@ width 61 seconds, so age 60 passes and age 61 fails.
 
 The [parser comparison](../shikaku.rs) feeds signed reports to the real
 streaming parser. It computes expected history from the generated inputs
-and the [compiled program](resume.shk) alone. It compares the revision,
+and the [compiled program](resume.shkc) alone. It compares the revision,
 profile and change indication after every report, including retransmissions
 and reports following a clear. Run it from the workspace root.
 
@@ -34,10 +34,10 @@ absolute path of this directory, run the following commands.
 
 ```sh
 lake build
-lake env lean --run Main.lean compile "$fixture/resume.shikaku" ../resume.shk
-lake env lean --run Main.lean inspect ../resume.shk
-cmp ../resume.shk "$fixture/resume.shk"
-(cd "$fixture" && sha256sum resume.shikaku resume.shk)
+lake env lean --run Main.lean compile "$fixture/resume.shk" .lake/resume.shkc
+lake env lean --run Main.lean inspect .lake/resume.shkc
+cmp .lake/resume.shkc "$fixture/resume.shkc"
+(cd "$fixture" && sha256sum resume.shk resume.shkc)
 ```
 
 The program has 44 bytes and 20 instructions. Review the slot mapping,
@@ -51,7 +51,7 @@ and the [Kani comparison](../../../docs/KANI.md#checking-osc-7577-with-shikaku).
 Both should find a disagreement at age 60. A checksum failure alone
 cannot establish that either comparison detects the change.
 
-[source]: https://github.com/shikaku-lang/shikaku/tree/d0ff4f376c352276aa1caa31b7198a6e54f8210221b7cf6471360d10c08bb13e
+[source]: https://github.com/shikaku-lang/shikaku/tree/ff5c320837fed07a589591936617348af298fd72b182903bdaecf4eb5f3d7a63
 
 ## Private network policies
 
@@ -113,8 +113,9 @@ The permission program has 46 bytes and 21 instructions.
 The effect program has 114 bytes and 55 instructions.
 As negative controls in a disposable checkout, change `flag:4` to
 `flag:5` in the permission policy, use `word:0` in place of `word:1`
-in the effect policy, replace `id:3` with `id:1` in the
-handover policy, change `lt` to `le` in the live policy, or shrink
-both `const:8` windows to `const:7` in the tuple policy.
+in the effect policy, or shrink both `const:8` windows to `const:7` in the
+tuple policy. In the handover policy, replace `matches(incoming, observed)`
+with `matches(outgoing, observed)`. In the live policy, change
+`lease.elapsed < lease.duration` to `lease.elapsed <= lease.duration`.
 Recompile the corresponding bytecode.
 Both the ordinary and Kani comparisons should reject each change.

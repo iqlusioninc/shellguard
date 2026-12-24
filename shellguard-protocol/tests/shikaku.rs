@@ -11,7 +11,7 @@ const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789a
 
 #[test]
 fn resume_sets_and_clears_follow_one_history() {
-    let policy = Program::validate(include_bytes!("shikaku/resume.shk")).unwrap();
+    let policy = Program::validate(include_bytes!("shikaku/resume.shkc")).unwrap();
     let ctx = ResumeContext {
         token: TOKEN,
         allow: &|id| id == "demo",

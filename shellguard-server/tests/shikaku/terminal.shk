@@ -1,7 +1,51 @@
-; May an already admitted driver still affect or observe this PTY?
-; Flags: occupied, Unix clock available.
-; Words: current instance, approved instance, current generation,
-;         approved generation, certificate start, now, certificate end.
-(and (and flag:0 flag:1)
-  (and (and (eq.word word:0 word:1) (eq.word word:2 word:3))
-       (and (le word:4 word:5) (lt word:5 word:6))))
+// May the admitted driver still affect or observe this terminal?
+struct InstanceId(u64);
+struct Generation(u64);
+struct UnixSeconds(u64);
+
+struct Terminal {
+    occupied: bool,
+    instance: InstanceId,
+    generation: Generation,
+}
+
+struct Driver {
+    instance: InstanceId,
+    generation: Generation,
+    valid_from: UnixSeconds,
+    valid_until: UnixSeconds,
+}
+
+struct Clock {
+    available: bool,
+    now: UnixSeconds,
+}
+
+predicate terminal(current: Terminal, approved: Driver, clock: Clock) {
+    require available(current, clock);
+    require matches(current, approved);
+    require approved.valid_from <= clock.now < approved.valid_until;
+}
+
+predicate available(current: Terminal, clock: Clock) {
+    require current.occupied;
+    require clock.available;
+}
+
+// A new terminal can reuse a name. A new driver can take over the same PTY.
+predicate matches(current: Terminal, approved: Driver) {
+    require current.instance == approved.instance;
+    require current.generation == approved.generation;
+}
+
+entry terminal {
+    current.occupied = flag:0;
+    clock.available = flag:1;
+    current.instance = word:0;
+    approved.instance = word:1;
+    current.generation = word:2;
+    approved.generation = word:3;
+    approved.valid_from = word:4;
+    clock.now = word:5;
+    approved.valid_until = word:6;
+}

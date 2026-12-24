@@ -1,7 +1,33 @@
-; An approved service still needs an observed WireGuard binding, no
-; revocation, time left on the original lease and both halves of the same
-; binding. IDs 0 and 1 are approved. IDs 2 and 3 are observed.
-; Flags are binding present and revoked. Words are elapsed and lease in ms.
-(and (and flag:0 (not flag:1))
-  (and (lt word:0 word:1)
-    (and (eq.id id:0 id:2) (eq.id id:1 id:3))))
+// May the service still deliver on the observed binding?
+struct Milliseconds(u64);
+struct Binding { first: id, second: id }
+
+struct Lease {
+    bound: bool,
+    revoked: bool,
+    elapsed: Milliseconds,
+    duration: Milliseconds,
+}
+
+predicate live(lease: Lease, approved: Binding, observed: Binding) {
+    require active(lease);
+    require lease.elapsed < lease.duration;
+    require approved.first == observed.first;
+    require approved.second == observed.second;
+}
+
+predicate active(lease: Lease) {
+    require lease.bound;
+    require !lease.revoked;
+}
+
+entry live {
+    lease.bound = flag:0;
+    lease.revoked = flag:1;
+    lease.elapsed = word:0;
+    lease.duration = word:1;
+    approved.first = id:0;
+    approved.second = id:1;
+    observed.first = id:2;
+    observed.second = id:3;
+}

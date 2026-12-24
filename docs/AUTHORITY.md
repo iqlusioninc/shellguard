@@ -414,7 +414,7 @@ see identical encoded replies, including after an intervening owner
 start. A fresh query then observes the new public state.
 
 The [status comparison](../shellguard-server/tests/shikaku.rs) runs an
-independent [Shikaku predicate](../shellguard-server/tests/shikaku/status.shikaku)
+independent [Shikaku predicate](../shellguard-server/tests/shikaku/status.shk)
 against the portable window and login cache. A lost reply can still say
 `Pending` after the reservation expires. A new query sees `Cancelled`.
 Revoking the reader prevents either disclosure. The test derives the

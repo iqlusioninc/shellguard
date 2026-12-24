@@ -115,14 +115,14 @@ cargo kani --lib --no-default-features -p shellguard-server -Z stubbing --harnes
 ```
 
 The question is whether ShellGuard can disclose a snapshot that the
-[policy](../shellguard-server/tests/shikaku/status.shikaku) forbids, or
+[policy](../shellguard-server/tests/shikaku/status.shk) forbids, or
 withhold one the policy permits. Prove the comparison in two parts.
 First check the Rust interpreter against a small predicate called
 `allowed` for every input. Then check the server against **that same
 function**. This lets Kani unroll the interpreter in just one harness.
 All four proofs must pass together.
 
-* **Interpreter.** Validate the checked-in [72 bytes](../shellguard-server/tests/shikaku/status.shk)
+* **Interpreter.** Validate the checked-in [72 bytes](../shellguard-server/tests/shikaku/status.shkc)
   and require evaluation to return `Ok(allowed(...))`. Both flags, all
   nine 64-bit words and all four 16-byte IDs are independently symbolic.
   There are no input assumptions. The unwind bound of 35 covers 34
@@ -179,7 +179,7 @@ in the server.
 ## Checking OSC 7577 with Shikaku
 
 The [resume harness](../shellguard-protocol/src/signals/resume/proofs.rs)
-compares the production transition with a [separate Shikaku policy](../shellguard-protocol/tests/shikaku/resume.shikaku).
+compares the production transition with a [separate Shikaku policy](../shellguard-protocol/tests/shikaku/resume.shk).
 Run it directly with the terminal feature.
 
 ```sh
@@ -202,7 +202,7 @@ describe the separate signed parser test and how to rebuild the program.
 
 The [two harnesses](../shellguard-server/src/session/authority/proofs.rs)
 exercise the [production check](../shellguard-server/src/session/authority.rs).
-The first compares it with the compiled [Shikaku policy](../shellguard-server/tests/shikaku/terminal.shk)
+The first compares it with the [terminal policy](../shellguard-server/tests/shikaku/terminal.shk)
 over every combination of two flags and seven 64-bit words, including
 unreachable tables. The approval and current identities are independent
 inputs. The VM gets 19 instructions and the harness unwinds 20 times.

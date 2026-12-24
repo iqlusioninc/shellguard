@@ -1,9 +1,8 @@
 //! Compare status and observer disclosures with a policy that sees only generated
 //! events. Synthetic proof bytes stand for a successful verifier result.
 //!
-//! Fixture: shikaku-lang/shikaku at d0ff4f376c352276aa1caa31b7198a6e54f8210221b7cf6471360d10c08bb13e.
-//! From its lean directory: lake env lean --run Main.lean compile ../examples/status.shikaku status.shk
-//! Compare with lean/Shikaku/Status.lean (program, cost, decision_iff).
+//! See shikaku/README.md for the compiler revision, reproduction steps,
+//! and the independent Lean theorem for the checked-in status program.
 
 use shellguard_protocol::{
     Id, LoginReply, MAX_PAYLOAD, Msg, SessionRequest,
@@ -22,7 +21,7 @@ use std::{sync::LazyLock, time::Duration};
 mod observer;
 
 static STATUS: LazyLock<Program<'static>> =
-    LazyLock::new(|| Program::validate(include_bytes!("shikaku/status.shk")).unwrap());
+    LazyLock::new(|| Program::validate(include_bytes!("shikaku/status.shkc")).unwrap());
 
 const OWNER: u64 = 1;
 const READER: u64 = 2;
@@ -73,7 +72,7 @@ fn grant_allowed(
     lifetime: u64,
     t: Sample,
 ) -> bool {
-    // Follow the entry table in status.shikaku. An error is a broken
+    // Follow the entry table in status.shk. An error is a broken
     // fixture, never a denial that could make the comparison pass.
     let facts = Facts {
         flags: &[t.bound, t.revoked],

@@ -5,7 +5,7 @@ use crate::jobs::{Decision as Claim, Plan, Window};
 use ::shikaku::{Facts, Program};
 use shellguard_protocol::jobs::{OperationId, Summary};
 
-// ShellGuard.allowed, in the entry order of status.shikaku. Natural
+// ShellGuard.allowed, in the entry order of status.shk. Natural
 // addition needs 65 bits here. Neither implementation computes this sum.
 fn allowed(flags: [bool; 2], words: [u64; 9], ids: [Id; 4]) -> bool {
     let [bound, revoked] = flags;
@@ -32,7 +32,7 @@ fn fixed_status_matches_relation() {
     let words = kani::any();
     let ids = kani::any();
     let expected = allowed(flags, words, ids);
-    let bytes: &[u8; 72] = include_bytes!("../../../tests/shikaku/status.shk");
+    let bytes: &[u8; 72] = include_bytes!("../../../tests/shikaku/status.shkc");
     let program = Program::validate(bytes).unwrap();
     let facts = Facts {
         flags: &flags,
