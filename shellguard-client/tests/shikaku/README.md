@@ -29,9 +29,9 @@ cargo test --locked -p shellguard-client compare_collection_reports
 cargo kani --lib --no-default-features -p shellguard-client --harness success_matches_shikaku
 ```
 
-Use [Shikaku v0.1 source at ff5c320](https://github.com/shikaku-lang/shikaku/tree/ff5c320837fed07a589591936617348af298fd72b182903bdaecf4eb5f3d7a63)
-with Lean 4.37.1. Set `fixture` to the absolute path of this directory.
-In the compiler's `lean` directory run
+Use the [pinned Shikaku compiler](../../../shellguard-protocol/tests/shikaku/README.md#compiler)
+with support for word literals. Set `fixture` to the absolute path of this
+directory. In the compiler's `lean` directory run
 
 ```sh
 lake build

@@ -3,6 +3,8 @@ name: shellguard-protocol
 on:
   pull_request:
     paths:
+      - '**/*.shk'
+      - '**/*.shkc'
       - 'shellguard-protocol/**'
       - 'shellguard-client/**'
       - 'shellguard-server/**'
@@ -13,6 +15,8 @@ on:
   push:
     branches: [main]
     paths:
+      - '**/*.shk'
+      - '**/*.shkc'
       - 'shellguard-protocol/**'
       - 'shellguard-client/**'
       - 'shellguard-server/**'
@@ -41,12 +45,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Require named Shikaku syntax across the repository
+        shell: bash
+        run: |
+          # Skip blank lines and named comments. Check the first declaration
+          # even for a new policy outside the fixture directories below.
+          git ls-files -z -- '*.shk' | while IFS= read -r -d '' policy; do
+            first=$(grep -m1 -Ev '^[[:space:]]*(//.*)?$' -- "$policy" || true)
+            if ! [[ $first =~ ^[[:space:]]*(struct|enum|predicate|entry)([[:space:]]|//|$) ]]; then
+              printf 'Expected a named Shikaku policy in %q\n' "$policy" >&2
+              exit 1
+            fi
+          done
       # Review the corresponding tests/shikaku/README.md before changing pins.
       - name: Check the workflow success policy and bytecode
         working-directory: shellguard-client/tests/shikaku
         run: |
           sha256sum --check <<'EOF'
-          927dbe62551df9fe7484e039367c593737317035dff816c9946667a5df5306d8  success.shk
+          4c8a076cb63501f00d6f281917598e925cc04e1f3077fc261d0ba9c07d506181  success.shk
           c65b846d8de71471ebecc1074d3ed5b27736c595a2cc1612689c0640d1cc2cf6  success.shkc
           EOF
       - name: Check the OSC 7577 and network Shikaku policies and bytecode
@@ -55,15 +71,15 @@ jobs:
           sha256sum --check <<'EOF'
           8f7bdf80bcc07e84c6fa4ec8e7d83873f2d97435b8afa919e3846f6bfd88a414  confirmed.shk
           3745008ca17cc8cf8d861ed2a648739c032cdf797838211588e5fb2b7535686f  confirmed.shkc
-          1d6b8ae9b2f51cc7aa01fe88a1d6ab4baf11512937c4a04564b805545821b145  effect.shk
+          fb0b64a1c104bb139b8f1c0523f1818a8952a67f15e95bbf646d41b9786348cc  effect.shk
           a4316bbbb65421bb13f20fd1cd0f308c2997de220db190d29bbb849f2d726243  effect.shkc
           62f66ca687f9ff97b75abadaf32c7930a563cecb70087d36e4a89b59a2210dc0  live.shk
           b97b4ae4c9cf1a5966e7416cc52a5d6c609f9393adac8438204c15fe9df83981  live.shkc
-          73cef17483354c1ed3e123ad9f99d04534386b77d4cabdd88c287b1ff2f749bc  network.shk
+          d9ed529be9f7d29154e442a23d55052a6c7ad7d270f9d8b00c0bd218dc892f02  network.shk
           2aba0881b9b9d7aad3fd135b3280caff69423c01487283693f97d5e56104fa9a  network.shkc
-          179bbdf3c7c7e31e2891d9e6de4bdabdeb51242013124151646d9e016d64e0ce  permissions.shk
+          4b701287e6c301d1e332daf872e2f893de815911fa20c2355e002ef58ad2fa05  permissions.shk
           2ff1d630ddd3c65d9cf029696d8b22929070ee633dce31dc9467bd3ecdfe2609  permissions.shkc
-          5f9f86136923cc319e8c87205e9807c4538db03343ace93f03e9591abf1037a6  resume.shk
+          66081bcb143baa6d84900a494d256f3a69f863159ca73cd7709d78c8cb95c461  resume.shk
           97c73ca346a978b3b61156d27fa4d20c1812da2364a60a5d009c8ea02aaa7167  resume.shkc
           EOF
       - name: Check the status and terminal Shikaku policies and bytecode

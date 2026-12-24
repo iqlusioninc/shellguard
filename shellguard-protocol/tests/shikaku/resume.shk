@@ -1,9 +1,35 @@
-; One authenticated, well-formed OSC 7577 report on an opted-in PTY.
-; flag:0 = clear, flag:1 = exact profile ID enrolled
-; word:0 = report time, word:1 = current Unix second, word:2 = previous time
-; word:3 = previous sequence, word:4 = report sequence
-; Both actions share one history. Age 60 is still fresh.
-(and (or flag:0 flag:1)
-  (and (lt const:0 word:0)
-    (and (within word:0 const:61 word:1)
-      (and (le word:2 word:0) (lt word:3 word:4)))))
+// May an authenticated OSC 7577 report on an opted-in PTY replace
+// or clear its hint? Both actions share the same history.
+struct UnixSeconds(u64);
+struct Sequence(u64);
+
+struct Report {
+    clear: bool,
+    enrolled: bool,
+    time: UnixSeconds,
+    sequence: Sequence,
+}
+
+struct Clock { now: UnixSeconds }
+struct Previous { time: UnixSeconds, sequence: Sequence }
+
+predicate fresh(report: Report, clock: Clock, previous: Previous) {
+    // A clear needs no profile. A set needs an exact enrolled profile.
+    require report.clear || report.enrolled;
+    require 0 < report.time;
+
+    // The upper end is exclusive, so a report aged 60 seconds still fits.
+    require within(report.time, 61, clock.now);
+    require previous.time <= report.time;
+    require previous.sequence < report.sequence;
+}
+
+entry fresh {
+    report.clear = flag:0;
+    report.enrolled = flag:1;
+    report.time = word:0;
+    clock.now = word:1;
+    previous.time = word:2;
+    previous.sequence = word:3;
+    report.sequence = word:4;
+}

@@ -1,5 +1,16 @@
 # Protocol policy fixtures
 
+## Compiler
+
+Use Lean 4.37.1 and [Shikaku][source] with the change adding named
+disjunctions and decimal word literals. The Git tree ID below pins the
+complete `lean/` directory independently of changes to upstream docs.
+From a clean Shikaku checkout with that change applied and staged, or
+after it lands, verify the compiler sources before building.
+
+    test "$(git write-tree --prefix=lean/)" = a8901350d7cb14fde776faeca6fa7c290e08a6606d751f8cf04afc8b3d78ffbc &&
+        git diff --exit-code -- lean/
+
 ## OSC 7577 resume policy
 
 [resume.shk](resume.shk) answers one question: may an authenticated
@@ -29,10 +40,8 @@ the token. The policy grants no authority to launch a program.
 
 ### Reproduce the fixture
 
-Use the same [Shikaku revision][source] as the
-[status checks](../../../shellguard-server/tests/shikaku/README.md).
-From the pinned checkout's `lean` directory, with `fixture` set to the
-absolute path of this directory, run the following commands.
+From the [compiler's](#compiler) `lean` directory, with `fixture` set to
+the absolute path of this directory, run the following commands.
 
 ```sh
 lake build
@@ -47,13 +56,13 @@ instruction count, proof bounds and [CI hashes](../../../.github/workflows/shell
 together on changes. Lean compiles this source. The upstream status
 theorem covers a different predicate.
 
-For a negative control, use a disposable copy. Change `const:61` to
-`const:60`, compile over that copy's bytecode and run the parser comparison
+For a negative control, use a disposable copy. Change the width in `within`
+from `61` to `60`, rebuild the bytecode, and run the parser comparison
 and the [Kani comparison](../../../docs/KANI.md#checking-osc-7577-with-shikaku).
 Both should find a disagreement at age 60. A checksum failure alone
 cannot establish that either comparison detects the change.
 
-[source]: https://github.com/shikaku-lang/shikaku/tree/ff5c320837fed07a589591936617348af298fd72b182903bdaecf4eb5f3d7a63
+[source]: https://github.com/shikaku-lang/shikaku/tree/6f779986f9277729abeec0cc6634307360f865a5b7324653b15709848c7782fc
 
 ## Private network policies
 
@@ -93,9 +102,8 @@ binding byte and claim every 16-bit source port twice.
 cargo test --locked --lib -p shellguard-protocol --features network network::proofs
 ```
 
-Use the [Shikaku v0.1 compiler](https://github.com/shikaku-lang/shikaku/tree/ff5c320837fed07a589591936617348af298fd72b182903bdaecf4eb5f3d7a63)
-with Lean 4.37.1. From its `lean` directory with `fixture` set to this
-directory's absolute path, rebuild and compare all five programs.
+From the [compiler's](#compiler) `lean` directory with `fixture` set to
+this directory's absolute path, rebuild and compare all five programs.
 
 ```sh
 lake build
@@ -113,10 +121,10 @@ and slot assignments when changing a policy. The handover program has
 instructions. The tuple program has 94 bytes and 45 instructions.
 The permission program has 46 bytes and 21 instructions.
 The effect program has 114 bytes and 55 instructions.
-As negative controls in a disposable checkout, change `flag:4` to
-`flag:5` in the permission policy, use `word:0` in place of `word:1`
-in the effect policy, or shrink both `const:8` windows to `const:7` in the
-tuple policy. In the handover policy, replace `matches(incoming, observed)`
+As negative controls in a disposable checkout, replace `require cert.upload;`
+with `require cert.download;` in the permission policy, compare `op.listener`
+instead of `op.backend` in `backend_matches`, or shrink both port windows
+from `8` to `7`. In the handover policy, replace `matches(incoming, observed)`
 with `matches(outgoing, observed)`. In the live policy, change
 `lease.elapsed < lease.duration` to `lease.elapsed <= lease.duration`.
 Recompile the corresponding bytecode.
