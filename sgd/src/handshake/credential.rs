@@ -6,7 +6,7 @@
 
 use super::{Admission, OwnerRequest, ReplyPath, Validity};
 use shellguard_protocol::{
-    Id, SessionRequest,
+    Id, Selector, SessionRequest,
     auth::{Authority, Owner},
     jobs::{JobRef, Request},
 };
@@ -97,10 +97,33 @@ impl ObserverGrant {
     }
 }
 
+/// One signed request to attach a shared read-only PTY viewer.
+/// Only this module can construct the request or its single-use grant.
+pub(crate) struct ViewerRequest {
+    pub owner: Owner,
+    pub binding: ReplyPath,
+    pub selector: Option<Selector>,
+    pub validity: Validity,
+}
+
+pub(crate) struct ViewerGrant(ViewerRequest);
+
+impl ViewerGrant {
+    pub(crate) fn into_request(self) -> ViewerRequest {
+        self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(request: ViewerRequest) -> Self {
+        Self(request)
+    }
+}
+
 pub(super) enum Access {
     Owner(OwnerGrant),
     Status(StatusQuery),
     Observe(ObserverGrant),
+    View(ViewerGrant),
 }
 
 /// Keep owner-only data out of the reader variant, even in transit.
@@ -108,6 +131,7 @@ enum Intent {
     Owner(SessionRequest, (u16, u16)),
     Status(JobRef),
     Observe(JobRef, [Option<u64>; 2]),
+    View(Option<Selector>),
 }
 
 pub(super) struct Verified {
@@ -142,6 +166,12 @@ impl Verified {
                     .verify_observe(&hash, nonce, user, bytes, job, offsets)
                     .ok()?,
                 Intent::Observe(job, offsets),
+            ),
+            SessionRequest::View(selector) => (
+                authority
+                    .verify_with_validity(&hash, nonce, user, bytes, proof.request)
+                    .ok()?,
+                Intent::View(selector),
             ),
             SessionRequest::New(_)
             | SessionRequest::Resume(_)
@@ -201,6 +231,12 @@ impl Verified {
                 validity,
                 binding,
             })),
+            Intent::View(selector) => Access::View(ViewerGrant(ViewerRequest {
+                owner: self.subject,
+                binding,
+                selector,
+                validity,
+            })),
             Intent::Owner(request, size) => Access::Owner(OwnerGrant(OwnerRequest {
                 owner: self.subject,
                 binding,
@@ -250,10 +286,13 @@ mod tests {
                 let reader = open(Intent::Status(job));
                 let offsets = [Some(4), None];
                 let observer = open(Intent::Observe(job, offsets));
+                let selector = Some("build".parse().unwrap());
+                let viewer = open(Intent::View(selector));
                 let allowed = live && attempt == [5; 16] && binding == a;
                 assert_eq!(owner.is_some(), allowed);
                 assert_eq!(reader.is_some(), allowed);
                 assert_eq!(observer.is_some(), allowed);
+                assert_eq!(viewer.is_some(), allowed);
                 if allowed {
                     assert!(matches!(owner, Some((Access::Owner(g), v))
                         if g.0.owner == subject && g.0.request == SessionRequest::List && v.0 == (10..20)));
@@ -264,6 +303,9 @@ mod tests {
                     );
                     assert!(matches!(reader, Some((Access::Status(q), v))
                         if q.reader == subject && q.job == job && v.0 == (10..20)));
+                    assert!(matches!(viewer, Some((Access::View(ViewerGrant(q)), v))
+                        if q.owner == subject && q.selector == selector
+                        && q.binding == binding && q.validity.0 == (10..20) && v.0 == (10..20)));
                 }
             }
         }

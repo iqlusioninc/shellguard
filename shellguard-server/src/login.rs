@@ -64,7 +64,7 @@ use crate::jobs::{ObserverReceipt, StatusReceipt};
 use alloc::vec::Vec;
 use core::{ops::Range, time::Duration};
 use shellguard_protocol::{
-    Hash, Id, LoginReply, MAX_PAYLOAD, Msg, SessionRequest,
+    Hash, Id, LoginReply, MAX_PAYLOAD, Msg, SessionRequest, is_viewer_slot,
     jobs::{JobRef, Reply, Request},
     proof::{Assembly, Progress},
     valid_size,
@@ -90,6 +90,8 @@ pub enum Admission {
     Welcome(Id, u8),
     /// Read-only output observer attachment identifier.
     ObserverWelcome(Id),
+    /// Shared read-only PTY viewer attachment identifier and slot (`132..=135`).
+    ViewerWelcome(Id, u8),
     /// Resolve against the live observer grant at delivery, including retries.
     Observer(ObserverReceipt),
     /// Resolve against the live reader grant at delivery, including retries.
@@ -162,6 +164,7 @@ enum Role {
     Owner,
     Status(JobRef),
     Observe(JobRef),
+    Viewer,
 }
 
 /// The exact completing packet, retained across deferred verification.
@@ -220,6 +223,8 @@ pub struct Login<B> {
     status: Option<Completion<B>>,
     observer_welcome: Option<Completion<B>>,
     observer_other: Option<Completion<B>>,
+    viewer_welcome: Option<Completion<B>>,
+    viewer_other: Option<Completion<B>>,
     next_check: Duration,
 }
 
@@ -233,6 +238,8 @@ impl<B> Default for Login<B> {
             status: None,
             observer_welcome: None,
             observer_other: None,
+            viewer_welcome: None,
+            viewer_other: None,
             next_check: Duration::ZERO,
         }
     }
@@ -258,6 +265,8 @@ impl<B: Copy + Eq> Login<B> {
             .chain(&self.status)
             .chain(&self.observer_welcome)
             .chain(&self.observer_other)
+            .chain(&self.viewer_welcome)
+            .chain(&self.viewer_other)
     }
 
     /// Retire state on timeout and after every change to the attachment,
@@ -269,7 +278,7 @@ impl<B: Copy + Eq> Login<B> {
     }
 
     /// Retire state checking each unconfirmed welcome against a predicate
-    /// so owner and observer welcomes expire independently.
+    /// so owner, observer, and viewer welcomes expire independently.
     pub fn expire_with(&mut self, now: Time, unconfirmed: impl Fn(Id) -> bool) {
         if self
             .pending
@@ -284,10 +293,18 @@ impl<B: Copy + Eq> Login<B> {
             &mut self.status,
             &mut self.observer_welcome,
             &mut self.observer_other,
+            &mut self.viewer_welcome,
+            &mut self.viewer_other,
         ] {
             if slot.as_ref().is_some_and(|c| {
                 !c.live(now)
-                    || matches!(c.reply, Admission::Welcome(id, _) | Admission::ObserverWelcome(id) if !unconfirmed(id))
+                    || matches!(
+                        c.reply,
+                        Admission::Welcome(id, _)
+                            | Admission::ObserverWelcome(id)
+                            | Admission::ViewerWelcome(id, _)
+                        if !unconfirmed(id)
+                    )
             }) {
                 *slot = None;
             }
@@ -394,6 +411,7 @@ impl<B: Copy + Eq> Login<B> {
                 role: match c.offer.request {
                     SessionRequest::Jobs(Request::Status(job)) => Role::Status(job),
                     SessionRequest::Jobs(Request::Observe(job, _)) => Role::Observe(job),
+                    SessionRequest::View(_) => Role::Viewer,
                     _ => Role::Owner,
                 },
             },
@@ -448,6 +466,17 @@ impl<B: Copy + Eq> Login<B> {
             | (_, Admission::ObserverWelcome(_))
             | (_, Admission::Observer(_))
             | (_, Admission::Reply(LoginReply::Jobs(Reply::ObserveGap(..)))) => denied,
+            (Role::Viewer, Admission::ViewerWelcome(_, slot)) if is_viewer_slot(slot) => reply,
+            (
+                Role::Viewer,
+                Admission::Reply(
+                    LoginReply::Sessions(_)
+                    | LoginReply::Denied
+                    | LoginReply::Full
+                    | LoginReply::Unavailable,
+                ),
+            ) => reply,
+            (Role::Viewer, _) | (_, Admission::ViewerWelcome(..)) => denied,
             (Role::Owner, _) => reply,
         };
 
@@ -458,7 +487,10 @@ impl<B: Copy + Eq> Login<B> {
             validity,
         };
         if !receipt.live(now) {
-            return if matches!(receipt.decision.role, Role::Status(_) | Role::Observe(_)) {
+            return if matches!(
+                receipt.decision.role,
+                Role::Status(_) | Role::Observe(_) | Role::Viewer
+            ) {
                 denied
             } else {
                 Admission::Reply(LoginReply::Unavailable)
@@ -473,6 +505,10 @@ impl<B: Copy + Eq> Login<B> {
                 self.observer_welcome = Some(receipt)
             }
             Role::Observe(_) => self.observer_other = Some(receipt),
+            Role::Viewer if matches!(reply, Admission::ViewerWelcome(..)) => {
+                self.viewer_welcome = Some(receipt)
+            }
+            Role::Viewer => self.viewer_other = Some(receipt),
             Role::Owner if matches!(reply, Admission::Welcome(..)) => self.welcome = Some(receipt),
             Role::Owner => self.other = Some(receipt),
         }
@@ -897,5 +933,50 @@ mod tests {
         assert!(cache.welcome.is_some());
         assert!(cache.observer_welcome.is_some());
         assert!(cache.observer_other.is_some());
+    }
+
+    #[test]
+    fn viewer_welcome_is_isolated_and_validates_slot() {
+        let mut cache = Login::default();
+        let denied = Admission::Reply(LoginReply::Denied);
+        let viewer_id = [9; 16];
+        let viewer_welcome = Admission::ViewerWelcome(viewer_id, 132);
+        let viewer_decision = |attempt| Decision {
+            role: Role::Viewer,
+            ..decision(attempt)
+        };
+
+        assert_eq!(
+            cache.record(NOW, decision(ATTEMPT), WELCOME, Some(10..20)),
+            WELCOME
+        );
+        assert_eq!(
+            cache.record(
+                NOW,
+                viewer_decision([7; 16]),
+                Admission::ViewerWelcome(viewer_id, 1),
+                Some(10..20)
+            ),
+            denied
+        );
+        assert_eq!(
+            cache.record(NOW, viewer_decision([8; 16]), WELCOME, Some(10..20)),
+            denied
+        );
+        assert_eq!(
+            cache.record(NOW, decision([6; 16]), viewer_welcome, Some(10..20)),
+            denied
+        );
+        assert_eq!(
+            cache.record(NOW, viewer_decision([10; 16]), viewer_welcome, Some(10..20)),
+            viewer_welcome
+        );
+        assert!(cache.welcome.is_some());
+        assert!(cache.viewer_welcome.is_some());
+        assert!(cache.viewer_other.is_some());
+
+        cache.expire_with(NOW, |id| id == ID);
+        assert!(cache.welcome.is_some());
+        assert!(cache.viewer_welcome.is_none());
     }
 }

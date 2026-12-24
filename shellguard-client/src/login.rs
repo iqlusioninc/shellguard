@@ -26,6 +26,7 @@ use core::time::Duration;
 use shellguard_protocol::{
     Delivery, Hash, Id, LoginReply, Msg, SessionRequest,
     handover::HandoverKey,
+    is_viewer_slot,
     jobs::{OBSERVE_SLOT, Reply, Request},
     proof, valid_size,
 };
@@ -166,6 +167,8 @@ impl Login {
                 "status query timed out"
             } else if matches!(self.request, SessionRequest::Jobs(Request::Observe(..))) {
                 "observer login timed out"
+            } else if matches!(self.request, SessionRequest::View(_)) {
+                "viewer login timed out"
             } else if matches!(self.request, SessionRequest::Jobs(_)) {
                 "job login timed out, use lookup or inspect to check the outcome"
             } else {
@@ -189,6 +192,8 @@ impl Login {
             "WireGuard changed during status query"
         } else if matches!(self.request, SessionRequest::Jobs(Request::Observe(..))) {
             "WireGuard changed during observer login"
+        } else if matches!(self.request, SessionRequest::View(_)) {
+            "WireGuard changed during viewer login"
         } else if matches!(self.request, SessionRequest::Jobs(_)) {
             "WireGuard changed during job login, use lookup or inspect to check the outcome"
         } else if self.command() {
@@ -259,6 +264,7 @@ impl Login {
                             | SessionRequest::Resume(_)
                             | SessionRequest::Exec(_)
                             | SessionRequest::Recover(..)
+                            | SessionRequest::View(_)
                             | SessionRequest::Jobs(
                                 Request::Attach(_) | Request::Recover(..) | Request::Observe(..)
                             )
@@ -269,10 +275,15 @@ impl Login {
                 // channel and that its slot matches the requested I/O.
                 ensure!(current() == Some(received), self.changed());
                 let is_observe = matches!(self.request, SessionRequest::Jobs(Request::Observe(..)));
+                let is_view = matches!(self.request, SessionRequest::View(_));
                 let valid_slot = if is_observe {
                     number == OBSERVE_SLOT
+                } else if is_view {
+                    is_viewer_slot(number)
                 } else {
-                    self.command() == (number == 0) && number != OBSERVE_SLOT
+                    self.command() == (number == 0)
+                        && number != OBSERVE_SLOT
+                        && !is_viewer_slot(number)
                 };
                 ensure!(valid_slot, "unexpected attachment type");
                 let key = HandoverKey::from_welcome(secret)?;
@@ -662,6 +673,67 @@ mod tests {
             })
         ));
         assert!(receive(START + LOGIN_TIMEOUT, A, A, welcome()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn view_accepts_only_reserved_viewer_slots() -> Result<()> {
+        for slot in 132..=135 {
+            let mut login = Login::new(ID, (0, 0), SessionRequest::View(None), START)?;
+            login.accept(
+                START,
+                A,
+                Msg::Challenge(ID, B),
+                || Some(A),
+                |_, _, _| Ok(vec![1]),
+            )?;
+            assert!(matches!(
+                login.accept(START, A, Msg::Welcome(ID, ID, slot, &A), || Some(A), |_, _, _| unreachable!())?,
+                Some(Admission::Attached { number, .. }) if number == slot
+            ));
+        }
+        for bad in [0, 1, 4, 131, 136, 255] {
+            let mut login = Login::new(ID, (0, 0), SessionRequest::View(None), START)?;
+            login.accept(
+                START,
+                A,
+                Msg::Challenge(ID, B),
+                || Some(A),
+                |_, _, _| Ok(vec![1]),
+            )?;
+            assert!(
+                login
+                    .accept(
+                        START,
+                        A,
+                        Msg::Welcome(ID, ID, bad, &A),
+                        || Some(A),
+                        |_, _, _| unreachable!()
+                    )
+                    .is_err()
+            );
+        }
+        for request in [SessionRequest::New(None), SessionRequest::Resume(None)] {
+            let mut login = Login::new(ID, (80, 24), request, START)?;
+            login.accept(
+                START,
+                A,
+                Msg::Challenge(ID, B),
+                || Some(A),
+                |_, _, _| Ok(vec![1]),
+            )?;
+            assert!(
+                login
+                    .accept(
+                        START,
+                        A,
+                        Msg::Welcome(ID, ID, 132, &A),
+                        || Some(A),
+                        |_, _, _| unreachable!()
+                    )
+                    .is_err()
+            );
+        }
         Ok(())
     }
 }

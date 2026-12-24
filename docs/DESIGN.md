@@ -43,6 +43,19 @@ operation, certificate validity interval, local lease, and connection
 budget still apply. The V0.1 login and handover rules below describe
 ordinary endpoints.
 
+## Shared read-only PTY viewers
+
+Ordinary `sgd` listeners support up to four concurrent read-only viewers
+(`sg -x --read-only [-S NAME|NUMBER] HOST`) under the `SGV` login envelope.
+Each viewer owns an independent `ViewerSlot` / `ViewerTenure` scoped to the
+exact PTY `Instance`, its own `Attachment`, `HandoverKey`, `Screens` cache,
+signal cursor, and 60-second quiet deadline. `ViewerRecord` is sealed inside
+the dispatcher and can carry only `Pull`, `SignalsAck`, and `Detach`, so a
+viewer cannot inject input, resize, or close the shell, or interfere with
+the primary driver's sequence numbers or welcome retry cache. Retiring or
+replacing a shell immediately revokes every viewer attached to it, even if
+a replacement shell reuses the same name, slot, and subject.
+
 ## Security goal and deployment
 
 **Controlling the network and possessing the paired device credential

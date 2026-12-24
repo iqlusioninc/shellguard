@@ -88,9 +88,20 @@ struct Login {
     /// Resume a detached shell. If several exist, list them and require -S.
     #[arg(short = 'r', long)]
     resume: bool,
-    /// Name a new shell, or select an existing name or number with -r.
+    /// Name a new shell, or select an existing name or number with -r or -x --read-only.
     #[arg(short = 'S', long, value_name = "NAME")]
     session: Option<Selector>,
+    /// Attach a shared view to an existing shell (requires --read-only).
+    #[arg(
+        short = 'x',
+        long = "shared",
+        requires = "read_only",
+        conflicts_with_all = ["resume", "recover", "argv"]
+    )]
+    shared: bool,
+    /// Restrict a shared attachment (-x) to read-only viewing.
+    #[arg(long, requires = "shared")]
+    read_only: bool,
     /// Run an exact argument vector with pipes, without a PTY or implicit shell.
     #[arg(num_args = 1.., value_name = "PROGRAM", conflicts_with_all = ["session", "resume", "recover"])]
     argv: Vec<OsString>,
@@ -141,6 +152,9 @@ impl Login {
     /// Select a shell by intent. Numbers identify slots assigned by the
     /// listener, so only an existing shell can be selected by number.
     fn request(&self) -> Result<SessionRequest> {
+        if self.shared {
+            return Ok(SessionRequest::View(self.session));
+        }
         match (self.resume, self.session) {
             (true, selector) => Ok(SessionRequest::Resume(selector)),
             (false, None) => Ok(SessionRequest::New(None)),
@@ -576,9 +590,28 @@ mod tests {
             request(&["sg", "-r", "-S", "1", "host"]).unwrap(),
             SessionRequest::Resume(Some("1".parse().unwrap()))
         );
+        assert_eq!(
+            request(&["sg", "-x", "--read-only", "host"]).unwrap(),
+            SessionRequest::View(None)
+        );
+        assert_eq!(
+            request(&["sg", "-x", "--read-only", "-S", "build", "host"]).unwrap(),
+            SessionRequest::View(Some(Selector::Name(name)))
+        );
+        assert_eq!(
+            request(&["sg", "-x", "--read-only", "-S", "1", "host"]).unwrap(),
+            SessionRequest::View(Some("1".parse().unwrap()))
+        );
         assert!(request(&["sg", "-S", "1", "host"]).is_err());
-        for flag in ["-x", "-n", "--new"] {
+        for flag in ["-x", "-n", "--new", "--read-only"] {
             assert!(Cli::try_parse_from(["sg", flag, "host"]).is_err());
+        }
+        for args in [
+            &["sg", "-x", "--read-only", "-r", "host"][..],
+            &["sg", "-x", "--read-only", "host", "--", "ls"],
+            &["sg", "-x", "--read-only", "--recover", "foo", "host"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
         }
         assert!(Cli::try_parse_from(["sg", "-r", "-S", "0", "host"]).is_err());
         assert!(Cli::try_parse_from(["sg", "-r"]).is_err());

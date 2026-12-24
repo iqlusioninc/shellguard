@@ -53,6 +53,24 @@ for each direction. This profile defines no new V0.1 messages or login
 permissions. Ordinary receivers continue to require the IPv6 envelope
 specified here.
 
+### Shared read-only PTY viewers (`SGV`)
+
+An ordinary non-jobs, non-privsep listener MAY accept a shared read-only
+viewer login request encoded under the distinct three-byte prefix `SGV`
+(`53 47 56`). `Hello` carries `(attempt, 0, 0, SessionRequest::View(selector))`
+where `View` is variant `6` of `SessionRequest`, and the login transcript
+uses signing marker `BE32(86)` (`'V'`). All subsequent login and viewer
+traffic (`Challenge`, `Proof*`, `Login`, `Welcome`, `Pull`, `Frame`,
+`Current`, `Signals*`, `Detach*`, `Closed`, `Unavailable`, `Move*`) uses
+ordinary `SG\x05`. A `Welcome` for a viewer uses reserved slot
+`132 + (shell_number - 1)` (`132..=135`), disjoint from commands (`0`),
+primary shell slots (`1..=4`), and observers (`255`). Up to four shared
+viewers may coexist per listener. A server MUST ignore `Input`, `Resize`,
+`Close`, and `Pipe` on a viewer scope and MUST NOT let a viewer displace
+the active driver, advance the driver's sequence numbers, or keep an idle
+shell alive. `parse()` and `parse_jobs()` reject `SGV`; `parse_view()`
+accepts `SG\x05` and `SGV` while rejecting `SGK`.
+
 The client initiates a [WireGuard](https://www.wireguard.com/protocol/)
 handshake over UDP, by default to port 51821. Each endpoint pins the
 other's static public key. The reference implementation configures no

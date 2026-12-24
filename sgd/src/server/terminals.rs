@@ -11,15 +11,17 @@ pub(super) use pty::ResumePrograms;
 use pty::Terminal;
 pub(crate) use pty::configure;
 use shellguard_protocol::{
-    MAX_SHELLS, SessionInfo, SessionList, SessionName,
+    MAX_SHARED_VIEWERS, MAX_SHELLS, SessionInfo, SessionList, SessionName, VIEWER_SLOT_BASE,
     display::Screens,
     jobs::{JobRef, Request, State},
 };
 use shellguard_server::session::{
     Decision, Session,
-    authority::{Instance, Instances, Tenure},
-    select,
+    authority::{Instance, Instances, Tenure, ViewerSlot, ViewerTenure, Viewers},
+    select, select_view,
 };
+
+const VIEWER_QUIET: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct Table {
@@ -30,6 +32,8 @@ pub(super) struct Table {
 
 struct Shell {
     instance: Instance,
+    viewers_auth: Viewers,
+    viewers: Vec<ReadOnlyViewer>,
     job: Option<JobRef>,
     number: u8,
     name: Option<SessionName>,
@@ -39,6 +43,27 @@ struct Shell {
     session: Session,
     driver: Option<Driver>,
     input_blocked: bool,
+}
+
+/// Independent read-only PTY viewer bound directly to one `Shell`.
+struct ReadOnlyViewer {
+    slot: ViewerSlot,
+    tenure: ViewerTenure,
+    channel: Attachment,
+    screens: Screens,
+    acked_signals: u64,
+    next_signals: Instant,
+    contact: Instant,
+}
+
+impl ReadOnlyViewer {
+    fn live(&self) -> bool {
+        permits_viewer(&self.slot, &self.tenure, &self.channel.validity)
+    }
+
+    fn permits(&self, approved: &ViewerTenure) -> bool {
+        permits_viewer(&self.slot, approved, &self.channel.validity)
+    }
 }
 
 /// One writer, screen base and handover key. A rekey keeps the tenure.
@@ -90,6 +115,89 @@ impl Table {
         })
     }
 
+    pub(super) fn viewer_count(&self) -> usize {
+        self.entries.iter().map(|s| s.viewers.len()).sum()
+    }
+
+    pub(super) fn viewer_stamp(&self, path: ReplyPath, scope: Scope) -> Option<ViewerTenure> {
+        self.entries.iter().find_map(|s| {
+            s.viewers.iter().find_map(|v| {
+                (v.channel.scope == scope && v.channel.binding == path && v.live())
+                    .then_some(v.tenure)
+            })
+        })
+    }
+
+    pub(super) fn viewer_welcome(&self, approved: ViewerTenure) -> Option<(&Attachment, u8)> {
+        self.entries.iter().find_map(|s| {
+            s.viewers.iter().find_map(|v| {
+                v.permits(&approved)
+                    .then_some((&v.channel, VIEWER_SLOT_BASE + (s.number - 1)))
+            })
+        })
+    }
+
+    pub(super) fn viewer_handover_states(&self) -> Vec<Active<'_>> {
+        self.entries
+            .iter()
+            .flat_map(|s| s.viewers.iter())
+            .filter(|v| v.live())
+            .map(|v| Active {
+                id: v.channel.scope.id,
+                binding: v.channel.binding,
+                epoch: v.channel.scope.epoch,
+                key: &v.channel.key,
+            })
+            .collect()
+    }
+
+    pub(super) fn has_viewer_id(&self, id: Id) -> bool {
+        self.entries
+            .iter()
+            .any(|s| s.viewers.iter().any(|v| v.channel.scope.id == id))
+    }
+
+    pub(super) fn unconfirmed_viewer(&self, id: Id) -> bool {
+        self.entries.iter().any(|s| {
+            s.viewers
+                .iter()
+                .any(|v| !v.channel.confirmed && v.channel.scope.id == id)
+        })
+    }
+
+    pub(super) fn handover_viewer(&mut self, proposed: Move) -> bool {
+        let Some(viewer) = self
+            .entries
+            .iter_mut()
+            .flat_map(|s| s.viewers.iter_mut())
+            .find(|v| v.channel.scope.id == proposed.id())
+        else {
+            return false;
+        };
+        if !viewer.live() || !viewer.channel.advance(proposed) {
+            return false;
+        }
+        let now = Instant::now();
+        viewer.screens = Screens::default();
+        viewer.acked_signals = 0;
+        viewer.next_signals = now;
+        viewer.contact = now;
+        true
+    }
+
+    pub(super) fn expire_viewers(&mut self, now: SystemTime, instant: Instant) {
+        for shell in &mut self.entries {
+            shell.viewers.retain_mut(|v| {
+                let live = v.channel.validity.contains(now)
+                    && instant.duration_since(v.contact) < VIEWER_QUIET;
+                if !live {
+                    v.slot.retire();
+                }
+                live
+            });
+        }
+    }
+
     pub(super) fn handover(&mut self, proposed: Move) -> bool {
         let Some(shell) = self.entries.iter_mut().find(|s| s.driver.is_some()) else {
             return false;
@@ -113,6 +221,10 @@ impl Table {
     pub(super) fn interests(&self, wait: &mut Interests, deadlines: &mut Deadlines) -> Result<()> {
         for shell in &self.entries {
             deadlines.include(shell.started.checked_add(shell.session.deadline()));
+            for viewer in &shell.viewers {
+                deadlines.add(viewer.contact + VIEWER_QUIET);
+                deadlines.certificate(&viewer.channel.validity);
+            }
             if !shell.session.ended() {
                 let write = shell.session.pending().is_some()
                     && shell
@@ -197,8 +309,11 @@ impl Shell {
         owner: Owner,
         terminal: Terminal,
     ) -> Self {
+        let viewers_auth = instance.viewers();
         Self {
             instance,
+            viewers_auth,
+            viewers: Vec::new(),
             job,
             number,
             name,
@@ -209,6 +324,18 @@ impl Shell {
             driver: None,
             input_blocked: false,
         }
+    }
+
+    fn retire_viewers(&mut self) -> Vec<Attachment> {
+        let mut live = Vec::new();
+        for mut viewer in self.viewers.drain(..) {
+            let ok = viewer.live();
+            viewer.slot.retire();
+            if ok {
+                live.push(viewer.channel);
+            }
+        }
+        live
     }
 
     fn busy(&self, now: Instant) -> bool {
@@ -261,7 +388,9 @@ impl Shell {
     fn finished(&mut self, now: Instant) -> Result<bool> {
         let elapsed = now.duration_since(self.started);
         if self.session.ended() || self.terminal.exited()? {
-            return Ok(self.session.poll_exit(elapsed, self.driver.is_some()));
+            return Ok(self
+                .session
+                .poll_exit(elapsed, self.driver.is_some() || !self.viewers.is_empty()));
         }
         self.flush()?;
         Ok(self
@@ -361,6 +490,160 @@ impl Sessions {
         Ok(Admission::Welcome(id, number))
     }
 
+    pub(super) fn admit_viewer(&mut self, permit: AdmittedViewer) -> Result<Admission> {
+        let ViewerRequest {
+            owner,
+            binding,
+            selector,
+            validity,
+        } = permit.into_request();
+        let now_wall = SystemTime::now();
+        let now = Instant::now();
+        self.terminals.expire_viewers(now_wall, now);
+        if self.terminals.viewer_count() >= MAX_SHARED_VIEWERS {
+            return Ok(Admission::Reply(LoginReply::Full));
+        }
+        let number = match select_view(self.terminals.list(now), selector) {
+            Ok(number) => number,
+            Err(reply) => return Ok(Admission::Reply(reply)),
+        };
+        let Some(shell) = self
+            .terminals
+            .entries
+            .iter_mut()
+            .find(|s| s.job.is_none() && s.number == number)
+        else {
+            return Ok(Admission::Reply(LoginReply::Unavailable));
+        };
+        if shell.owner != owner || shell.session.ended() {
+            return Ok(Admission::Reply(LoginReply::Unavailable));
+        }
+        let channel = Attachment::new(binding, validity)?;
+        if !channel.validity.live() {
+            return Ok(Admission::Reply(LoginReply::Denied));
+        }
+        let Some((slot, tenure)) = shell.viewers_auth.acquire() else {
+            return Ok(Admission::Reply(LoginReply::Unavailable));
+        };
+        let id = channel.scope.id;
+        shell.viewers.push(ReadOnlyViewer {
+            slot,
+            tenure,
+            channel,
+            screens: Screens::default(),
+            acked_signals: 0,
+            next_signals: now,
+            contact: now,
+        });
+        Ok(Admission::ViewerWelcome(
+            id,
+            VIEWER_SLOT_BASE + (number - 1),
+        ))
+    }
+
+    pub(super) fn receive_viewer(
+        &mut self,
+        link: &mut ServerLink,
+        record: dispatch::ViewerRecord,
+    ) -> Result<()> {
+        let (approved, binding, scope, action) = record.into_parts();
+        let Some((shell_index, viewer_index)) =
+            self.terminals
+                .entries
+                .iter()
+                .enumerate()
+                .find_map(|(si, s)| {
+                    let vi = s.viewers.iter().position(|v| {
+                        v.channel.scope == scope
+                            && v.channel.binding == binding
+                            && v.permits(&approved)
+                    })?;
+                    Some((si, vi))
+                })
+        else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        match action {
+            dispatch::ViewerAction::Pull(req) => {
+                let shell = &mut self.terminals.entries[shell_index];
+                let viewer = &mut shell.viewers[viewer_index];
+                viewer.channel.confirmed = true;
+                viewer.contact = now;
+                let slot = &viewer.slot;
+                let channel = &viewer.channel;
+                let tenure = &viewer.tenure;
+                let live = || permits_viewer(slot, tenure, &channel.validity);
+                let current = match viewer.screens.reply(
+                    req,
+                    || shell.terminal.snapshot(),
+                    |part| {
+                        if live() {
+                            channel
+                                .binding
+                                .send(link, Msg::Frame(channel.scope, part))?;
+                        }
+                        Ok(())
+                    },
+                ) {
+                    Ok(current) => current,
+                    Err(error) => {
+                        eprintln!("terminal snapshot: {error}");
+                        return self.finish_terminal(shell_index, link);
+                    }
+                };
+                if current && live() {
+                    if shell.session.ended() {
+                        let mut removed = shell.viewers.remove(viewer_index);
+                        removed.slot.retire();
+                        self.ack_viewer_close(link, removed.channel)?;
+                        return Ok(());
+                    }
+                    channel.binding.send(link, Msg::Current(channel.scope))?;
+                }
+                let sigs = shell.terminal.signals();
+                if sigs.rev > viewer.acked_signals
+                    && now >= viewer.next_signals
+                    && sigs.valid()
+                    && live()
+                {
+                    channel
+                        .binding
+                        .send(link, Msg::Signals(channel.scope, sigs.clone()))?;
+                    viewer.next_signals = now + Duration::from_millis(180);
+                }
+            }
+            dispatch::ViewerAction::SignalsAck(rev) => {
+                let shell = &mut self.terminals.entries[shell_index];
+                let viewer = &mut shell.viewers[viewer_index];
+                viewer.channel.confirmed = true;
+                viewer.contact = now;
+                if rev > viewer.acked_signals && rev <= shell.terminal.signals().rev {
+                    viewer.acked_signals = rev;
+                }
+            }
+            dispatch::ViewerAction::Detach => {
+                let mut removed = self.terminals.entries[shell_index]
+                    .viewers
+                    .remove(viewer_index);
+                let live = removed.live();
+                removed.slot.retire();
+                if live && removed.channel.validity.live() {
+                    let scope = removed.channel.scope;
+                    let binding = removed.channel.binding;
+                    self.record_viewer_detach(DetachReceipt {
+                        scope,
+                        binding,
+                        validity: removed.channel.validity,
+                        at: now,
+                    });
+                    binding.send(link, Msg::Detached(scope))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Drop the exact shell before issuing an inert final receipt. Never
     /// return a flag asking a later turn to close the then-current viewer.
     fn finish_terminal(&mut self, index: usize, link: &mut ServerLink) -> Result<()> {
@@ -371,10 +654,14 @@ impl Sessions {
             .as_ref()
             .is_some_and(|d| d.live(&shell.instance));
         let channel = shell.retire().filter(|_| live);
+        let viewers = shell.retire_viewers();
         drop(shell);
         self.retire_operation();
         if let Some(channel) = channel {
             self.ack_close(link, channel, accepted)?;
+        }
+        for viewer in viewers {
+            self.ack_viewer_close(link, viewer)?;
         }
         Ok(())
     }
@@ -525,4 +812,12 @@ fn permits(target: &Instance, tenure: &Tenure, validity: &Validity) -> bool {
         .ok()
         .map(|t| t.as_secs());
     target.permits(tenure, &validity.0, unix)
+}
+
+fn permits_viewer(slot: &ViewerSlot, tenure: &ViewerTenure, validity: &Validity) -> bool {
+    let unix = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .map(|t| t.as_secs());
+    slot.permits(tenure, &validity.0, unix)
 }

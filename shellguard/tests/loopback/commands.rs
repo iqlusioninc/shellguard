@@ -7,15 +7,15 @@ use std::process::Output;
 #[path = "jobs.rs"]
 mod jobs;
 
-struct Pair {
+pub(super) struct Pair {
     _root: tempfile::TempDir,
-    key: &'static str,
-    client: std::path::PathBuf,
-    server: std::path::PathBuf,
+    pub(super) key: &'static str,
+    pub(super) client: std::path::PathBuf,
+    pub(super) server: std::path::PathBuf,
 }
 
 impl Pair {
-    fn new() -> Result<Self> {
+    pub(super) fn new() -> Result<Self> {
         Self::with_identity(&Identity::MlDsa(Algorithm::MlDsa44))
     }
 
@@ -38,7 +38,7 @@ impl Pair {
         })
     }
 
-    fn start(&self) -> Result<(Process, String)> {
+    pub(super) fn start(&self) -> Result<(Process, String)> {
         self.start_with(Command::new(support::server()))
     }
 

@@ -20,7 +20,7 @@ use shellguard::{
     },
     tokio::{
         Cancellation, Decision, Link,
-        terminal::{End, Event, Host, Input},
+        terminal::{End, Event, Host, Input, ViewerHost, ViewerInput},
     },
 };
 use shellguard_protocol::{
@@ -268,6 +268,39 @@ impl Host for Console {
     }
 }
 
+struct ReadOnlyConsole {
+    input: input::Input,
+}
+
+impl ViewerHost for ReadOnlyConsole {
+    fn input(&mut self) -> Result<Option<ViewerInput>> {
+        let mut bytes = Zeroizing::new(vec![0; MAX_INPUT]);
+        for _ in 0..16 {
+            let Some(len) = self.input.read(&mut bytes)? else {
+                return Ok(None);
+            };
+            ensure!(len > 0, "terminal closed");
+            if len == 1 && bytes[0] == 0x1d {
+                return Ok(Some(ViewerInput::Detach));
+            }
+        }
+        Ok(None)
+    }
+
+    fn event(&mut self, event: Event) -> Result<()> {
+        if let Event::Screen(screen) = event {
+            let mut out = io::stdout().lock();
+            out.write_all(screen.as_bytes())?;
+            out.flush()?;
+        }
+        Ok(())
+    }
+
+    async fn ready(&mut self) -> Result<()> {
+        self.input.ready().await
+    }
+}
+
 /// List the user's shells or attach a local terminal to one shell.
 ///
 /// `sg sessions` also works from a pipeline. Entering the alternate
@@ -280,13 +313,20 @@ pub async fn login(
     request: SessionRequest,
 ) -> Result<()> {
     let interactive = request != SessionRequest::List;
+    let is_view = matches!(request, SessionRequest::View(_));
     let input = io::stdin();
-    let dimensions = if interactive {
+    let dimensions = if interactive && !is_view {
         ensure!(
             input.is_terminal() && io::stdout().is_terminal(),
             "sg requires an interactive terminal"
         );
         size()?
+    } else if is_view {
+        ensure!(
+            input.is_terminal() && io::stdout().is_terminal(),
+            "sg requires an interactive terminal"
+        );
+        (0, 0)
     } else {
         (0, 0)
     };
@@ -298,6 +338,46 @@ pub async fn login(
 
     let sign =
         move |binding: &_, nonce: &_, operation| identity.sign(binding, nonce, user, operation);
+    if let SessionRequest::View(target) = request {
+        let (Some(shutdown), Some(tty)) = (shutdown.as_ref(), tty) else {
+            bail!("missing terminal guard for viewer");
+        };
+        let viewer = match link.view(target, shutdown.stop.clone(), sign).await? {
+            Decision::Attached(viewer) => viewer,
+            Decision::Reply(reply) => match reply {
+                LoginReply::Sessions(sessions) => {
+                    print_sessions(sessions);
+                    bail!("multiple sessions, use -x --read-only -S NAME or -S NUMBER");
+                }
+                LoginReply::Full => bail!("shared viewer limit reached"),
+                LoginReply::Unavailable => {
+                    bail!("session unavailable, use sg sessions to list shells")
+                }
+                LoginReply::Denied => bail!("viewer refused"),
+                _ => bail!("unexpected viewer reply"),
+            },
+        };
+        shutdown.check()?;
+        let number = viewer.number();
+        eprintln!("sg: viewing session {number} (read-only, Ctrl-] to detach)");
+        tty.raw()?;
+        let alternate = AlternateScreen;
+        let mut out = io::stdout().lock();
+        out.write_all(b"\x1b[?1049h\x1b[2J\x1b[H")?;
+        out.flush()?;
+        drop(out);
+        let end = viewer
+            .run(&mut ReadOnlyConsole {
+                input: input::Input::default(),
+            })
+            .await?;
+        if end == End::Detached {
+            drop(alternate);
+            drop(tty);
+            eprintln!("sg: detached viewer from session {number}");
+        }
+        return Ok(());
+    }
     let result = match &shutdown {
         Some(guard) => {
             link.terminal(request, dimensions, guard.stop.clone(), sign)

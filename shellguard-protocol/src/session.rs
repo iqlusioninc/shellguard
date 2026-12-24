@@ -6,7 +6,26 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// All four entries, even with maximum-length names, fit in one packet.
 pub const MAX_SHELLS: usize = 4;
+/// First welcome slot reserved for shared read-only PTY viewers (`132..=135`).
+/// Disjoint from commands (`0`), primary shell slots (`1..=4`), and observers (`255`).
+pub const VIEWER_SLOT_BASE: u8 = 132;
+/// Maximum concurrent shared read-only PTY viewers on one listener.
+pub const MAX_SHARED_VIEWERS: usize = 4;
 const NAME_BYTES: usize = 32;
+
+/// Return whether `slot` is a reserved shared read-only viewer slot (`132..=135`).
+pub const fn is_viewer_slot(slot: u8) -> bool {
+    slot >= VIEWER_SLOT_BASE && (slot - VIEWER_SLOT_BASE) < MAX_SHARED_VIEWERS as u8
+}
+
+/// Convert a shared read-only viewer welcome slot back to its 1-based shell slot.
+pub const fn viewer_shell_number(slot: u8) -> Option<u8> {
+    if is_viewer_slot(slot) {
+        Some(slot - VIEWER_SLOT_BASE + 1)
+    } else {
+        None
+    }
+}
 
 /// A case-sensitive label for a shell or command, such as `build-2`.
 ///
@@ -134,6 +153,8 @@ pub enum SessionRequest {
     Recover(SessionName, [Option<u64>; 2]),
     /// Use the separate [experimental jobs protocol](crate::jobs).
     Jobs(crate::jobs::Request),
+    /// Attach a shared read-only viewer to an existing shell under `SGV`.
+    View(Option<Selector>),
 }
 
 /// A shell as observed when the server made its listing decision. A later
