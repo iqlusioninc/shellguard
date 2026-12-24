@@ -989,6 +989,34 @@ mod tests {
     }
 
     #[test]
+    fn malformed_open_url_leaves_both_ptys_usable() -> Result<()> {
+        // The daemon drains every PTY even with URL delivery disabled and
+        // no viewer attached. A panic here would retire the emulator.
+        let mut term = test_terminal("/bin/sh", &[])?;
+        let mut sibling = test_terminal("/bin/sh", &[])?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (pty, script) in [
+            (
+                &mut term,
+                "printf '\\033]7578;open;https:/é\\007\\033]133;A\\007'\r",
+            ),
+            (&mut sibling, "printf '\\033]133;A\\007'\r"),
+        ] {
+            assert_eq!(pty.input(script.as_bytes())?, script.len());
+            while pty.prompt_seq() == 0 {
+                ensure!(
+                    Instant::now() < deadline && !pty.exited()?,
+                    "missing prompt"
+                );
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            pty.resize(96, 32)?;
+            assert!(pty.open_url().is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
     fn aux_osc_parser_gates_clipboard_and_open_url() {
         let mut aux = AuxOscParser::default();
         for seq in [
@@ -998,6 +1026,7 @@ mod tests {
             b"\x1b]7578;open;file:///etc/passwd\x07".as_slice(), // rejected
             b"\x1b]7578;open;https://example.com/$(id)\x07".as_slice(), // rejected
             b"\x1b]7578;open;https://example.com/ok\x07".as_slice(),
+            "\x1b]7578;open;http:/é\x1b\\".as_bytes(),
         ] {
             for &b in seq {
                 aux.feed_byte(b);

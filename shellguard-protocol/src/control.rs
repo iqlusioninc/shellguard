@@ -56,13 +56,12 @@ pub fn valid_open_url(url: &str) -> bool {
     if !(1..=MAX_OPEN_URL_BYTES).contains(&url.len()) {
         return false;
     }
-    let rest = if url.len() >= 7 && url[..7].eq_ignore_ascii_case("http://") {
-        &url[7..]
-    } else if url.len() >= 8 && url[..8].eq_ignore_ascii_case("https://") {
-        &url[8..]
-    } else {
+    let Some((scheme, rest)) = url.split_once("://") else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
     let host = rest.split(['/', '?', '#']).next().unwrap_or("");
     if host.is_empty() {
         return false;
@@ -221,6 +220,15 @@ mod tests {
             "https://example.com/{}",
             "a".repeat(MAX_OPEN_URL_BYTES)
         )));
+    }
+
+    #[test]
+    fn open_url_rejects_non_ascii_at_scheme_boundaries() {
+        // Byte 7 or 8 can fall inside a UTF-8 character in untrusted PTY output.
+        for url in ["http:/é", "https:/界", "http://é", "https://example.com/é"] {
+            assert!(!valid_open_url(url));
+        }
+        assert!(valid_open_url("HtTpS://example.com/"));
     }
 
     #[test]
