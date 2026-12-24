@@ -2,6 +2,31 @@ use super::*;
 use shellguard_protocol::control::{ControlMsg, ControlRequest, digest};
 
 #[test]
+fn abandoned_wait_releases_its_slot_before_certificate_expiry() -> Result<()> {
+    let mut sessions = Sessions::default();
+    sessions.shells.push(test_shell(1)?);
+    let binding = ReplyPath::fixture(3);
+    let grant = OwnerGrant::fixture(OwnerRequest {
+        owner: Owner::Sha256([1; 32]),
+        binding,
+        size: (0, 0),
+        request: SessionRequest::Control(ControlRequest::Wait {
+            target: "1".parse().unwrap(),
+            kind: shellguard_protocol::control::WaitKind::Exit,
+            timeout_secs: 86_400,
+        }),
+        validity: Validity(0..u64::MAX),
+    });
+    let id = writer_id(sessions.login(grant)?);
+    assert!(sessions.is_unconfirmed(id));
+    sessions.control_ops[0].contact = Instant::now() - Duration::from_secs(31);
+    sessions.expire_control(SystemTime::now());
+    assert!(sessions.control_ops.is_empty());
+    assert!(!sessions.is_unconfirmed(id));
+    Ok(())
+}
+
+#[test]
 fn send_input_cannot_follow_a_reused_slot() -> Result<()> {
     check_writer_reuse(
         |bytes| ControlRequest::SendInput {

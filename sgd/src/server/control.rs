@@ -27,6 +27,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
+use zeroize::Zeroizing;
 
 const CONTROL_QUIET: Duration = Duration::from_secs(30);
 const AUX_RETRY: Duration = Duration::from_millis(250);
@@ -74,6 +75,7 @@ pub(super) struct SharedViewer {
     pub acked_open_url: u64,
     pub next_aux: Instant,
     pub input_seq: u64,
+    pending_input: Option<(u64, Zeroizing<Vec<u8>>, usize)>,
     pub contact: Instant,
 }
 
@@ -345,6 +347,7 @@ impl Sessions {
                     acked_open_url: self.shells[idx].terminal.open_url().map_or(0, |(s, _)| s),
                     next_aux: now,
                     input_seq: 0,
+                    pending_input: None,
                     contact: now,
                 });
                 Ok(Admission::SharedWelcome(id, slot))
@@ -470,11 +473,8 @@ impl Sessions {
                 && mono.duration_since(v.contact) < QUIET * 4
                 && self.shells.iter().any(|s| v.target.matches(s))
         });
-        self.control_ops.retain(|c| {
-            c.validity.contains(now)
-                && (mono.duration_since(c.contact) < CONTROL_QUIET
-                    || matches!(c.body, ControlBody::Wait { .. }))
-        });
+        self.control_ops
+            .retain(|c| c.validity.contains(now) && mono.duration_since(c.contact) < CONTROL_QUIET);
         self.control_closed.retain(|r| {
             r.validity.contains(now) && mono.duration_since(r.at) < super::CLOSE_WINDOW
         });
@@ -720,17 +720,41 @@ impl Sessions {
                     pull_req = Some(req);
                 }
                 Msg::Input(_, seq, bytes) => {
-                    if !v.read_only && seq == v.input_seq + 1 && !bytes.is_empty() {
-                        let _ = self.shells[shell_idx].terminal.input(bytes);
-                        v.input_seq = seq;
+                    if !v.read_only
+                        && seq == v.input_seq + 1
+                        && (1..=shellguard_protocol::MAX_INPUT).contains(&bytes.len())
+                        && self.shells[shell_idx].session.pending().is_none()
+                    {
+                        if v.pending_input.is_none() {
+                            v.pending_input = Some((seq, Zeroizing::new(bytes.to_vec()), 0));
+                        }
+                        if let Some((pending_seq, original, written)) = &mut v.pending_input
+                            && *pending_seq == seq
+                            && original.as_slice() == bytes
+                        {
+                            match self.shells[shell_idx].terminal.input(&original[*written..]) {
+                                Ok(n) => {
+                                    *written += n;
+                                    if *written == original.len() {
+                                        v.pending_input = None;
+                                        v.input_seq = seq;
+                                    }
+                                }
+                                Err(_) => detach = true,
+                            }
+                        }
                     }
                     response = Some(Msg::Ack(scope, v.input_seq));
                 }
                 Msg::Resize(_, seq, cols, rows) => {
                     let primary_same = self.active.is_some()
                         && self.shells.last().is_some_and(|s| v.target.matches(s));
-                    if !v.read_only && !primary_same && seq == v.input_seq + 1 {
-                        let _ = self.shells[shell_idx].terminal.resize(cols, rows);
+                    if !v.read_only
+                        && !primary_same
+                        && v.pending_input.is_none()
+                        && seq == v.input_seq + 1
+                        && self.shells[shell_idx].terminal.resize(cols, rows).is_ok()
+                    {
                         v.input_seq = seq;
                     }
                     response = Some(Msg::Ack(scope, v.input_seq));
@@ -838,31 +862,55 @@ impl Sessions {
                 let v = &mut self.shared_viewers[i];
                 if !v.validity.live() {
                     true
-                } else if let Some(shell) = self.shells.iter().find(|s| v.target.matches(s)) {
-                    if v.confirmed && now >= v.next_signals {
-                        let sigs = shell.terminal.signals();
-                        if sigs.rev > v.acked_signals && sigs.valid() {
-                            v.next_signals = now + AUX_RETRY;
-                            let _ = v.binding.send(link, Msg::Signals(v.scope, sigs.clone()));
+                } else if let Some(shell) = self.shells.iter_mut().find(|s| v.target.matches(s)) {
+                    let mut failed_input = false;
+                    if let Some((seq, bytes, written)) = &mut v.pending_input
+                        && shell.session.pending().is_none()
+                    {
+                        match shell.terminal.input(&bytes[*written..]) {
+                            Ok(n) => {
+                                *written += n;
+                                if *written == bytes.len() {
+                                    v.input_seq = *seq;
+                                    v.pending_input = None;
+                                    let _ = v.binding.send(link, Msg::Ack(v.scope, v.input_seq));
+                                }
+                            }
+                            Err(_) => {
+                                v.pending_input = None;
+                                failed_input = true;
+                            }
                         }
                     }
-                    if v.confirmed
-                        && (self.aux_policy.allow_clipboard || self.aux_policy.allow_open_url)
-                        && now >= v.next_aux
-                    {
-                        let _ = send_aux_for_viewer(
-                            link,
-                            &self.aux_policy,
-                            shell,
-                            v.scope,
-                            v.binding,
-                            &mut v.acked_clipboard,
-                            &mut v.acked_open_url,
-                            &mut v.next_aux,
-                            now,
-                        );
+                    if failed_input {
+                        let _ = v.binding.send(link, Msg::Unavailable(v.scope));
+                        true
+                    } else {
+                        if v.confirmed && now >= v.next_signals {
+                            let sigs = shell.terminal.signals();
+                            if sigs.rev > v.acked_signals && sigs.valid() {
+                                v.next_signals = now + AUX_RETRY;
+                                let _ = v.binding.send(link, Msg::Signals(v.scope, sigs.clone()));
+                            }
+                        }
+                        if v.confirmed
+                            && (self.aux_policy.allow_clipboard || self.aux_policy.allow_open_url)
+                            && now >= v.next_aux
+                        {
+                            let _ = send_aux_for_viewer(
+                                link,
+                                &self.aux_policy,
+                                shell,
+                                v.scope,
+                                v.binding,
+                                &mut v.acked_clipboard,
+                                &mut v.acked_open_url,
+                                &mut v.next_aux,
+                                now,
+                            );
+                        }
+                        false
                     }
-                    false
                 } else {
                     let _ = v.binding.send(link, Msg::Closed(v.scope, 0));
                     true

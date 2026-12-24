@@ -1127,6 +1127,13 @@ into a deterministic regression in the owning crate.
   `ReplyPath`, and `Screens` diff state; never displaces `self.active`. Read-only
   viewers cannot send input, resize, or close; writable shared viewers cannot
   resize or close while a primary viewer is attached to that shell.
+  A control or shared grant retains the selected PTY's allocation identity
+  and certified owner. Retiring that PTY revokes its pending writes and
+  viewers before a reused name or shell number can identify another PTY.
+  Writable shared viewers acknowledge a record only after the full PTY
+  write or a successful resize. A short write retains its exact suffix.
+  An abandoned wait releases its control slot after 30 seconds without
+  contact, even when the signed timeout is longer.
 - **Opt-in auxiliary terminal notifications (`OSC 52` clipboard & `OSC 7578` open-url).**
   Disabled by default on both `sgd` (`--allow-clipboard`, `--allow-open-url`) and
   `sg` (`--allow-clipboard`, `--allow-open-url`). Parsed out-of-band in
