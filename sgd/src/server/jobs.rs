@@ -243,8 +243,9 @@ fn answer(reply: Reply) -> Result<Admission> {
 
 impl Sessions {
     pub(crate) fn enable_jobs(&mut self, policy: crate::JobPolicy) -> Result<()> {
+        // Pin before even the first Window. Revocation never removes this pin.
         ensure!(
-            self.jobs.is_none() && (self.subject.is_none() || self.subject == policy.owner),
+            self.jobs.is_none() && self.subject.enroll(policy.owner),
             "cannot replace job enrollment"
         );
         let mut jobs = Jobs::default();
@@ -267,8 +268,6 @@ impl Sessions {
             signal_hook::flag::register(nix::libc::SIGUSR1, revoked.clone())?;
             jobs.revoked = Some(revoked);
         }
-        // Pin before even the first Window. Revocation never removes this pin.
-        self.subject = policy.owner;
         self.jobs = Some(jobs);
         Ok(())
     }
@@ -277,7 +276,7 @@ impl Sessions {
     /// Capture the command separately so the closure never borrows all
     /// of the listener. Even the completion bit is sampled lazily.
     pub(crate) fn status_reader(&self) -> Option<StatusReader<'_, impl FnOnce() -> bool + '_>> {
-        let command = self.job.as_ref();
+        let command = self.commands.job();
         Some(StatusReader {
             policy: self.jobs.as_ref()?.policy()?,
             complete: move || command.is_some_and(Job::complete),
@@ -318,7 +317,7 @@ impl Sessions {
         Some(ObserverSlot {
             window: jobs.window.as_mut()?,
             revoked: jobs.revoked.as_deref()?,
-            command: self.job.as_ref()?,
+            command: self.commands.job()?,
             active: &mut jobs.observer_active,
         })
     }
@@ -423,7 +422,7 @@ impl Sessions {
             binding.send(link, reply)?;
             return Ok(());
         };
-        let Some(command) = &self.job else {
+        let Some(command) = self.commands.job() else {
             jobs.observer_active = None;
             binding.send(link, Msg::Unavailable(scope))?;
             return Ok(());
@@ -478,7 +477,7 @@ impl Sessions {
         let Some(job_ref) = jobs.observer_active.as_ref().map(|a| a.job) else {
             return Ok(());
         };
-        let Some(command) = &self.job else {
+        let Some(command) = self.commands.job() else {
             jobs.observer_active = None;
             return Ok(());
         };
@@ -533,7 +532,7 @@ impl Sessions {
         }
         if let Some(active) = &jobs.observer_active {
             deadlines.certificate(&active.validity);
-            if let Some(job) = &self.job
+            if let Some(job) = self.commands.job()
                 && active.confirmed
                 && active.contact.elapsed() < super::QUIET
             {
@@ -655,7 +654,7 @@ impl Sessions {
             Request::Window => Ok(Admission::Reply(guard.window(now))),
             Request::Lookup(op) => answer(guard.lookup(op, now)),
             Request::Inspect(job) => {
-                let observed = if let Some(command) = &self.job {
+                let observed = if let Some(command) = self.commands.job() {
                     Some(command.inspection())
                 } else {
                     self.terminals.inspect(job)
@@ -732,15 +731,13 @@ impl Sessions {
             }
             Request::Start(job, ready) => {
                 // The transition to Spent returns the uploaded bytes
-                // exactly once. Publish the Job even on launch error so
-                // inspection can explain what the listener observed.
+                // exactly once. A retry can never reach the launch again.
                 let argv = match guard.start(now, job, ready) {
                     Decision::Proceed(argv) => argv,
                     Decision::Reply(reply) => return Ok(Admission::Reply(reply)),
                 };
-                let mut command = jobs.reserved.take().expect("reserved plan");
-                command.start_staged(&argv, &grant.validity);
-                self.job = Some(command);
+                let command = jobs.reserved.take().expect("reserved plan");
+                self.commands.start(permit, command, &argv);
                 answer(Reply::Known(job))
             }
             Request::Recover(job, offsets) => {
@@ -759,13 +756,10 @@ impl Sessions {
                 let state = match guard.stop(job) {
                     None => return answer(Reply::Unknown),
                     Some(Stop::Command) => {
-                        // A command may have output left to collect.
-                        // Freeze its retained prefixes before answering.
-                        let Some(command) = &mut self.job else {
-                            return Ok(unavailable);
+                        return match self.commands.stop(permit) {
+                            Some(state) => answer(Reply::Status(job, state)),
+                            None => Ok(unavailable),
                         };
-                        command.request_stop();
-                        return answer(Reply::Status(job, command.inspection()));
                     }
                     Some(Stop::Cancelled) => State::Cancelled,
                     Some(Stop::Retired) => State::Retired,
@@ -778,16 +772,13 @@ impl Sessions {
             Request::Discard(job) => {
                 // Releasing stored output is a separate decision. Protect
                 // an active collector even after the command has exited.
-                let releasable = self.job.as_ref().is_some_and(|j| {
-                    j.complete()
-                        && (self.collector.is_none() || j.contact.elapsed() >= super::QUIET)
-                });
+                let releasable = self.commands.releasable();
                 if !guard.discard(job, releasable) {
                     return Ok(unavailable);
                 }
                 jobs.retired.get_or_insert_with(Instant::now);
                 self.retire();
-                self.job = None;
+                self.commands.discard(permit);
                 answer(Reply::Status(job, State::Retired))
             }
         }
@@ -908,7 +899,7 @@ mod tests {
             reader: None,
         })?;
         let job = start_command(&mut s, &[b"/bin/sh", b"-c", b"printf out; printf err >&2"])?;
-        let command = s.job.as_mut().unwrap();
+        let command = s.commands.job_mut();
         let start = Instant::now();
         while !command.complete() {
             ensure!(
@@ -1000,7 +991,7 @@ mod tests {
             Admission::Welcome(_, 0)
         ));
         let mut seen = Vec::new();
-        s.job.as_mut().unwrap().send(|m| {
+        s.commands.job_mut().send(|m| {
             if let Message::Output(stream, _, bytes) = m {
                 seen.push((stream, bytes.to_vec()));
             }
@@ -1030,7 +1021,7 @@ mod tests {
         s.enable_jobs(Default::default())?;
         let job = start_command(&mut s, &[b"/dev/null"])?;
         let path = ReplyPath::fixture(3);
-        let before = s.job.as_ref().unwrap().inspection();
+        let before = s.commands.job().unwrap().inspection();
         assert!(
             matches!(before, State::Command(status, _, _, None) if status.exit == Some(Exit::LaunchFailed))
         );

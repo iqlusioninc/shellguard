@@ -19,11 +19,13 @@
 //! separate record of whether a single operation may have been dispatched.
 
 mod admission;
+mod commands;
 mod dispatch;
 pub use dispatch::serve;
 mod jobs;
 mod terminals;
-use admission::Admitted;
+use admission::{Admitted, Pin};
+use commands::Commands;
 pub(crate) use jobs::{ObserverSlot, ReaderPolicy};
 use terminals::ResumePrograms;
 pub(crate) use terminals::configure;
@@ -150,14 +152,13 @@ pub(crate) struct Sessions {
     terminals: terminals::Table,
     jobs: Option<jobs::Jobs>,
     // A command occupies the sole attachment while any PTYs stay detached.
-    job: Option<Job>,
-    collector: Option<Attachment>,
+    commands: Commands,
     detached: Option<DetachReceipt>,
     closed: Option<CloseReceipt>,
     reaper: Reaper,
     resume_programs: ResumePrograms,
     // Pre-enrollment applies before the first job, including a signed List.
-    subject: Option<Owner>,
+    subject: Pin,
 }
 
 /// The final ACK can be repeated without retaining a PTY, screen, or command.
@@ -197,7 +198,7 @@ impl Sessions {
     }
 
     fn empty(&self) -> bool {
-        self.terminals.is_empty() && self.job.is_none()
+        self.terminals.is_empty() && self.commands.job().is_none()
     }
 
     // An ordinary jobs listener keeps its decision available for lookup.
@@ -207,7 +208,7 @@ impl Sessions {
     }
 
     fn active(&self) -> Option<&Attachment> {
-        self.collector.as_ref().or_else(|| self.terminals.active())
+        self.commands.reader().or_else(|| self.terminals.active())
     }
 
     fn handover_states(&self) -> Vec<Active<'_>> {
@@ -241,8 +242,8 @@ impl Sessions {
         if self.active().is_none_or(|a| a.scope.id != proposed.id()) {
             return self.commit_observer_handover(proposed);
         }
-        if let Some(reader) = self.collector.as_mut() {
-            return reader.advance(proposed);
+        if self.commands.reader().is_some() {
+            return self.commands.handover(proposed);
         }
         self.terminals.handover(proposed)
     }
@@ -250,13 +251,7 @@ impl Sessions {
     /// Revoke the old driver before installing a fresh one. Do not let a
     /// new viewer finish an earlier viewer's paste.
     fn retire(&mut self) -> Option<Attachment> {
-        if let Some(reader) = self.collector.take() {
-            if let Some(job) = &mut self.job {
-                job.close_input();
-            }
-            return Some(reader);
-        }
-        self.terminals.retire()
+        self.commands.retire().or_else(|| self.terminals.retire())
     }
 
     /// The certificate gates both live I/O and retransmitted results.
@@ -329,7 +324,7 @@ impl Sessions {
             Admission::Reply(result) => return Some(Msg::Login(attempt, result)),
             Admission::Welcome(id, number) => (id, number),
         };
-        let (active, slot) = if let Some(collector) = &self.collector {
+        let (active, slot) = if let Some(collector) = self.commands.reader() {
             (collector, 0)
         } else {
             self.terminals.welcome(approved?)?
@@ -353,96 +348,10 @@ impl Sessions {
     #[cfg(target_os = "linux")]
     pub fn split(subject: Owner, slot: crate::slot::Slot) -> Self {
         Self {
-            subject: Some(subject),
+            subject: Pin::new(subject),
             reaper: Reaper::with_slot(slot),
             ..Self::default()
         }
-    }
-
-    /// For an ordinary `Exec`, welcome reserves a command. The worker
-    /// starts later, once the input stream supplies the signed argument
-    /// vector. Recovery reopens retained output with stdin closed.
-    fn login_job(&mut self, permit: Admitted) -> Result<Admission> {
-        let OwnerRequest {
-            owner,
-            binding,
-            request,
-            validity,
-            ..
-        } = permit.into_request();
-        let active = Attachment::new(binding, validity.clone())?;
-        if !validity.live() {
-            return Ok(Admission::Reply(LoginReply::Denied));
-        }
-        match request {
-            SessionRequest::Exec(spec) => {
-                if self.active().is_some() || self.job.is_some() {
-                    return Ok(Admission::Reply(LoginReply::Busy));
-                }
-                if !spec.valid() {
-                    return Ok(Admission::Reply(LoginReply::Denied));
-                }
-                let job = Job::new(owner, spec, self.reaper.clone())?;
-                #[cfg(target_os = "linux")]
-                if !job.fits_slot() {
-                    return Ok(Admission::Reply(LoginReply::Unavailable));
-                }
-                self.job = Some(job);
-            }
-            SessionRequest::Recover(name, offsets) => {
-                let Some(job) = &mut self.job else {
-                    return Ok(Admission::Reply(LoginReply::Unavailable));
-                };
-                if self.collector.is_some() && job.contact.elapsed() < QUIET {
-                    return Ok(Admission::Reply(LoginReply::Busy));
-                }
-                if !job.recover(name, offsets) {
-                    return Ok(Admission::Reply(LoginReply::Unavailable));
-                }
-            }
-            _ => return Ok(Admission::Reply(LoginReply::Denied)),
-        }
-        let id = active.scope.id;
-        self.collector = Some(active);
-        Ok(Admission::Welcome(id, 0))
-    }
-
-    /// Supervise and drain the command even when nobody is collecting it.
-    fn poll_job(&mut self, link: &mut ServerLink) -> Result<()> {
-        let Some(job) = &mut self.job else {
-            return Ok(());
-        };
-        if job.abandoned() {
-            self.collector = None;
-            self.job = None;
-            self.retire_operation();
-            return Ok(());
-        }
-
-        // Only a confirmed grant can supply new input or dispatch argv.
-        // The worker's absolute deadline still applies without a reader.
-        let live = self
-            .collector
-            .as_ref()
-            .filter(|a| a.confirmed && a.validity.live());
-        job.poll(live.map(|a| &a.validity));
-
-        // Output has another condition. Stop transmitting after a quiet
-        // interval and check validity again for each individual packet.
-        if let Some(active) = live
-            && job.contact.elapsed() < QUIET
-        {
-            job.send(|message| {
-                Ok(active.validity.live()
-                    && matches!(
-                        active
-                            .binding
-                            .send(link, Msg::Pipe(active.scope, message))?,
-                        Delivery::Sent(_)
-                    ))
-            })?;
-        }
-        Ok(())
     }
 
     /// Snapshot interests after this turn. Never schedule a write for
@@ -464,20 +373,7 @@ impl Sessions {
             deadlines.certificate(&a.validity);
         }
         self.terminals.interests(&mut wait, deadlines)?;
-        if let Some(job) = &mut self.job {
-            let live = self
-                .collector
-                .as_ref()
-                .is_some_and(|a| a.confirmed && a.validity.live());
-            job.interests(&mut wait, live)?;
-            if let Some(end) = job.running_deadline() {
-                deadlines.worker(end);
-            }
-            deadlines.include(job.abandonment_deadline());
-            if live && job.contact.elapsed() < QUIET {
-                deadlines.output(job.send_deadline(), link);
-            }
-        }
+        self.command_interests(&mut wait, deadlines, link)?;
         self.jobs_deadlines(deadlines, link);
         Ok(wait)
     }

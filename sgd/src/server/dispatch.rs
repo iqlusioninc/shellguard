@@ -7,6 +7,16 @@ use shellguard_server::session::authority::Tenure;
 /// once. Holding this value never keeps a PTY, driver or key alive.
 pub(super) struct Record<'a>(Tenure, ReplyPath, Scope, Msg<'a>);
 
+/// The same rule for a command's byte streams. Only the dispatcher can
+/// pair a payload with the route that authenticated it.
+pub(super) struct PipeRecord<'a>(ReplyPath, Scope, shellguard_protocol::pipe::Message<'a>);
+
+impl<'a> PipeRecord<'a> {
+    pub(super) fn into_parts(self) -> (ReplyPath, Scope, shellguard_protocol::pipe::Message<'a>) {
+        (self.0, self.1, self.2)
+    }
+}
+
 impl<'a> Record<'a> {
     fn bind(table: &terminals::Table, path: ReplyPath, scope: Scope, msg: Msg<'a>) -> Option<Self> {
         Some(Self(table.stamp(path, scope)?, path, scope, msg))
@@ -87,29 +97,9 @@ impl Sessions {
         // A pipe and a PTY can coexist. Keep their record types separate
         // so a pipe reader can never type into the last detached shell.
         if let Msg::Pipe(_, message) = msg {
-            if let (Some(job), Some(active)) = (&mut self.job, &mut self.collector)
-                && active.validity.live()
-            {
-                active.confirmed = true;
-                if self.jobs.is_some()
-                    && matches!(message, shellguard_protocol::pipe::Message::Cancel)
-                {
-                    // A local sink error or interrupt cancels this collection
-                    // attempt. Only a signed Stop can terminate the command.
-                    if let Some(reader) = self.retire() {
-                        self.ack_close(link, reader, 0)?;
-                    }
-                } else if job.receive(message)
-                    && let Some(reader) = self.collector.take()
-                {
-                    self.job = None;
-                    self.retire_operation();
-                    self.ack_close(link, reader, 0)?;
-                }
-            }
-            return Ok(());
+            return self.receive_command(link, PipeRecord(binding, scope, message));
         }
-        if self.job.is_some() {
+        if self.commands.job().is_some() {
             return Ok(());
         }
         if let Some(record) = Record::bind(&self.terminals, binding, scope, msg) {

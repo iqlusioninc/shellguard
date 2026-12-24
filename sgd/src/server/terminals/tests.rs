@@ -217,13 +217,13 @@ fn pipe_and_pty_records_cannot_operate_on_each_other() -> Result<()> {
     sessions.receive(&mut link, b, Msg::Pipe(scope, Message::Cancel))?;
     let moved = Scope { id, epoch: 1 };
     sessions.receive(&mut link, b, Msg::Pipe(moved, Message::Finish([0, 0])))?;
-    assert!(sessions.job.is_some());
+    assert!(sessions.commands.job().is_some());
     sessions.finish_terminal(1, &mut link)?;
     assert!(sessions.handover_state().is_some());
     for _ in 0..2 {
         sessions.receive(&mut link, b, Msg::Pipe(moved, Message::Cancel))?;
     }
-    assert!(sessions.active().is_none() && sessions.job.is_none());
+    assert!(sessions.active().is_none() && sessions.commands.job().is_none());
     assert_eq!(sessions.terminals.entries.len(), 1);
     Ok(())
 }
@@ -258,10 +258,10 @@ fn recovery_after_expiry_changes_attachment_and_preserves_owner() -> Result<()> 
     sessions.receive(&mut link, a, Msg::Pipe(old, Message::Input(0, &argv)))?;
     sessions.poll_job(&mut link)?;
     let previous = Arc::clone(&sessions.active().unwrap().key);
-    sessions.collector.as_mut().unwrap().validity = Validity(0..1);
+    sessions.commands.reader_mut().validity = Validity(0..1);
     sessions.poll(&mut test_link()?)?;
     assert!(sessions.active().is_none());
-    assert!(sessions.job.is_some());
+    assert!(sessions.commands.job().is_some());
 
     let recover = SessionRequest::Recover(name, [Some(0), Some(0)]);
     assert_eq!(
@@ -280,10 +280,10 @@ fn recovery_after_expiry_changes_attachment_and_preserves_owner() -> Result<()> 
     for (binding, scope) in [(a, old), (b, old), (a, new)] {
         sessions.receive(&mut link, binding, Msg::Pipe(scope, Message::Cancel))?;
         assert_eq!(sessions.unconfirmed(), Some(new_id));
-        assert!(sessions.job.is_some());
+        assert!(sessions.commands.job().is_some());
     }
     sessions.receive(&mut link, b, Msg::Pipe(new, Message::Cancel))?;
-    assert!(sessions.active().is_none() && sessions.job.is_none());
+    assert!(sessions.active().is_none() && sessions.commands.job().is_none());
     Ok(())
 }
 
