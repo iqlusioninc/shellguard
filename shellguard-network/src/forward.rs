@@ -25,6 +25,18 @@ pub(super) struct Ports {
     pub(super) target: u16,
 }
 
+pub(super) fn loopback(spec: &str) -> Result<u16> {
+    let addr: SocketAddrV4 = spec.parse().context("expected 127.0.0.1:port")?;
+    ensure!(addr.ip() == &Ipv4Addr::LOCALHOST, "expected 127.0.0.1:port");
+    Ok(addr.port())
+}
+
+pub(super) fn backend(spec: &str) -> Result<u16> {
+    let port = loopback(spec)?;
+    ensure!(port != 0, "missing backend port");
+    Ok(port)
+}
+
 pub(super) fn ports(spec: &str) -> Result<Ports> {
     let Some((listen, target)) = spec
         .strip_prefix("127.0.0.1:")

@@ -37,6 +37,15 @@ worker or authorize a shell. A loopback listener shares its grant with
 local processes that can connect to it. Use a separate test account and
 authenticate the backend independently.
 
+A [mixed forward](NETWORK.md#forward-between-tcp-and-a-unix-socket)
+requires both TCP and Unix forwarding permissions. Both operators approve
+the listening side, endpoint kinds and loopback port. The Unix host supplies
+the path locally. A TCP listener can expose a private Unix service to
+every process that can reach the port. The backend sees the local relay's
+credentials. Unix peer credentials do not identify the original caller
+across the tunnel. Reserve SSH agents for the separately authorized agent
+service.
+
 An established service can [move its existing TCP stack](NETWORK.md#roaming-and-rekey)
 after each side proves continuity on the successor handshake. The original
 operation, certificate validity interval, local lease, and connection

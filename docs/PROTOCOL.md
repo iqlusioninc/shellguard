@@ -47,7 +47,9 @@ a monotonic clock. Certificate times use Unix seconds.
 The optional [private TCP profile](NETWORK.md#private-wire-profile)
 runs in separate service processes. The client signs the service request
 with its certified SSH identity. The server applies the service's own
-authorization rules. For agent forwarding the signed service selection
+authorization rules. For a mixed TCP and Unix socket forward the signed
+selection binds the listener side, both endpoint kinds and the loopback
+TCP port. The Unix path stays local. For agent forwarding the selection
 includes the lifetime connection limit. See the [selection tags and test
 vectors](NETWORK.md#private-wire-profile). Both endpoints reuse `Welcome` and the
 [handover](#handover) messages with independent attachment credentials
