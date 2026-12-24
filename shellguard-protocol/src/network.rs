@@ -9,8 +9,9 @@ pub const SETUP: u16 = 9000;
 pub const SERVICE: u16 = 9001;
 /// First private source port on the host listener. Setup uses the preceding port.
 pub const FIRST: u16 = 49152;
-/// Lifetime connection budget. No tuple is recycled across handovers.
+/// Lifetime connection budget for ordinary services.
 pub const LIMIT: u16 = 8;
+const MAX_CONNECTIONS: u16 = 256;
 
 /// Select the certificate permission required by one pending operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,45 +140,108 @@ pub fn live(
     !revoked && elapsed < lease && observed == Some(approved)
 }
 
-/// Check a TCP tuple from the local endpoint's perspective. The WireGuard
-/// initiator is the client. Only setup traffic is allowed with `None`.
-/// After authorization and readiness, use `Some(true)` at the host listener
-/// and `Some(false)` at the host connector. A reverse forward swaps these
-/// roles without changing the initiator of the setup connection.
+/// Check a TCP tuple with the ordinary eight-port budget. See [`Connections::admits`].
 pub fn admits(client: bool, outbound: bool, listener: Option<bool>, src: u16, dst: u16) -> bool {
-    let (local, remote) = if outbound { (src, dst) } else { (dst, src) };
-    let setup = if client {
-        (FIRST - 1, SETUP)
-    } else {
-        (SETUP, FIRST - 1)
-    };
-    if (local, remote) == setup {
-        return true;
+    Connections::default().admits(client, outbound, listener, src, dst)
+}
+
+/// Number of distinct private source ports approved for a service's lifetime.
+/// Keep the same budget and dial history across handovers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Connections(u16);
+
+impl Default for Connections {
+    fn default() -> Self {
+        Self(LIMIT)
     }
-    let (source, target) = match listener {
-        Some(true) => (local, remote),
-        Some(false) => (remote, local),
-        None => return false,
-    };
-    target == SERVICE && (FIRST..FIRST + LIMIT).contains(&source)
+}
+
+impl Connections {
+    /// Use an explicit budget of 1 through 256 ports for an agent socket.
+    pub fn new(count: u16) -> Option<Self> {
+        (1..=MAX_CONNECTIONS)
+            .contains(&count)
+            .then_some(Self(count))
+    }
+
+    /// Number of ports starting at [`FIRST`].
+    pub fn get(self) -> u16 {
+        self.0
+    }
+
+    fn index(self, source: u16) -> Option<usize> {
+        let index = source.checked_sub(FIRST)?;
+        (index < self.0).then_some(usize::from(index))
+    }
+
+    /// Check a TCP tuple from the local endpoint's perspective. The WireGuard
+    /// initiator is the client. Only setup traffic is allowed with `None`.
+    /// After authorization and readiness, use `Some(true)` at the host listener
+    /// and `Some(false)` at the host connector. A reverse forward swaps these
+    /// roles without changing the initiator of the setup connection.
+    pub fn admits(
+        self,
+        client: bool,
+        outbound: bool,
+        listener: Option<bool>,
+        src: u16,
+        dst: u16,
+    ) -> bool {
+        let (local, remote) = if outbound { (src, dst) } else { (dst, src) };
+        let setup = if client {
+            (FIRST - 1, SETUP)
+        } else {
+            (SETUP, FIRST - 1)
+        };
+        if (local, remote) == setup {
+            return true;
+        }
+        let (source, target) = match listener {
+            Some(true) => (local, remote),
+            Some(false) => (remote, local),
+            None => return false,
+        };
+        target == SERVICE && self.index(source).is_some()
+    }
 }
 
 /// Backend dial budget for a single forward. Keep this until teardown,
 /// including across failed connects and closed private sockets.
 #[derive(Default)]
-pub struct Dials([bool; LIMIT as usize]);
+pub struct Dials {
+    connections: Connections,
+    spent: [u64; MAX_CONNECTIONS as usize / 64],
+}
 
 impl Dials {
+    /// Start an empty ledger for a newly approved service.
+    pub fn new(connections: Connections) -> Self {
+        Self {
+            connections,
+            ..Self::default()
+        }
+    }
+
+    fn bit(&self, source: u16) -> Option<(usize, u64)> {
+        let index = self.connections.index(source)?;
+        Some((index / 64, 1 << (index % 64)))
+    }
+
+    /// Has this port already been claimed? Out-of-budget ports cannot be claimed.
+    pub fn spent(&self, source: u16) -> bool {
+        self.bit(source)
+            .is_some_and(|(word, mask)| self.spent[word] & mask != 0)
+    }
+
     /// Spend one private source port before attempting its first host dial.
     /// Every subsequent claim on this port fails, even if the dial failed.
     pub fn claim(&mut self, source: u16) -> bool {
-        let Some(index) = source.checked_sub(FIRST) else {
+        let Some((word, mask)) = self.bit(source) else {
             return false;
         };
-        let Some(spent) = self.0.get_mut(usize::from(index)) else {
-            return false;
-        };
-        !core::mem::replace(spent, true)
+        let fresh = self.spent[word] & mask == 0;
+        self.spent[word] |= mask;
+        fresh
     }
 }
 

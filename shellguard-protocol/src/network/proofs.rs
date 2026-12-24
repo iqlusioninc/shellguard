@@ -1,6 +1,6 @@
 //! Shikaku policies for permissions, effects, handover, service lifetime, and TCP tuples.
 use super::{
-    Dials, Effect,
+    Connections, Dials, Effect,
     Effect::{Forward, Publish, Send},
     Endpoint::{Connect, Listen},
     Operation,
@@ -421,14 +421,22 @@ fn delivery_rechecks_the_complete_binding_and_lease() {
     }
 }
 
-fn compare(client: bool, active: bool, listener: bool, src: u16, dst: u16) -> bool {
+fn compare(client: bool, active: bool, listener: bool, src: u16, dst: u16, count: u16) -> bool {
     let bytes: &[u8; 94] = include_bytes!("../../tests/shikaku/network.shkc");
     let allowed = Program::validate(bytes)
         .unwrap()
         .evaluate(
             Facts {
                 flags: &[client, active, listener],
-                words: &[u64::from(src), u64::from(dst), 49151, 9000, 49152, 9001],
+                words: &[
+                    u64::from(src),
+                    u64::from(dst),
+                    49151,
+                    9000,
+                    49152,
+                    9001,
+                    u64::from(count),
+                ],
                 ids: &[],
             },
             45,
@@ -436,8 +444,13 @@ fn compare(client: bool, active: bool, listener: bool, src: u16, dst: u16) -> bo
         .unwrap();
     let sender = active.then_some(listener);
     let receiver = active.then_some(!listener);
-    assert!(admits(client, true, sender, src, dst) == allowed);
-    assert!(admits(!client, false, receiver, src, dst) == allowed);
+    let connections = Connections::new(count).unwrap();
+    assert!(connections.admits(client, true, sender, src, dst) == allowed);
+    assert!(connections.admits(!client, false, receiver, src, dst) == allowed);
+    if count == 8 {
+        assert!(admits(client, true, sender, src, dst) == allowed);
+        assert!(admits(!client, false, receiver, src, dst) == allowed);
+    }
     allowed
 }
 
@@ -447,42 +460,96 @@ fn compare(client: bool, active: bool, listener: bool, src: u16, dst: u16) -> bo
 fn tuples_match_shikaku() {
     let [client, active, listener] = kani::any();
     let [src, dst] = kani::any();
-    let ok = compare(client, active, listener, src, dst);
+    let count = kani::any();
+    kani::assume((1..=256).contains(&count));
+    let ok = compare(client, active, listener, src, dst, count);
     kani::cover!(ok && client && !active, "setup request");
     kani::cover!(ok && !client && !active, "setup response");
     kani::cover!(ok && client && src == 49152, "first local forward");
-    kani::cover!(ok && !client && src == 49159, "last reverse forward");
+    kani::cover!(
+        ok && !client && count == 8 && src == 49159,
+        "last ordinary reverse forward"
+    );
     kani::cover!(ok && src == 9001 && client, "reverse forward reply");
     kani::cover!(!ok && !active && src == 49152 && dst == 9001, "early data");
     kani::cover!(
         !ok && active && !listener && src == 49152 && dst == 9001,
         "wrong direction"
     );
+    kani::cover!(
+        ok && !client && count == 256 && src == 49407,
+        "last agent port"
+    );
+    kani::cover!(
+        !ok && active && listener && count == 1 && src == 49153 && dst == 9001,
+        "second port excluded"
+    );
 }
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(9)]
+#[kani::unwind(5)]
 fn dial_claims_are_permanent_and_independent() {
+    let count: u16 = kani::any();
+    let Some(connections) = Connections::new(count) else {
+        assert!(count == 0 || count > 256);
+        return;
+    };
+    assert!((1..=256).contains(&count));
+    assert!(connections.get() == count);
+    assert!(Dials::default().connections.get() == 8);
+    let empty = Dials::new(connections);
+    assert!(empty.connections == connections);
+
     // Start with arbitrary prior claims. Check the complete successor
     // state so the step also applies after an arbitrary number of retries.
-    let before: [bool; 8] = kani::any();
-    let mut dials = Dials(before);
+    let before: [u64; 4] = kani::any();
+    let mut dials = Dials {
+        connections,
+        spent: before,
+    };
     let source: u16 = kani::any();
+    let prior = dials.spent(source);
     let granted = dials.claim(source);
-    let mut expected = false;
-    for (i, spent) in before.into_iter().enumerate() {
-        assert!(!Dials::default().0[i]);
-        let selected = source == 49152 + i as u16;
-        expected |= selected && !spent;
-        assert!(dials.0[i] == (spent || selected));
-    }
-    assert!(granted == expected);
+    let after = dials.spent;
+    let valid = (49152..49152 + count).contains(&source);
+    assert!(dials.spent(source) == valid);
     assert!(!dials.claim(source));
-    kani::cover!(granted && source == 49152 && before[7], "independent claim");
-    kani::cover!(granted && source == 49159, "last port");
+    let mut already_spent = false;
+    for (i, old) in before.into_iter().enumerate() {
+        assert!(empty.spent[i] == 0);
+        assert!(Dials::default().spent[i] == 0);
+        let first = 49152 + 64 * i as u16;
+        let selected = if valid && (first..first + 64).contains(&source) {
+            1 << (source - first)
+        } else {
+            0
+        };
+        already_spent |= old & selected != 0;
+        assert!(after[i] == old | selected);
+        assert!(dials.spent[i] == after[i]);
+    }
+    assert!(prior == already_spent);
+    assert!(granted == (valid && !already_spent));
+    assert!(dials.connections == connections);
+    kani::cover!(
+        granted && source == 49152 && count == 8 && before[0] & 128 != 0,
+        "independent claim"
+    );
+    kani::cover!(
+        granted && source == 49159 && count == 8,
+        "last ordinary port"
+    );
     kani::cover!(!granted && source == 49152, "spent port");
     kani::cover!(!granted && source == u16::MAX, "out of range");
+    kani::cover!(
+        granted && source == 49407 && before[0] == u64::MAX,
+        "last agent port with first word spent"
+    );
+    kani::cover!(
+        !granted && count == 255 && source == 49407 && before[3] == 0,
+        "outside approved budget"
+    );
 }
 
 #[test]
@@ -504,6 +571,7 @@ fn both_ends_match_the_sender_policy() {
                         role == Some(true),
                         src,
                         dst,
+                        8,
                     ));
                 }
             }
@@ -515,6 +583,17 @@ fn both_ends_match_the_sender_policy() {
 }
 
 #[test]
+fn agent_window_checks_both_edges_in_each_direction() {
+    for count in 1..=256 {
+        for port in [49151, 49152, 49151 + count, 49152 + count] {
+            let expected = (49152..49152 + count).contains(&port);
+            assert_eq!(compare(false, true, true, port, 9001, count), expected);
+            assert_eq!(compare(true, true, false, 9001, port, count), expected);
+        }
+    }
+}
+
+#[test]
 fn failed_or_closed_dials_stay_spent() {
     let mut dials = Dials::default();
     for port in 0..=u16::MAX {
@@ -522,5 +601,33 @@ fn failed_or_closed_dials_stay_spent() {
     }
     for port in 0..=u16::MAX {
         assert!(!dials.claim(port));
+    }
+}
+
+#[test]
+fn only_an_explicit_budget_can_exceed_eight_ports() {
+    assert_eq!(Connections::default().get(), 8);
+    for count in [0, 257, u16::MAX] {
+        assert_eq!(Connections::new(count), None);
+    }
+    let agent = Connections::new(256).unwrap();
+    assert!(agent.admits(false, true, Some(true), 49407, 9001));
+    assert!(!agent.admits(false, true, Some(true), 49408, 9001));
+    assert!(!admits(false, true, Some(true), 49160, 9001));
+    assert!(!Dials::default().claim(49160));
+}
+
+#[test]
+fn dial_history_cannot_wrap_or_spill_past_the_approved_budget() {
+    for count in [1, 7, 8, 9, 64, 65, 255, 256] {
+        let mut dials = Dials::new(Connections::new(count).unwrap());
+        for port in 0..=u16::MAX {
+            assert!(!dials.spent(port));
+            assert_eq!(dials.claim(port), (49152..49152 + count).contains(&port));
+        }
+        for port in 0..=u16::MAX {
+            assert_eq!(dials.spent(port), (49152..49152 + count).contains(&port));
+            assert!(!dials.claim(port));
+        }
     }
 }
