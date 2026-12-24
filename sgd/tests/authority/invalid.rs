@@ -73,9 +73,9 @@ fn redirect(
     delivery: LoginDelivery,
 ) {
     let reply = Admission::Status(receipt);
-    let _ = s.login_message(path, attempt, reply); //~ E0624
+    let _ = s.login_message(path, attempt, reply, None); //~ E0624
     let _ = s.status_reply(receipt); //~ E0624
-    let _ = LoginDelivery(path, attempt, reply); //~ E0423
+    let _ = LoginDelivery(path, attempt, reply, None); //~ E0423
     let _ = s.send_login(link, reply); //~ E0308
     let _ = delivery.clone(); //~ E0599
     let _ = delivery.0; //~ E0616

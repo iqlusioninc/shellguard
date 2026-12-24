@@ -21,6 +21,8 @@ use std::{io, time::Instant};
 pub struct ServerLink {
     endpoint: Endpoint,
     deferred: bool,
+    #[cfg(test)]
+    pub(crate) frame_attempts: usize,
 }
 
 impl ServerLink {
@@ -28,6 +30,8 @@ impl ServerLink {
         Self {
             endpoint: Endpoint::new(socket, peer),
             deferred: false,
+            #[cfg(test)]
+            frame_attempts: 0,
         }
     }
 
@@ -82,6 +86,10 @@ impl ReplyPath {
     /// [`Delivery::Sent`] records only a successful local send. Each
     /// protocol decides what reply would establish remote acceptance.
     pub fn send(self, link: &mut ServerLink, message: Msg<'_>) -> Result<Delivery> {
+        #[cfg(test)]
+        if matches!(&message, Msg::Frame(..)) {
+            link.frame_attempts += 1;
+        }
         let result = link.endpoint.send_on(self.0, &message)?;
         link.deferred |= !matches!(result, Delivery::Sent(_));
         Ok(result)

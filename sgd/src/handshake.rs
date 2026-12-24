@@ -28,7 +28,10 @@ use shellguard_protocol::{
     keys::random,
 };
 pub(crate) use shellguard_server::login::Admission;
-use shellguard_server::login::{Action, Login, Time};
+use shellguard_server::{
+    login::{Action, Login, Time},
+    session::authority::Tenure,
+};
 use std::{
     ops::Range,
     task::{Context, Poll},
@@ -66,11 +69,11 @@ impl Validity {
 
 /// Only the handshake can pair a checked decision with its original exchange.
 /// A copied status receipt alone cannot ask the listener to disclose a reply.
-pub(crate) struct LoginDelivery(ReplyPath, Id, Admission);
+pub(crate) struct LoginDelivery(ReplyPath, Id, Admission, Option<Tenure>);
 
 impl LoginDelivery {
-    pub(crate) fn into_parts(self) -> (ReplyPath, Id, Admission) {
-        (self.0, self.1, self.2)
+    pub(crate) fn into_parts(self) -> (ReplyPath, Id, Admission, Option<Tenure>) {
+        (self.0, self.1, self.2, self.3)
     }
 }
 
@@ -79,6 +82,10 @@ impl LoginDelivery {
 pub struct Handshake {
     origin: Instant,
     login: Login<ReplyPath>,
+    // Local identity for the portable cache's single owner Welcome.
+    // Replace only when recording a new owner Welcome. A retry can
+    // never recapture the tenure of the then-current terminal.
+    terminal: Option<Tenure>,
     verifying: Pending<Verified>,
 }
 
@@ -87,6 +94,7 @@ impl Default for Handshake {
         Self {
             origin: Instant::now(),
             login: Login::default(),
+            terminal: None,
             verifying: Pending::default(),
         }
     }
@@ -166,7 +174,14 @@ impl Handshake {
         // the outcome before sending it. Losing a Welcome must never
         // repeat the launch that made that Welcome possible.
         let reply = self.login.record(self.now(), decision, reply, validity);
-        sessions.send_login(link, LoginDelivery(binding, attempt, reply))
+        if let Admission::Welcome(id, number) = reply {
+            self.terminal = if number == 0 {
+                None
+            } else {
+                sessions.welcome_target(binding, id)
+            };
+        }
+        sessions.send_login(link, LoginDelivery(binding, attempt, reply, self.terminal))
     }
 
     /// Turn a packet into at most one action. Only a complete proof
@@ -195,7 +210,7 @@ impl Handshake {
             Some(Action::Retry(attempt, reply)) => {
                 // Resolve a receipt against the live attachment or
                 // reader policy again. The cache has no handover key.
-                sessions.send_login(link, LoginDelivery(binding, attempt, reply))?;
+                sessions.send_login(link, LoginDelivery(binding, attempt, reply, self.terminal))?;
             }
             Some(Action::Verify(proof)) => {
                 // The proof carries the original path through the worker.

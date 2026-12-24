@@ -85,6 +85,118 @@ once. It can still be dropped. Two successful verifications can create
 two values, so the operation ledger must enforce at-most-once dispatch
 across retries. Never depend on a destructor to spend a slot.
 
+### Terminal lifetimes
+
+**Authority follows object identity. Resolve names at admission, retain
+authority on the selected object, and make destruction revoke outstanding
+access. Reusing a name must never resurrect authority.**
+
+Suppose a signed request approved a paste into shell 1 named `build`.
+The owner closes it and creates another `build` in slot 1. Every byte
+can still match the signed digest. Even the owner and handshake can be
+identical. The approval covered only the first shell. A pending wait must
+never learn that its replacement reached a prompt either.
+
+The [listener](../sgd/src/server/dispatch.rs) owns a bounded inventory.
+[Admission](../sgd/src/server/admission.rs) consumes verified owner evidence,
+checks the subject and operating mode, and seals the signed request.
+Only the [terminal owner](../sgd/src/server/terminals.rs) can see the PTY
+masters. Each shell holds its own driver, ordered session and screen
+state. The command collector lives separately. The four-shell bound
+lets the listener find a driver directly without a second index of
+live grants. Rearranging the inventory cannot move a driver.
+
+| Identity | When it changes | What it protects |
+| --- | --- | --- |
+| Local instance serial | Every new PTY, including a detached job | Reuse of a shell name, number or position |
+| Driver generation | Every acquisition, including resume by the same owner | Unfinished work of a retired driver |
+| Attachment ID and epoch | Fresh login creates an ID. A committed handover advances its epoch | Late records from another attachment or binding |
+| `JobRef` in jobs mode | Fresh execution claim | Signed selection of an exact job for inspection, attachment or stop |
+
+The [portable check](../shellguard-server/src/session/authority.rs)
+uses non-wrapping counters scoped to one listener. The allocator survives
+an empty inventory. On retirement the occupied flag clears immediately.
+No counter or stamp is a credential. Never move work between inventories.
+The local serial suffices for ordinary V0.1. An ordinary resume by name
+selects the object present when admitted. To approve a particular object
+seen earlier, a client needs an authenticated immutable reference in its
+signed request, as in jobs mode.
+
+The dispatcher binds the received path, scope and payload to one local
+instance and driver generation in a single-use record. Before it touches
+the terminal the owner checks that original stamp, scope, binding and
+certificate again. A queued write uses the driver's tenure and the
+session's original suffix. Only a complete write or applied resize advances
+the input ACK. Each screen fragment and signal release rechecks the live
+driver. Readiness carries no authority. The single cached terminal
+Welcome carries its original tenure alongside the portable receipt.
+A retry cannot borrow a replacement driver's key.
+
+A verified handover preserves the instance, driver, limits and accepted
+input. The verifier returns a weak reference to the exact key allocation.
+A late result cannot move a fresh driver even if the public fields
+repeat. A pre-handover record still awaiting admission to the queue
+fails the new epoch check. Detach or expiry discards unwritten input.
+Bytes already accepted by the kernel cannot be recalled. Jobs mode
+blocks reattachment after a partially committed record.
+
+Close, exit, parser failure, idle expiry and signed job stop remove
+the affected shell with its driver. A final ACK may survive as data
+bound to its old scope, path and deadline. It has no method for obtaining
+the successor's screen or issuing another operation.
+
+### Local choices and remote grants
+
+**A client mediates delegation. ShellGuard enforces the resulting authority.**
+
+A split window can display two shells, send resize events to both and
+accept typing for just one. A clipboard read belongs to one pane, one
+focus interval and one pending request. Switching away and back must
+invalidate the callback. A frozen selection gives the renderer pixels
+or text from one frame. It grants no right to read later frames.
+
+These choices belong to the client. The listener cannot see focus.
+Closing a view does not prove a remote stop, and a locally restricted
+owner key remains an owner key at the server. Use dedicated credentials
+and independently enforced grants for remote restrictions. Check both
+boundaries by moving focus during an asynchronous callback and by
+bypassing the UI entirely in a protocol test.
+
+### Adding terminal automation and sharing
+
+The following are separate proposals for the features explored in
+[PR 40](https://github.com/iqlusioninc/shellguard/pull/40). V0.1 still
+has one interactive driver.
+
+1. **Start with capture and wait.** Sign the exact job and action. Give
+   a reader either a bounded immutable snapshot or one condition on the
+   original shell. Store live waits there and arm their deadlines even if
+   the caller disappears. On exit return only the permitted final outcome
+   or revoke the wait. Limit both counts and retained bytes per listener.
+2. **Add read-only viewers.** Keep a distinct grant, scope, lease,
+   acknowledged screen base and cursor for each view. Give the handler a
+   revocable read interface. Recheck each release, including cached data.
+   A slow viewer cannot delay the driver or advance anyone else's ACK.
+3. **Serialize writes.** Give an automation request one exact payload
+   and one input permit under a defined driver policy. Commit it through
+   the same queue as keyboard input. Start with one driver. An explicit
+   takeover compares the expected generation and retires outstanding
+   writes before a successor can type. Exercise short writes, lost ACKs,
+   failed resize, cancellation and handover. Never grant close by implication.
+4. **Separate local effects.** Give a client explicit independent choices
+   for clipboard writes and opening a URL. Treat terminal output as hostile
+   and test arbitrary UTF-8 boundaries. Keep Unix sockets, agent forwarding
+   and local multiplexing under distinct service grants. Bind a request to
+   the approved endpoint and local caller for its entire lifetime.
+
+For each step, suspend an admitted action, replace its target and
+resume the old action. Check the write and disclosure adapters. Keep
+the original alive in a control run. Repeat after swapping the grant
+generation, expiring it, rekeying and losing the last reply. Require the
+[compiler](../sgd/tests/authority/terminals/invalid.rs) to reject more
+powerful calls by a sibling handler. Add independent policy facts for
+the new role and permitted effects before relying on the proof.
+
 ### Network service admission
 
 The [service verifier](../shellguard-protocol/src/auth/service.rs) checks

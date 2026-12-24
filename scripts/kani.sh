@@ -77,6 +77,12 @@ verify terminal '{
 }' cargo kani --lib --no-default-features --features terminal \
     -p shellguard-client -p shellguard-server --harness input_proofs -Z stubbing
 
+verify lifetime '{
+    "session::authority::proofs::effects_match_shikaku": 4,
+    "session::authority::proofs::replacement_never_recovers_authority": 4
+}' cargo kani --lib --no-default-features --features terminal \
+    -p shellguard-server --harness session::authority::proofs
+
 verify session '{
     "session::state_proofs::construction_starts_empty": 1,
     "session::state_proofs::contact_and_expiry_preserve_input": 5,

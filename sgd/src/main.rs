@@ -14,7 +14,7 @@
 //!    [separate, signed request](handshake).
 //! 2. [Admission](server::Sessions::login) checks whose shells are present
 //!    and which operation the user signed. For a new shell, the
-//!    [terminal](terminal::Terminal) keeps the PTY master. A [worker]
+//!    terminal adapter keeps the PTY master. A [worker]
 //!    starts the shell on the other end and reports launch over a separate
 //!    socket. The listener can now welcome the viewer.
 //! 3. [Session state](shellguard_server::session::Session) tracks exactly
@@ -49,7 +49,6 @@ mod reply;
 mod server;
 #[cfg(target_os = "linux")]
 mod slot;
-mod terminal;
 mod verification;
 mod worker;
 

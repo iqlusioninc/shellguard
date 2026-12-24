@@ -141,6 +141,27 @@ or extend its lifetime.
 - Keep network services opt-in at build time and invocation time. Verify
   default builds and feature-enabled builds independently.
 
+## Preserve terminal authority through the last effect
+
+**Authority follows object identity. Resolve names at admission, retain
+authority on the selected object, and make destruction revoke outstanding
+access. Reusing a name must never resurrect authority.**
+
+- Keep the PTY, driver, pending input and screen state under the
+  [terminal owner](sgd/src/server/terminals.rs). Pass a new handler only
+  the operation it needs. Never recover a terminal from a saved name,
+  number, vector index or file descriptor number.
+- Use the same ordered input queue for every writer. Check the driver at
+  each write and the viewer at each release. Only verified handover can
+  carry a pending suffix to another binding. A fresh driver starts empty.
+- Add [compile checks](sgd/tests/authority.sh) and an effect test. Suspend
+  after approval, retire the object, reuse its labels, then deliver the
+  old work. Check the actual write and reply boundaries with the same
+  subject and a different one. Keep a successful control.
+- When changing the [lifetime rule](docs/AUTHORITY.md#terminal-lifetimes),
+  review the independent Shikaku policy, its Kani comparison and the
+  reachable covers in `scripts/kani.sh` together.
+
 ## Security boundaries
 
 - Use [DESIGN.md](docs/DESIGN.md) when changing authentication, session policy, PTY

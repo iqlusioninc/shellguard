@@ -105,6 +105,8 @@ impl ResumeSession {
 /// holds the unread bytes and the emulator remembers the parsed prefix.
 /// Both outlive the viewer's network connection.
 pub struct Terminal {
+    #[cfg(test)]
+    pub(super) input_attempts: usize,
     worker: ShellWorker,
     reader: BufReader<Descriptor>,
     output: Drain,
@@ -226,6 +228,8 @@ impl Terminal {
     ) -> Self {
         Self {
             worker,
+            #[cfg(test)]
+            input_attempts: 0,
             reader: BufReader::with_capacity(1024, master),
             output: Drain::Yielded,
             emulator,
@@ -240,6 +244,10 @@ impl Terminal {
 
     /// Make one nonblocking write. The session retains the unwritten suffix.
     pub fn input(&mut self, bytes: &[u8]) -> Result<usize> {
+        #[cfg(test)]
+        {
+            self.input_attempts += 1;
+        }
         match self.reader.get_mut().write(bytes) {
             Ok(0) => bail!("PTY stopped accepting input"),
             Ok(n) => Ok(n),

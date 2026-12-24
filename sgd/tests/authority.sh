@@ -13,6 +13,10 @@ check_callers() {
     shift 3
     local caller="$package/src/caller.rs" cases="$package/tests/authority"
     local check=(cargo check --locked --all-features -p "$package" "$target")
+    cp "$package/src/$root" original.rs
+    if [[ $root == server.rs ]]; then
+        cases+="/terminals"
+    fi
     printf '\n#[path = "caller.rs"]\nmod caller;\n' >> "$package/src/$root"
     cp "$cases/valid.rs" "$caller"
     "${check[@]}"
@@ -44,8 +48,11 @@ check_callers() {
         }
         echo "Checked $(wc -l < actual) rejections for $code in $package"
     done
+    mv original.rs "$package/src/$root"
 }
 
 check_callers sgd main.rs --bin=sgd E0423 E0451 E0599 E0616 E0624 E0308 E0382
+# A new handler below server also sees private names from the parent.
+check_callers sgd server.rs --bin=sgd E0603 E0616 E0624 E0308 E0599 E0382
 # Test both the private grant and the narrower file API from the transfer module.
 check_callers shellguard-network transfer.rs --lib E0277 E0451 E0599 E0616 E0308 E0382
