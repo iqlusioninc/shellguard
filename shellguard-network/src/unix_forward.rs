@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use cap_std::fs::MetadataExt;
 use nix::unistd::Uid;
 use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
-use shellguard_protocol::network::Dials;
+use shellguard_protocol::network::{Connections, Dials};
 use smoltcp::{iface::SocketHandle, socket::tcp::Socket};
 use std::{
     fs::{self, Permissions},
@@ -346,6 +346,7 @@ impl HostWait<'_> {
 pub(super) async fn serve(
     run: &mut Run,
     endpoint: UnixEndpoint,
+    connections: Connections,
     ready_at: impl FnOnce(&Path),
 ) -> Result<()> {
     run.check()?;
@@ -367,8 +368,11 @@ pub(super) async fn serve(
     forward::live(run)?;
 
     let mut relays = Vec::with_capacity(usize::from(LIMIT));
-    let mut dials = Dials::default();
-    run.stack.listener = Some(listen_spec.is_some());
+    // A slot is reusable, but a source port never is. Each endpoint
+    // allocates at most the signed number of private TCP sockets in all.
+    let mut allocated = 0;
+    let mut closing = Vec::new();
+    run.stack.start_unix(listen_spec.is_some(), connections)?;
     let mut _guard = None;
     let mut host = if let Some((path, owner_only_dir)) = listen_spec {
         forward::live(run)?;
@@ -378,18 +382,30 @@ pub(super) async fn serve(
         _guard = Some(guard);
         Some(listener)
     } else {
-        for index in 0..LIMIT {
-            relays.push(Relay::new(run.stack.forward(index)?, None));
-        }
         None
     };
 
     let accept = Arc::new(AcceptReady::default());
     let waker = Waker::from(accept.clone());
     loop {
+        relays.retain(|relay: &Relay| {
+            if relay.retired {
+                closing.push(relay.handle);
+            }
+            !relay.retired
+        });
+        while connect_spec.is_some()
+            && relays.len() < usize::from(LIMIT)
+            && allocated < connections.get()
+        {
+            relays.push(Relay::new(run.stack.forward(allocated)?, None));
+            allocated += 1;
+        }
         run.step().await?;
         forward::live(run)?;
+        closing.retain(|&h| !run.stack.reap(h));
         if let Some(socket) = &host
+            && relays.len() < usize::from(LIMIT)
             && let Poll::Ready(result) = socket.poll_accept(&mut TaskContext::from_waker(&waker))
         {
             accept.0.notify_one();
@@ -399,9 +415,10 @@ pub(super) async fn serve(
                     if check_peer_uid(&stream).is_err() {
                         continue;
                     }
-                    let handle = run.stack.forward(relays.len() as u16)?;
+                    let handle = run.stack.forward(allocated)?;
+                    allocated += 1;
                     relays.push(Relay::new(handle, Some(stream)));
-                    if relays.len() == usize::from(LIMIT) {
+                    if allocated == connections.get() {
                         host = None;
                     }
                 }
@@ -417,20 +434,20 @@ pub(super) async fn serve(
         }
         let mut wait = HostWait::default();
         for (slot, relay) in relays.iter_mut().enumerate() {
-            if relay.retired {
-                continue;
-            }
             forward::live(run)?;
-            let sock = run.stack.tcp(relay.handle);
+            let (sock, dials) = run.stack.relay(relay.handle);
             let connector = connect_spec
                 .as_ref()
-                .map(|(path, same)| (path.as_path(), *same, &mut dials));
+                .map(|(path, same)| (path.as_path(), *same, dials));
             if relay.pump(sock, &run.clock, connector).is_err() {
                 sock.abort();
                 relay.retire();
             }
             if relay.retired {
                 run.check()?;
+                // Refill a slot before sleeping, even if the last accept
+                // consumed the listener's only readiness notification.
+                wait.until = Some(Instant::now());
                 continue;
             }
             if let Some(deadline) = relay.pending {

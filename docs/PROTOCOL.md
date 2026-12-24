@@ -47,7 +47,9 @@ a monotonic clock. Certificate times use Unix seconds.
 The optional [private TCP profile](NETWORK.md#private-wire-profile)
 runs in separate service processes. The client signs the service request
 with its certified SSH identity. The server applies the service's own
-authorization rules. Both endpoints reuse `Welcome` and the
+authorization rules. For agent forwarding the signed service selection
+includes the lifetime connection limit. See the [selection tags and test
+vectors](NETWORK.md#private-wire-profile). Both endpoints reuse `Welcome` and the
 [handover](#handover) messages with independent attachment credentials
 for each direction. This profile defines no new V0.1 messages or login
 permissions. Ordinary receivers continue to require the IPv6 envelope

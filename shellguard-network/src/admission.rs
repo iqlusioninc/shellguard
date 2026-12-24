@@ -9,10 +9,10 @@ use anyhow::{Context, Result, ensure};
 use shellguard_protocol::{
     Hash, Id,
     auth::service::{ServiceChallenge, UnixOperation, UnixServiceChallenge},
-    network::{Effect, Endpoint},
+    network::{Connections, Effect, Endpoint},
     proof::MAX_PROOF,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 enum Authenticated<'a> {
     Tcp(ServiceChallenge<'a>),
@@ -154,7 +154,7 @@ impl Run {
                             UnixOperation::Local | UnixOperation::Remote => {
                                 authority.verify_unix_forward(ctx, &proof)?.into_parts()
                             }
-                            UnixOperation::Agent => {
+                            UnixOperation::Agent(_) => {
                                 authority.verify_agent(ctx, &proof)?.into_parts()
                             }
                         };
@@ -227,7 +227,7 @@ impl Run {
                 _ => anyhow::bail!("local selection differs from approved service"),
             },
             (ApprovedOp::Unix(op), None, Some(path)) => {
-                let is_agent = op == UnixOperation::Agent;
+                let is_agent = matches!(op, UnixOperation::Agent(_));
                 let endpoint = if op.is_listener(client) {
                     UnixEndpoint::Listen {
                         path,
@@ -239,10 +239,9 @@ impl Run {
                         require_same_uid: is_agent,
                     }
                 };
-                if is_agent {
-                    Action::Agent(endpoint)
-                } else {
-                    Action::UnixForward(endpoint)
+                match op {
+                    UnixOperation::Agent(connections) => Action::Agent(endpoint, connections),
+                    UnixOperation::Local | UnixOperation::Remote => Action::UnixForward(endpoint),
                 }
             }
             _ => anyhow::bail!("local selection differs from approved service"),
@@ -256,7 +255,7 @@ impl Run {
 pub(super) enum Action {
     Forward(Endpoint),
     UnixForward(UnixEndpoint),
-    Agent(UnixEndpoint),
+    Agent(UnixEndpoint, Connections),
     Send(PathBuf, u64),
     Publish(PathBuf, u64),
 }
@@ -275,15 +274,16 @@ impl Grant {
     pub(super) async fn execute(self) -> Result<()> {
         let Self { mut run, action } = self;
         run.check()?;
+        let listening = |path: &Path| eprintln!("Listening on unix:{}", path.display());
         match action {
             Action::Forward(endpoint) => {
                 forward::serve(&mut run, endpoint, |addr| eprintln!("Listening on {addr}")).await
             }
-            Action::UnixForward(endpoint) | Action::Agent(endpoint) => {
-                unix_forward::serve(&mut run, endpoint, |path| {
-                    eprintln!("Listening on unix:{}", path.display())
-                })
-                .await
+            Action::UnixForward(endpoint) => {
+                unix_forward::serve(&mut run, endpoint, Connections::default(), listening).await
+            }
+            Action::Agent(endpoint, connections) => {
+                unix_forward::serve(&mut run, endpoint, connections, listening).await
             }
             Action::Send(src, size) => transfer::send(&mut run, &src, size)
                 .await

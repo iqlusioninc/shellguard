@@ -40,8 +40,13 @@ authenticate the backend independently.
 An established service can [move its existing TCP stack](NETWORK.md#roaming-and-rekey)
 after each side proves continuity on the successor handshake. The original
 operation, certificate validity interval, local lease, and connection
-budget still apply. The V0.1 login and handover rules below describe
-ordinary endpoints.
+budget still apply. For an agent forward both operators select the
+[lifetime connection limit](NETWORK.md#agent-connection-limits) before
+authorization. The signed request binds that limit to the operation.
+A higher limit allows more connections from processes sharing the socket.
+One connection can already carry multiple signature requests. The agent
+and its key policies control which requests succeed.
+The V0.1 login and handover rules below describe ordinary endpoints.
 
 ## Security goal and deployment
 

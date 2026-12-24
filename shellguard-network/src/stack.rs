@@ -1,10 +1,13 @@
 //! One isolated IP interface per authorized service. No host routing or forwarding.
 use anyhow::{Result, ensure};
-use shellguard_protocol::{IP_MTU, keys};
+use shellguard_protocol::{
+    IP_MTU, keys,
+    network::{Connections, Dials},
+};
 use smoltcp::{
-    iface::{Config, Interface, SocketHandle, SocketSet},
+    iface::{Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet},
     phy::{self, Device, DeviceCapabilities, Medium},
-    socket::tcp::{Socket, SocketBuffer},
+    socket::tcp::{Socket, SocketBuffer, State},
     time::{Duration, Instant},
     wire::{HardwareAddress, IpCidr, Ipv4Packet, TcpPacket},
 };
@@ -17,12 +20,14 @@ fn address(client: bool) -> Ipv4Addr {
     Ipv4Addr::new(10, 0, 0, if client { 1 } else { 2 })
 }
 
-/// One socket for setup (also the entire file transfer) and up to eight
-/// distinct TCP tuples for a forward. No tuple is ever reassigned.
+/// One socket for setup (also the entire file transfer) with a separate
+/// service port. Approved ports and dial claims survive handovers.
 pub struct Stack {
     client: bool,
     pub binding: [u8; 32],
     pub listener: Option<bool>,
+    connections: Connections,
+    dials: Dials,
     iface: Interface,
     sockets: SocketSet<'static>,
     dev: DeviceIp,
@@ -62,6 +67,8 @@ impl Stack {
             client,
             binding,
             listener: None,
+            connections: Connections::default(),
+            dials: Dials::default(),
             iface,
             sockets,
             dev,
@@ -73,8 +80,34 @@ impl Stack {
         self.sockets.get_mut(h)
     }
 
+    pub fn start_unix(&mut self, listener: bool, connections: Connections) -> Result<()> {
+        ensure!(self.listener.is_none(), "forward already installed");
+        self.listener = Some(listener);
+        self.connections = connections;
+        self.dials = Dials::new(connections);
+        Ok(())
+    }
+
+    pub fn relay(&mut self, h: SocketHandle) -> (&mut Socket<'static>, &mut Dials) {
+        (self.sockets.get_mut(h), &mut self.dials)
+    }
+
+    // TCP may still owe a FIN acknowledgment in TIME-WAIT or a reset
+    // after abort(). Let smoltcp finish before releasing the buffers.
+    pub fn reap(&mut self, h: SocketHandle) -> bool {
+        let socket = self.tcp(h);
+        if socket.state() != State::Closed || socket.remote_endpoint().is_some() {
+            return false;
+        }
+        self.sockets.remove(h);
+        true
+    }
+
     pub fn forward(&mut self, index: u16) -> Result<SocketHandle> {
-        ensure!(index < LIMIT, "connection budget exhausted");
+        ensure!(
+            index < self.connections.get(),
+            "connection budget exhausted"
+        );
         let mut sock = socket();
         if self.listener == Some(true) {
             sock.connect(
@@ -105,7 +138,7 @@ impl Stack {
         let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
             return false;
         };
-        shellguard_protocol::network::admits(
+        self.connections.admits(
             self.client,
             outbound,
             self.listener,
@@ -127,8 +160,61 @@ impl Stack {
         self.dev.tx.clear();
     }
 
+    // A new LISTEN socket can precede a live connection in the socket
+    // set. Don't let a duplicate SYN consume it, or send a reset when
+    // all eight relays are busy. TCP will retry a dropped fresh SYN.
+    fn defer_syn(&self, packet: &[u8]) -> bool {
+        let Ok(ip) = Ipv4Packet::new_checked(packet) else {
+            return true;
+        };
+        let Ok(tcp) = TcpPacket::new_checked(ip.payload()) else {
+            return true;
+        };
+        if tcp.dst_port() != SERVICE || !tcp.syn() {
+            return false;
+        }
+        let source = tcp.src_port();
+        if self.dials.spent(source) {
+            return true;
+        }
+        let mut available = false;
+        for (h, _) in self.sockets.iter() {
+            if h == self.setup {
+                continue;
+            }
+            let socket = self.sockets.get::<Socket>(h);
+            if socket.remote_endpoint().is_some_and(|ep| ep.port == source) {
+                return true;
+            }
+            available |= socket.state() == State::Listen;
+        }
+        !available
+    }
+
     pub fn poll(&mut self, now: Instant) {
-        self.iface.poll(now, &mut self.dev, &mut self.sockets);
+        if self.connections.get() <= LIMIT || self.listener != Some(false) {
+            self.iface.poll(now, &mut self.dev, &mut self.sockets);
+            return;
+        }
+        // Check each SYN against the result of the previous packet,
+        // including duplicates delivered in the same receive burst.
+        self.iface.poll_maintenance(now);
+        while let Some(packet) = self.dev.rx.front() {
+            if self.defer_syn(packet) {
+                self.dev.rx.pop_front();
+            } else if self
+                .iface
+                .poll_ingress_single(now, &mut self.dev, &mut self.sockets)
+                == PollIngressSingleResult::None
+            {
+                break;
+            }
+        }
+        while self
+            .iface
+            .poll_egress(now, &mut self.dev, &mut self.sockets)
+            != PollResult::None
+        {}
     }
 
     /// Return the earliest time the reactor needs to drive private TCP again.
@@ -278,5 +364,70 @@ fn early_wrong_binding_and_spoofed_syn_never_enter_the_queue() -> Result<()> {
         b.input(a.binding, &syn);
     }
     assert_eq!(b.dev.rx.len(), BURST);
+    Ok(())
+}
+
+#[test]
+fn duplicate_syn_cannot_consume_a_slot_and_fresh_syn_can_retry() -> Result<()> {
+    let mut listener = Stack::new(false, [1; 32])?;
+    let mut connector = Stack::new(true, [1; 32])?;
+    let budget = Connections::new(10).unwrap();
+    listener.start_unix(true, budget)?;
+    connector.start_unix(false, budget)?;
+    let first = connector.forward(0)?;
+    let second = connector.forward(1)?;
+    for index in 7..10 {
+        listener.forward(index)?;
+    }
+    assert!(listener.forward(10).is_err());
+    listener.poll(Instant::ZERO);
+    let syns: Vec<_> = std::iter::from_fn(|| listener.output()).collect();
+    assert_eq!(syns.len(), 3);
+    let burst = |connector: &mut Stack, indices: &[usize]| {
+        for &index in indices {
+            connector.input(connector.binding, &syns[index]);
+        }
+        connector.poll(Instant::ZERO);
+        std::iter::from_fn(|| connector.output())
+            .filter(|ip| ip[20..22] == SERVICE.to_be_bytes())
+            .collect::<Vec<_>>()
+    };
+    // Only two free slots. The last fresh SYN must be retried.
+    let replies = burst(&mut connector, &[1, 1, 0, 2]);
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        let ip = Ipv4Packet::new_checked(&reply)?;
+        let tcp = TcpPacket::new_checked(ip.payload())?;
+        assert!(tcp.syn() && tcp.ack() && !tcp.rst());
+    }
+    assert_eq!(
+        connector.tcp(first).remote_endpoint().unwrap().port,
+        FIRST + 8
+    );
+    assert_eq!(
+        connector.tcp(second).remote_endpoint().unwrap().port,
+        FIRST + 7
+    );
+
+    // Even a failed dial spends the source across handover. Keep the
+    // aborted socket until TCP has sent the reset, then reuse its slot.
+    assert!(connector.dials.claim(FIRST + 8));
+    connector.tcp(first).abort();
+    assert!(!connector.reap(first));
+    connector.poll(Instant::ZERO);
+    assert!(connector.output().is_some());
+    assert!(connector.reap(first));
+    connector.discard_packets();
+    connector.binding = [2; 32];
+    let replacement = connector.forward(2)?;
+    assert!(connector.start_unix(false, budget).is_err());
+    assert!(!connector.dials.claim(FIRST + 8));
+    assert!(burst(&mut connector, &[0, 1]).is_empty());
+    assert_eq!(connector.tcp(replacement).state(), State::Listen);
+    assert_eq!(burst(&mut connector, &[2]).len(), 1);
+    assert_eq!(
+        connector.tcp(replacement).remote_endpoint().unwrap().port,
+        FIRST + 9
+    );
     Ok(())
 }

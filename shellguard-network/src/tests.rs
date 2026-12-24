@@ -749,11 +749,18 @@ fn only_one_operation_and_exact_signed_intent() -> Result<()> {
         &["--upload", "path"],
         &["-R", spec, "--bytes", "9"],
         &["--upload", "u", "--download", "d", "--bytes", "9"],
+        &["-R", spec, "--agent-connections", "16"],
+        &["--unix-remote", "u", "--agent-connections", "8"],
+        &["--agent", "a", "--agent-connections", "0"],
+        &["--agent", "a", "--agent-connections", "257"],
     ] {
-        assert!(parse(bad).is_err());
+        assert!(parse(bad).is_err(), "accepted {bad:?}");
     }
     let mut changed = parse(&["--upload", "u", "--bytes", "5"])?;
     changed.try_update_from(["network", "-L", spec])?;
+    assert!(changed.request().is_err());
+    let mut changed = parse(&["--agent", "a", "--agent-connections", "16"])?;
+    changed.unix_remote = changed.agent.take();
     assert!(changed.request().is_err());
     for lease in ["0", "86401"] {
         assert!(parse(&["-L", spec, "--lease-seconds", lease]).is_err());
@@ -766,6 +773,13 @@ fn only_one_operation_and_exact_signed_intent() -> Result<()> {
     for (args, expected) in [
         (&["-L", spec][..], &b"L\x1f\x90\x0b\xb8abc"[..]),
         (&["-R", spec], &b"R\x1f\x90\x0b\xb8abc"[..]),
+        (&["--agent", "a"], b"Aabc"),
+        (&["--agent", "a", "--agent-connections", "8"], b"Aabc"),
+        (&["--agent", "a", "--agent-connections", "1"], b"B\0\x01abc"),
+        (
+            &["--agent", "a", "--agent-connections", "256"],
+            b"B\x01\0abc",
+        ),
         (
             &["--upload", "u", "--bytes", "5"],
             &b"U\0\0\0\0\0\0\0\x05abc"[..],
@@ -1048,6 +1062,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: listen_path.clone(),
                 owner_only_dir: false,
             },
+            network::Connections::default(),
             |_| {
                 let _ = ready_tx.send(());
             },
@@ -1061,6 +1076,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: backend_path.clone(),
                 require_same_uid: false,
             },
+            network::Connections::default(),
             |_| {},
         )
         .await
@@ -1104,6 +1120,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: remote_backend_path.clone(),
                 require_same_uid: false,
             },
+            network::Connections::default(),
             |_| {},
         )
         .await
@@ -1115,6 +1132,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: remote_listen_path.clone(),
                 owner_only_dir: false,
             },
+            network::Connections::default(),
             |_| {
                 let _ = ready_tx.send(());
             },
@@ -1164,6 +1182,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: real_agent_path.clone(),
                 require_same_uid: true,
             },
+            network::Connections::default(),
             |_| {},
         )
         .await
@@ -1175,6 +1194,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: fwd_agent_path.clone(),
                 owner_only_dir: true,
             },
+            network::Connections::default(),
             |_| {
                 let _ = ready_tx.send(());
             },
@@ -1208,5 +1228,64 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
         res = client_task => res?,
         res = server_task => res?,
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn agent_handover_preserves_the_approved_window_and_spent_ports() -> Result<()> {
+    use smoltcp::iface::SocketHandle;
+
+    async fn drive(run: &mut Run, h: SocketHandle, receiving: bool) -> Result<()> {
+        loop {
+            run.step().await?;
+            let socket = run.stack.tcp(h);
+            if socket.state() == State::Established && (!receiving || socket.can_recv()) {
+                return Ok(());
+            }
+            run.wait(None).await?;
+        }
+    }
+
+    let (mut client, mut server) =
+        pair(&["--agent", "sock", "--agent-connections", "10"], false).await?;
+    let approved = network::Connections::new(10).unwrap();
+    client.stack.start_unix(false, approved)?;
+    server.stack.start_unix(true, approved)?;
+    let connector = client.stack.forward(0)?;
+    let listener = server.stack.forward(8)?;
+    let old = client.stack.binding;
+    let start = client.clock.start;
+    timeout(Duration::from_secs(5), async {
+        tokio::try_join!(
+            drive(&mut client, connector, false),
+            drive(&mut server, listener, false)
+        )?;
+        let (socket, dials) = client.stack.relay(connector);
+        let source = socket.remote_endpoint().unwrap().port;
+        assert_eq!(source, network::FIRST + 8);
+        assert!(dials.claim(source));
+        // Leave data on the ninth stream across a genuine binding change.
+        queue_response(&mut client, &mut server).await?;
+        assert_eq!(server.stack.tcp(listener).send_slice(b"after")?, 5);
+        let (tx, rx) = oneshot::channel();
+        tokio::try_join!(pump_until(&mut server, rx), async {
+            drive(&mut client, connector, true).await?;
+            let (socket, dials) = client.stack.relay(connector);
+            let mut buf = [0; 5];
+            assert_eq!(socket.recv_slice(&mut buf)?, 5);
+            assert_eq!(&buf, b"after");
+            assert!(!dials.claim(source));
+            assert!(dials.claim(source + 1));
+            assert!(!dials.claim(source + 2));
+            tx.send(()).unwrap();
+            Ok::<_, anyhow::Error>(())
+        })?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await??;
+    assert_ne!(client.stack.binding, old);
+    assert_eq!(client.stack.binding, server.stack.binding);
+    assert_eq!(client.clock.start, start);
+    assert!(server.stack.forward(10).is_err());
     Ok(())
 }

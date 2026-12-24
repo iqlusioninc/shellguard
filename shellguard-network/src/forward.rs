@@ -283,7 +283,6 @@ pub(super) async fn serve(
     // An early service SYN is dropped by the setup-only policy. TCP can
     // retransmit after both ends have processed the readiness exchange.
     let mut relays = Vec::with_capacity(usize::from(LIMIT));
-    let mut dials = Dials::default();
     run.stack.listener = Some(host.is_some());
     let mut host = if let Some(socket) = host {
         live(run)?;
@@ -337,8 +336,8 @@ pub(super) async fn serve(
                 continue;
             }
             live(run)?;
-            let sock = run.stack.tcp(relay.handle);
-            let connector = target.map(|port| (port, &mut dials));
+            let (sock, dials) = run.stack.relay(relay.handle);
+            let connector = target.map(|port| (port, dials));
             if relay.pump(sock, &run.clock, connector).is_err() {
                 sock.abort();
                 relay.retire();
