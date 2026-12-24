@@ -2,11 +2,13 @@
 
 ## OSC 7577 resume policy
 
-[resume.shk](resume.shk) answers one question. May an authenticated
-report on an opted-in PTY replace or clear its resume hint? Both operations
-share the previous timestamp and sequence, including after a clear. A set
-also needs an exact match in local policy. The window is half-open with
-width 61 seconds, so age 60 passes and age 61 fails.
+[resume.shk](resume.shk) answers one question: may an authenticated
+report on an opted-in PTY replace or clear its resume hint?
+
+Both operations share the previous timestamp and sequence, including
+after a clear. A set also needs an exact match in local policy. The
+window is half-open with width 61 seconds, so age 60 passes and age 61
+fails.
 
 The [parser comparison](../shikaku.rs) feeds signed reports to the real
 streaming parser. It computes expected history from the generated inputs
