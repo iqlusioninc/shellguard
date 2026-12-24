@@ -12,7 +12,7 @@ fn shikaku_matches_resume_transition() {
     let [clear, enrolled] = flags;
     let words = kani::any::<[u64; 5]>();
     let [time, now, last_time, last_seq, seq] = words;
-    let bytes: &[u8; 44] = include_bytes!("../../../tests/shikaku/resume.shk");
+    let bytes: &[u8; 44] = include_bytes!("../../../tests/shikaku/resume.shkc");
     let policy = Program::validate(bytes).unwrap();
     let expected = policy
         .evaluate(

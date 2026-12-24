@@ -1,37 +1,31 @@
 # Terminal and status policies
 
+Read the predicates first. The `entry` block at the end of each policy
+maps the named inputs to the slots supplied by the Rust harness.
+
 ## Terminal effects
 
-The [source](terminal.shk) and [bytecode](terminal.shkc) compare the
-original instance and driver generation with the current PTY, occupancy
-and half-open certificate interval. See [proof bounds](../../../docs/KANI.md#terminal-lifetimes).
-The program occupies 42 bytes and takes 19 instructions.
+[terminal.shk](terminal.shk) asks whether the admitted driver can still
+affect or observe this PTY. A replacement terminal can reuse a name.
+A replacement driver can take over the same terminal. Check both the
+instance and the generation, then check the certificate at the current
+Unix second. A vacant terminal or an unavailable clock denies access.
 
-Regenerate with Shikaku at `ff5c320837fed07a589591936617348af298fd72b182903bdaecf4eb5f3d7a63`.
-From its `lean` directory, set `fixture` to the absolute path of this
-directory and run
+The [Rust comparison](../../src/session/authority/proofs.rs) evaluates
+[42 bytes](terminal.shkc) in 19 instructions. Keep the availability and
+identity checks grouped so the compiler emits the same conjunctions.
+See the [proof bounds](../../../docs/KANI.md#terminal-lifetimes).
 
-```sh
-lake build
-lake env lean --run Main.lean compile "$fixture/terminal.shk" ../terminal.shkc
-cmp ../terminal.shkc "$fixture/terminal.shkc"
-(cd "$fixture" && sha256sum terminal.shk terminal.shkc)
-```
+## Status disclosure
 
-The older status fixture below uses the original extensions.
-
-## Status disclosure fixture
-
-[status.shikaku](status.shikaku) is the [Shikaku example][source] at
-`d0ff4f376c352276aa1caa31b7198a6e54f8210221b7cf6471360d10c08bb13e`.
+[status.shk](status.shk) matches the [upstream example][source].
 The policy and its compiled form are from The Shikaku Developers,
 under [Apache-2.0](../../../LICENSE-APACHE).
 
-The program answers one question at one instant: may this reader
-observe a summary of this job? The [Lean theorem][proof] relates these
-72 bytes, executed by the Lean VM with a budget of 34 instructions, to
-the independent [authorization relation][relation]. It does not prove
-the Rust interpreter, the test's input mapping, or ShellGuard correct.
+May this reader observe a summary of this job now? The [Lean theorem][proof]
+relates the [72 bytes](status.shkc), executed by the Lean VM with a budget
+of 34 instructions, to the independent [authorization relation][relation].
+The Rust interpreter, host input mapping, and server are outside that proof.
 
 The [Kani comparisons](../../../docs/KANI.md#comparing-status-decisions-with-shikaku)
 check this fixed program with the Rust interpreter on every fact
@@ -73,26 +67,31 @@ cutoff selection or eviction. Gap offsets and verification results are
 synthetic. These tests exclude the daemon's signal handler, transport
 and actual byte delivery.
 
-## Check the fixture
+## Check both policies
 
-From the pinned Shikaku checkout's `lean` directory, set `fixture` to
-the absolute path of this directory in ShellGuard. Run:
+Use [Shikaku at ff5c320](https://github.com/shikaku-lang/shikaku/tree/ff5c320837fed07a589591936617348af298fd72b182903bdaecf4eb5f3d7a63)
+with Lean 4.37.1. From its `lean` directory, set `fixture` to the absolute
+path of this directory in ShellGuard. Build into `.lake` to keep the
+checked-in programs intact for comparison.
 
 ```sh
 lake build
-cmp ../examples/status.shikaku "$fixture/status.shikaku"
-lake env lean --run Main.lean compile ../examples/grant.shikaku ../grant.shk
-lake env lean --run Main.lean compile "$fixture/status.shikaku" ../status.shk
-lake env lean --run Check.lean --binaries ../grant.shk ../status.shk
-cmp ../status.shk "$fixture/status.shk"
-(cd "$fixture" && sha256sum status.shikaku status.shk)
+cmp ../examples/status.shk "$fixture/status.shk"
+lake env lean --run Main.lean compile ../examples/grant.shk .lake/grant.shkc
+lake env lean --run Main.lean compile "$fixture/status.shk" .lake/status.shkc
+lake env lean --run Main.lean compile "$fixture/terminal.shk" .lake/terminal.shkc
+lake env lean --run Check.lean --binaries .lake/grant.shkc .lake/status.shkc
+cmp .lake/status.shkc "$fixture/status.shkc"
+cmp .lake/terminal.shkc "$fixture/terminal.shkc"
+(cd "$fixture" && sha256sum status.shk status.shkc terminal.shk terminal.shkc)
 ```
 
 The [protocol workflow](../../../.github/workflows/shellguard-protocol.yml)
-pins both files to catch drift without installing Lean. For an intentional
-update, review the source, entry slots, proof, and instruction budget
-together. Update the pins only after the comparisons above pass.
+pins each source and binary to catch drift without installing Lean. Review
+the entry slots, proofs, and instruction budgets before updating any pins.
 The normal ShellGuard test run needs only Cargo.
+
+## Status negative controls
 
 To check that the comparison catches a disagreement, use a disposable
 copy. Delete `require !facts.revoked;` from its source, compile that
@@ -107,6 +106,6 @@ Require a counterexample to the evaluation assertion. A build failure,
 a checksum mismatch or an unreachable cover does not count. Discard
 the changed files.
 
-[source]: https://github.com/shikaku-lang/shikaku/blob/d0ff4f376c352276aa1caa31b7198a6e54f8210221b7cf6471360d10c08bb13e/examples/status.shikaku
-[proof]: https://github.com/shikaku-lang/shikaku/blob/d0ff4f376c352276aa1caa31b7198a6e54f8210221b7cf6471360d10c08bb13e/lean/Shikaku/Status.lean#L94
-[relation]: https://github.com/shikaku-lang/shikaku/blob/d0ff4f376c352276aa1caa31b7198a6e54f8210221b7cf6471360d10c08bb13e/lean/Shikaku/Reference.lean#L62
+[source]: https://github.com/shikaku-lang/shikaku/blob/ff5c320837fed07a589591936617348af298fd72b182903bdaecf4eb5f3d7a63/examples/status.shk
+[proof]: https://github.com/shikaku-lang/shikaku/blob/ff5c320837fed07a589591936617348af298fd72b182903bdaecf4eb5f3d7a63/lean/Shikaku/Status.lean#L94
+[relation]: https://github.com/shikaku-lang/shikaku/blob/ff5c320837fed07a589591936617348af298fd72b182903bdaecf4eb5f3d7a63/lean/Shikaku/Reference.lean#L62

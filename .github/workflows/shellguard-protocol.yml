@@ -53,26 +53,26 @@ jobs:
         working-directory: shellguard-protocol/tests/shikaku
         run: |
           sha256sum --check <<'EOF'
-          ead97d60a0dde6dc26c561222b430d4657333691624ac8e5e3de2beaff7c061c  confirmed.shk
+          8f7bdf80bcc07e84c6fa4ec8e7d83873f2d97435b8afa919e3846f6bfd88a414  confirmed.shk
           3745008ca17cc8cf8d861ed2a648739c032cdf797838211588e5fb2b7535686f  confirmed.shkc
           1d6b8ae9b2f51cc7aa01fe88a1d6ab4baf11512937c4a04564b805545821b145  effect.shk
           a4316bbbb65421bb13f20fd1cd0f308c2997de220db190d29bbb849f2d726243  effect.shkc
-          36a37d2f701b3df2dea4694a9053602538be58d675360a70fa139c382e435126  live.shk
+          62f66ca687f9ff97b75abadaf32c7930a563cecb70087d36e4a89b59a2210dc0  live.shk
           b97b4ae4c9cf1a5966e7416cc52a5d6c609f9393adac8438204c15fe9df83981  live.shkc
           73cef17483354c1ed3e123ad9f99d04534386b77d4cabdd88c287b1ff2f749bc  network.shk
           2aba0881b9b9d7aad3fd135b3280caff69423c01487283693f97d5e56104fa9a  network.shkc
           179bbdf3c7c7e31e2891d9e6de4bdabdeb51242013124151646d9e016d64e0ce  permissions.shk
           2ff1d630ddd3c65d9cf029696d8b22929070ee633dce31dc9467bd3ecdfe2609  permissions.shkc
-          5f9f86136923cc319e8c87205e9807c4538db03343ace93f03e9591abf1037a6  resume.shikaku
-          97c73ca346a978b3b61156d27fa4d20c1812da2364a60a5d009c8ea02aaa7167  resume.shk
+          5f9f86136923cc319e8c87205e9807c4538db03343ace93f03e9591abf1037a6  resume.shk
+          97c73ca346a978b3b61156d27fa4d20c1812da2364a60a5d009c8ea02aaa7167  resume.shkc
           EOF
       - name: Check the status and terminal Shikaku policies and bytecode
         working-directory: shellguard-server/tests/shikaku
         run: |
           sha256sum --check <<'EOF'
-          400a5287e3cb5c3c92061c60f62e9e6fa08e86b31c129e8d6ca4b2797f671f0c  status.shikaku
-          0faaa63d7339f0b5fc046fabd202492c8d20a4908ad72ff90041edd530a0c845  status.shk
-          191deee2117ca6032a64bbb9829b4d7c2fedc375af72ffd4f6487c3f055f5b07  terminal.shk
+          f8d7c9dfc591a4922efbdc87da7bbe2f6638f1af8377bd946b56990d6414f579  status.shk
+          0faaa63d7339f0b5fc046fabd202492c8d20a4908ad72ff90041edd530a0c845  status.shkc
+          53785bb94f242e37f7dd6855bb007d10f35a873266f9ac399a6a2110d98eebde  terminal.shk
           fd660cea718f524fbd7260f47d2ebc7aef63b080f7d4ede5c25efa608f59d5af  terminal.shkc
           EOF
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31

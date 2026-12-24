@@ -162,6 +162,23 @@ access. Reusing a name must never resurrect authority.**
   review the independent Shikaku policy, its Kani comparison and the
   reachable covers in `scripts/kani.sh` together.
 
+## Write Shikaku policies in the high-level syntax
+
+Use only Shikaku's named syntax for new or revised policies. Start with
+[the terminal policy](shellguard-server/tests/shikaku/terminal.shk).
+A reviewer should be able to read the decision before looking at the
+Rust harness. Write `require current.generation == approved.generation;`
+and keep VM slot numbers in `entry`. Use distinct types for quantities
+that must never be compared.
+
+Keep the policy independent of the implementation. If a rule cannot be
+expressed directly, extend Shikaku first. Never move the decision into
+a Boolean supplied by the code under test.
+
+Keep source in `.shk` and compiler output in `.shkc`. Rebuild with the
+pinned compiler and compare the bytes before updating CI hashes. A
+syntax-only change must preserve the program, slot mapping, and budget.
+
 ## Security boundaries
 
 - Use [DESIGN.md](docs/DESIGN.md) when changing authentication, session policy, PTY

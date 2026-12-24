@@ -1,0 +1,2 @@
+*.shk text eol=lf linguist-language=Rust
+*.shkc binary

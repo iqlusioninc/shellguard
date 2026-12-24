@@ -1,7 +1,25 @@
-; May private TCP resume on the actual sending binding?
-; Flag 0 says it exists. Each binding occupies two 16-byte ID slots.
-; IDs 0/1 are confirmed by our receipt, 2/3 by our verification of the
-; peer's proof, and 4/5 identify the local sending binding.
-(and flag:0
-  (and (and (eq.id id:0 id:4) (eq.id id:1 id:5))
-       (and (eq.id id:2 id:4) (eq.id id:3 id:5))))
+// Both handover decisions must identify the current sending binding.
+struct Binding { first: id, second: id }
+struct State { present: bool }
+
+predicate confirmed(state: State, outgoing: Binding, incoming: Binding, observed: Binding) {
+    require state.present;
+    require matches(outgoing, observed);
+    require matches(incoming, observed);
+}
+
+// Each VM identifier holds 16 bytes of the 32-byte binding.
+predicate matches(a: Binding, b: Binding) {
+    require a.first == b.first;
+    require a.second == b.second;
+}
+
+entry confirmed {
+    state.present = flag:0;
+    outgoing.first = id:0;
+    outgoing.second = id:1;
+    incoming.first = id:2;
+    incoming.second = id:3;
+    observed.first = id:4;
+    observed.second = id:5;
+}
