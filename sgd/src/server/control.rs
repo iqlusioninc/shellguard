@@ -12,6 +12,7 @@ use crate::{
 use anyhow::Result;
 use shellguard_protocol::{
     Id, LoginReply, Msg, Scope, Selector, SessionInfo, SessionRequest,
+    auth::Owner,
     control::{
         CONTROL_SLOT_BASE, ControlMsg, ControlReply, ControlRequest, MAX_CAPTURE_CHUNK,
         MAX_CLIPBOARD_CHUNK, MAX_CONTROL_ATTACHMENTS, MAX_SHARED_VIEWERS, SHARED_SLOT_BASE,
@@ -37,9 +38,29 @@ pub(crate) struct AuxPolicy {
     pub allow_open_url: bool,
 }
 
+// Resolve the selector exactly once, while applying the signed request.
+// Retaining this token prevents allocation reuse, even for the same owner.
+struct Target {
+    instance: Arc<()>,
+    owner: Owner,
+}
+
+impl Target {
+    fn authorize(shell: &Shell, owner: Owner) -> Option<Self> {
+        (shell.owner == owner).then(|| Self {
+            instance: Arc::clone(&shell.instance),
+            owner,
+        })
+    }
+
+    fn matches(&self, shell: &Shell) -> bool {
+        Arc::ptr_eq(&self.instance, &shell.instance) && self.owner == shell.owner
+    }
+}
+
 pub(super) struct SharedViewer {
     pub slot: u8,
-    pub shell_number: u8,
+    target: Target,
     pub read_only: bool,
     pub scope: Scope,
     pub binding: ReplyPath,
@@ -61,13 +82,11 @@ pub(super) enum ControlBody {
         data: Vec<u8>,
     },
     SendInput {
-        shell_number: u8,
         len: u16,
         digest: [u8; 32],
         written: usize,
     },
     Wait {
-        shell_number: u8,
         kind: WaitKind,
         baseline_prompt: u64,
         baseline_rev: u64,
@@ -77,6 +96,7 @@ pub(super) enum ControlBody {
 }
 
 pub(super) struct ControlOp {
+    target: Target,
     pub slot: u8,
     pub scope: Scope,
     pub binding: ReplyPath,
@@ -139,6 +159,7 @@ impl Sessions {
                     }
                 };
                 let shell = Shell {
+                    instance: Default::default(),
                     number,
                     name,
                     owner: grant.owner,
@@ -168,9 +189,9 @@ impl Sessions {
                 let Some(idx) = find_shell_index(&self.shells, target) else {
                     return Ok(Admission::Reply(LoginReply::Unavailable));
                 };
-                if self.shells[idx].owner != grant.owner {
+                let Some(target) = Target::authorize(&self.shells[idx], grant.owner) else {
                     return Ok(Admission::Reply(LoginReply::Denied));
-                }
+                };
                 let Some(slot) = (0..MAX_CONTROL_ATTACHMENTS as u8)
                     .map(|i| CONTROL_SLOT_BASE + i)
                     .find(|s| !self.control_ops.iter().any(|c| c.slot == *s))
@@ -187,6 +208,7 @@ impl Sessions {
                 let id = random()?;
                 let key = Arc::new(HandoverKey::generate()?);
                 self.control_ops.push(ControlOp {
+                    target,
                     slot,
                     scope: Scope { id, epoch: 0 },
                     binding: grant.binding,
@@ -206,9 +228,9 @@ impl Sessions {
                 let Some(idx) = find_shell_index(&self.shells, target) else {
                     return Ok(Admission::Reply(LoginReply::Unavailable));
                 };
-                if self.shells[idx].owner != grant.owner {
+                let Some(target) = Target::authorize(&self.shells[idx], grant.owner) else {
                     return Ok(Admission::Reply(LoginReply::Denied));
-                }
+                };
                 if self.shells[idx].session.pending().is_some() {
                     return Ok(Admission::Reply(LoginReply::Busy));
                 }
@@ -218,10 +240,10 @@ impl Sessions {
                 else {
                     return Ok(Admission::Reply(LoginReply::Full));
                 };
-                let shell_number = self.shells[idx].number;
                 let id = random()?;
                 let key = Arc::new(HandoverKey::generate()?);
                 self.control_ops.push(ControlOp {
+                    target,
                     slot,
                     scope: Scope { id, epoch: 0 },
                     binding: grant.binding,
@@ -230,7 +252,6 @@ impl Sessions {
                     confirmed: false,
                     contact: Instant::now(),
                     body: ControlBody::SendInput {
-                        shell_number,
                         len,
                         digest: want,
                         written: 0,
@@ -246,9 +267,9 @@ impl Sessions {
                 let Some(idx) = find_shell_index(&self.shells, target) else {
                     return Ok(Admission::Reply(LoginReply::Unavailable));
                 };
-                if self.shells[idx].owner != grant.owner {
+                let Some(target) = Target::authorize(&self.shells[idx], grant.owner) else {
                     return Ok(Admission::Reply(LoginReply::Denied));
-                }
+                };
                 let Some(slot) = (0..MAX_CONTROL_ATTACHMENTS as u8)
                     .map(|i| CONTROL_SLOT_BASE + i)
                     .find(|s| !self.control_ops.iter().any(|c| c.slot == *s))
@@ -256,13 +277,13 @@ impl Sessions {
                     return Ok(Admission::Reply(LoginReply::Full));
                 };
                 let sh = &self.shells[idx];
-                let shell_number = sh.number;
                 let baseline_prompt = sh.terminal.prompt_seq();
                 let baseline_rev = sh.terminal.signals().rev;
                 let id = random()?;
                 let key = Arc::new(HandoverKey::generate()?);
                 let now = Instant::now();
                 self.control_ops.push(ControlOp {
+                    target,
                     slot,
                     scope: Scope { id, epoch: 0 },
                     binding: grant.binding,
@@ -271,7 +292,6 @@ impl Sessions {
                     confirmed: false,
                     contact: now,
                     body: ControlBody::Wait {
-                        shell_number,
                         kind,
                         baseline_prompt,
                         baseline_rev,
@@ -297,22 +317,21 @@ impl Sessions {
                 let Some(idx) = shell_idx else {
                     return Ok(Admission::Reply(LoginReply::Unavailable));
                 };
-                if self.shells[idx].owner != grant.owner {
+                let Some(target) = Target::authorize(&self.shells[idx], grant.owner) else {
                     return Ok(Admission::Reply(LoginReply::Denied));
-                }
+                };
                 let Some(slot) = (0..MAX_SHARED_VIEWERS as u8)
                     .map(|i| SHARED_SLOT_BASE + i)
                     .find(|s| !self.shared_viewers.iter().any(|v| v.slot == *s))
                 else {
                     return Ok(Admission::Reply(LoginReply::Full));
                 };
-                let shell_number = self.shells[idx].number;
                 let id = random()?;
                 let key = Arc::new(HandoverKey::generate()?);
                 let now = Instant::now();
                 self.shared_viewers.push(SharedViewer {
                     slot,
-                    shell_number,
+                    target,
                     read_only,
                     scope: Scope { id, epoch: 0 },
                     binding: grant.binding,
@@ -449,7 +468,7 @@ impl Sessions {
         self.shared_viewers.retain(|v| {
             v.validity.contains(now)
                 && mono.duration_since(v.contact) < QUIET * 4
-                && self.shells.iter().any(|s| s.number == v.shell_number)
+                && self.shells.iter().any(|s| v.target.matches(s))
         });
         self.control_ops.retain(|c| {
             c.validity.contains(now)
@@ -554,7 +573,6 @@ impl Sessions {
                     }
                     (
                         ControlBody::SendInput {
-                            shell_number,
                             len,
                             digest: want,
                             written,
@@ -565,7 +583,7 @@ impl Sessions {
                             send_reply = Some(Msg::Control(scope, ControlMsg::SendAck));
                         } else if bytes.len() == usize::from(*len) && digest(bytes) == *want {
                             if let Some(shell) =
-                                self.shells.iter_mut().find(|s| s.number == *shell_number)
+                                self.shells.iter_mut().find(|s| op.target.matches(s))
                             {
                                 if shell.session.pending().is_none() {
                                     let n = shell.terminal.input(&bytes[*written..])?;
@@ -584,7 +602,6 @@ impl Sessions {
                     }
                     (
                         ControlBody::Wait {
-                            shell_number,
                             kind,
                             baseline_prompt,
                             baseline_rev,
@@ -594,9 +611,7 @@ impl Sessions {
                         ControlMsg::WaitPoll,
                     ) => {
                         if *outcome == WaitOutcome::Pending {
-                            if let Some(shell) =
-                                self.shells.iter().find(|s| s.number == *shell_number)
-                            {
+                            if let Some(shell) = self.shells.iter().find(|s| op.target.matches(s)) {
                                 let now = Instant::now();
                                 if *kind == WaitKind::Prompt
                                     && shell.terminal.prompt_seq() > *baseline_prompt
@@ -684,8 +699,7 @@ impl Sessions {
             }
             v.confirmed = true;
             v.contact = Instant::now();
-            let Some(shell_idx) = self.shells.iter().position(|s| s.number == v.shell_number)
-            else {
+            let Some(shell_idx) = self.shells.iter().position(|s| v.target.matches(s)) else {
                 detach = true;
                 response = Some(Msg::Closed(scope, 0));
                 return self.finish_shared_msg(link, binding, pos, detach, response);
@@ -714,10 +728,7 @@ impl Sessions {
                 }
                 Msg::Resize(_, seq, cols, rows) => {
                     let primary_same = self.active.is_some()
-                        && self
-                            .shells
-                            .last()
-                            .is_some_and(|s| s.number == v.shell_number);
+                        && self.shells.last().is_some_and(|s| v.target.matches(s));
                     if !v.read_only && !primary_same && seq == v.input_seq + 1 {
                         let _ = self.shells[shell_idx].terminal.resize(cols, rows);
                         v.input_seq = seq;
@@ -729,9 +740,10 @@ impl Sessions {
                     if v.read_only || self.active.is_some() {
                         response = Some(Msg::Unavailable(scope));
                     } else {
-                        self.shells.remove(shell_idx);
-                        detach = true;
-                        response = Some(Msg::Closed(scope, 0));
+                        let accepted = v.input_seq;
+                        self.discard(shell_idx);
+                        binding.send(link, Msg::Closed(scope, accepted))?;
+                        return Ok(true);
                     }
                 }
                 _ => {}
@@ -777,19 +789,23 @@ impl Sessions {
         Ok(true)
     }
 
-    pub(super) fn notify_wait_exit(&mut self, shell_number: u8) {
-        for op in &mut self.control_ops {
-            if let ControlBody::Wait {
-                shell_number: target,
-                outcome,
-                ..
-            } = &mut op.body
-                && *target == shell_number
-                && *outcome == WaitOutcome::Pending
-            {
-                *outcome = WaitOutcome::Exited;
+    // Revoke every path to the retired PTY before a new login can
+    // reuse its labels, even in the same receive batch. A wait retains
+    // only its authorized final outcome.
+    pub(super) fn retire_control(&mut self, shell: &Shell) {
+        self.shared_viewers.retain(|v| !v.target.matches(shell));
+        self.control_ops.retain_mut(|op| {
+            if !op.target.matches(shell) {
+                return true;
             }
-        }
+            if let ControlBody::Wait { outcome, .. } = &mut op.body {
+                if *outcome == WaitOutcome::Pending {
+                    *outcome = WaitOutcome::Exited;
+                }
+                return true;
+            }
+            false
+        });
     }
 
     pub(super) fn poll_control(&mut self, link: &mut ServerLink) -> Result<()> {
@@ -822,8 +838,7 @@ impl Sessions {
                 let v = &mut self.shared_viewers[i];
                 if !v.validity.live() {
                     true
-                } else if let Some(shell) = self.shells.iter().find(|s| s.number == v.shell_number)
-                {
+                } else if let Some(shell) = self.shells.iter().find(|s| v.target.matches(s)) {
                     if v.confirmed && now >= v.next_signals {
                         let sigs = shell.terminal.signals();
                         if sigs.rev > v.acked_signals && sigs.valid() {

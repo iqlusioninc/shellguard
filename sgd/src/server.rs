@@ -59,6 +59,9 @@ const TURN: Duration = Duration::from_millis(3);
 /// ordering and idle state and can be reset on resume. All of its time
 /// samples use this shell's `started` instant as their origin.
 struct Shell {
+    // Allocation identity is unique while any grant retains a token.
+    // Tokens cannot keep the PTY alive or authorize a replacement.
+    instance: Arc<()>,
     number: u8,
     name: Option<SessionName>,
     owner: Owner,
@@ -585,6 +588,7 @@ impl Sessions {
                 };
                 self.retire();
                 Shell {
+                    instance: Default::default(),
                     number,
                     name,
                     owner,
@@ -723,7 +727,8 @@ impl Sessions {
         if index + 1 == self.shells.len() {
             self.active = None;
         }
-        self.shells.remove(index);
+        let shell = self.shells.remove(index);
+        self.retire_control(&shell);
         self.retire_operation();
     }
 
@@ -771,8 +776,6 @@ impl Sessions {
             if attached.is_some() {
                 return true;
             }
-            let num = self.shells[i].number;
-            self.notify_wait_exit(num);
             self.discard(i);
         }
         false
@@ -782,7 +785,7 @@ impl Sessions {
         if let Some(active) = self.active.take()
             && let Some(shell) = self.shells.pop()
         {
-            self.notify_wait_exit(shell.number);
+            self.retire_control(&shell);
             self.retire_operation();
             self.ack_close(link, active, shell.session.accepted())?;
         }
@@ -1151,6 +1154,7 @@ pub fn serve(
 
 #[cfg(test)]
 mod tests {
+    mod control;
     use super::*;
     use std::thread;
 
@@ -1161,6 +1165,7 @@ mod tests {
 
     fn test_shell(number: u8) -> Result<Shell> {
         Ok(Shell {
+            instance: Default::default(),
             number,
             name: None,
             owner: Owner::Sha256([1; 32]),
@@ -1602,6 +1607,7 @@ mod tests {
                 thread::sleep(TURN);
             }
             let mut shell = Shell {
+                instance: Default::default(),
                 number: 1,
                 name,
                 owner: Owner::Sha256([1; 32]),

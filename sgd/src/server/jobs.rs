@@ -671,6 +671,7 @@ impl Sessions {
                     }
                 };
                 self.shells.push(Shell {
+                    instance: Default::default(),
                     number: 1,
                     name,
                     owner: grant.owner,
