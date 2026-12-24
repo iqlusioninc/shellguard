@@ -1,0 +1,67 @@
+# Files where a mistake can grant, widen or outlive authority.
+# docs/AUTHORITY.md explains the boundaries. Keep this list with the code:
+# moving a check to another file means moving its entry here too.
+# This routes reviews. Branch protection must require code owner review
+# before it can block a merge.
+
+# Verify evidence and mint authority.
+/shellguard-protocol/src/auth.rs                 @tony-iqlusion @zmanian
+/shellguard-protocol/src/auth/                   @tony-iqlusion @zmanian
+/shellguard-protocol/src/handover.rs             @tony-iqlusion @zmanian
+/shellguard-protocol/src/handover/               @tony-iqlusion @zmanian
+/shellguard-protocol/src/keys.rs                 @tony-iqlusion @zmanian
+/shellguard-protocol/src/network.rs              @tony-iqlusion @zmanian
+/shellguard-protocol/src/network/                @tony-iqlusion @zmanian
+/shellguard-protocol/src/proof.rs                @tony-iqlusion @zmanian
+/sgd/src/handover.rs                             @tony-iqlusion @zmanian
+/sgd/src/handshake.rs                            @tony-iqlusion @zmanian
+/sgd/src/handshake/                              @tony-iqlusion @zmanian
+/sgd/src/reply.rs                                @tony-iqlusion @zmanian
+/sgd/src/verification.rs                         @tony-iqlusion @zmanian
+/shellguard-network/src/admission.rs             @tony-iqlusion @zmanian
+/shellguard-network/src/continuity.rs            @tony-iqlusion @zmanian
+
+# Decide, record and route. Every module below server can see its private
+# names, so new files in that directory need review as well.
+/sgd/src/server.rs                               @tony-iqlusion @zmanian
+/sgd/src/server/                                 @tony-iqlusion @zmanian
+/shellguard-server/src/handover.rs               @tony-iqlusion @zmanian
+/shellguard-server/src/jobs.rs                   @tony-iqlusion @zmanian
+/shellguard-server/src/jobs/                     @tony-iqlusion @zmanian
+/shellguard-server/src/login.rs                  @tony-iqlusion @zmanian
+/shellguard-server/src/login/                    @tony-iqlusion @zmanian
+/shellguard-server/src/pipe.rs                   @tony-iqlusion @zmanian
+/shellguard-server/src/session.rs                @tony-iqlusion @zmanian
+/shellguard-server/src/session/                  @tony-iqlusion @zmanian
+
+# Carry out effects with ambient access to processes, files and sockets.
+/cap-async/src/                                  @tony-iqlusion @zmanian
+/sgd/src/exec.rs                                 @tony-iqlusion @zmanian
+/sgd/src/main.rs                                 @tony-iqlusion @zmanian
+/sgd/src/pipe_worker.rs                          @tony-iqlusion @zmanian
+/sgd/src/pipe_worker/                            @tony-iqlusion @zmanian
+/sgd/src/slot.rs                                 @tony-iqlusion @zmanian
+/sgd/src/slot/                                   @tony-iqlusion @zmanian
+/sgd/src/worker.rs                               @tony-iqlusion @zmanian
+/sgd/src/worker/                                 @tony-iqlusion @zmanian
+/shellguard-network/src/forward.rs               @tony-iqlusion @zmanian
+/shellguard-network/src/service.rs               @tony-iqlusion @zmanian
+/shellguard-network/src/stack.rs                 @tony-iqlusion @zmanian
+/shellguard-network/src/transfer.rs              @tony-iqlusion @zmanian
+/shellguard-network/src/transfer/                @tony-iqlusion @zmanian
+/shellguard-protocol/src/pipe.rs                 @tony-iqlusion @zmanian
+/shellguard-protocol/src/transport.rs            @tony-iqlusion @zmanian
+/shellguard-protocol/src/transport/              @tony-iqlusion @zmanian
+
+# The checks themselves, and what they build.
+/.github/                                        @tony-iqlusion @zmanian
+/scripts/kani.sh                                 @tony-iqlusion @zmanian
+/sgd/tests/authority.sh                          @tony-iqlusion @zmanian
+/sgd/tests/authority/                            @tony-iqlusion @zmanian
+/shellguard-network/tests/authority/             @tony-iqlusion @zmanian
+/shellguard-client/src/**/*proofs.rs             @tony-iqlusion @zmanian
+/shellguard-protocol/src/signals/resume/proofs.rs @tony-iqlusion @zmanian
+*.shk                                            @tony-iqlusion @zmanian
+*.shkc                                           @tony-iqlusion @zmanian
+Cargo.toml                                       @tony-iqlusion @zmanian
+/Cargo.lock                                      @tony-iqlusion @zmanian
