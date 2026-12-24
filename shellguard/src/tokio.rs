@@ -13,6 +13,7 @@
 //! No worker inherits a signing identity, host I/O or process policy.
 
 pub mod pipe;
+pub mod send;
 mod session;
 pub mod terminal;
 

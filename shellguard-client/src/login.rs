@@ -27,7 +27,9 @@ use shellguard_protocol::{
     Delivery, Hash, Id, LoginReply, Msg, SessionRequest,
     handover::HandoverKey,
     jobs::{OBSERVE_SLOT, Reply, Request},
-    proof, valid_size,
+    proof,
+    send::SEND_SLOT,
+    valid_size,
 };
 use zeroize::Zeroizing;
 
@@ -107,6 +109,7 @@ impl Login {
             SessionRequest::New(_)
             | SessionRequest::Resume(_)
             | SessionRequest::Jobs(Request::Attach(_)) => valid_size(size.0, size.1),
+            SessionRequest::SendInput(spec) => size == (0, 0) && spec.valid(),
             _ => size == (0, 0),
         };
         ensure!(valid, "invalid login dimensions");
@@ -166,6 +169,8 @@ impl Login {
                 "status query timed out"
             } else if matches!(self.request, SessionRequest::Jobs(Request::Observe(..))) {
                 "observer login timed out"
+            } else if matches!(self.request, SessionRequest::SendInput(_)) {
+                "send login timed out"
             } else if matches!(self.request, SessionRequest::Jobs(_)) {
                 "job login timed out, use lookup or inspect to check the outcome"
             } else {
@@ -189,6 +194,8 @@ impl Login {
             "WireGuard changed during status query"
         } else if matches!(self.request, SessionRequest::Jobs(Request::Observe(..))) {
             "WireGuard changed during observer login"
+        } else if matches!(self.request, SessionRequest::SendInput(_)) {
+            "WireGuard changed during send login"
         } else if matches!(self.request, SessionRequest::Jobs(_)) {
             "WireGuard changed during job login, use lookup or inspect to check the outcome"
         } else if self.command() {
@@ -259,6 +266,7 @@ impl Login {
                             | SessionRequest::Resume(_)
                             | SessionRequest::Exec(_)
                             | SessionRequest::Recover(..)
+                            | SessionRequest::SendInput(_)
                             | SessionRequest::Jobs(
                                 Request::Attach(_) | Request::Recover(..) | Request::Observe(..)
                             )
@@ -269,10 +277,13 @@ impl Login {
                 // channel and that its slot matches the requested I/O.
                 ensure!(current() == Some(received), self.changed());
                 let is_observe = matches!(self.request, SessionRequest::Jobs(Request::Observe(..)));
+                let is_send = matches!(self.request, SessionRequest::SendInput(_));
                 let valid_slot = if is_observe {
                     number == OBSERVE_SLOT
+                } else if is_send {
+                    number == SEND_SLOT
                 } else {
-                    self.command() == (number == 0) && number != OBSERVE_SLOT
+                    self.command() == (number == 0) && number != OBSERVE_SLOT && number != SEND_SLOT
                 };
                 ensure!(valid_slot, "unexpected attachment type");
                 let key = HandoverKey::from_welcome(secret)?;
@@ -662,6 +673,64 @@ mod tests {
             })
         ));
         assert!(receive(START + LOGIN_TIMEOUT, A, A, welcome()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn send_input_accepts_only_send_slot_and_valid_spec() -> Result<()> {
+        use shellguard_protocol::send::SendSpec;
+
+        let spec = SendSpec::new("build".parse().unwrap(), b"echo hi\n")?;
+        let bad = SendSpec { len: 0, ..spec };
+        assert!(Login::new(ID, (0, 0), SessionRequest::SendInput(bad), START).is_err());
+        assert!(Login::new(ID, (80, 24), SessionRequest::SendInput(spec), START).is_err());
+
+        let mut login = Login::new(ID, (0, 0), SessionRequest::SendInput(spec), START)?;
+        login.accept(
+            START,
+            A,
+            Msg::Challenge(ID, B),
+            || Some(A),
+            |_, _, _| Ok(vec![1]),
+        )?;
+        for wrong in [0, 1, 132, 255] {
+            assert!(
+                login
+                    .accept(
+                        START,
+                        A,
+                        Msg::Welcome(ID, ID, wrong, &A),
+                        || Some(A),
+                        |_, _, _| unreachable!()
+                    )
+                    .is_err()
+            );
+        }
+        assert!(matches!(
+            login.accept(START, A, Msg::Welcome(ID, ID, SEND_SLOT, &A), || Some(A), |_, _, _| unreachable!())?,
+            Some(Admission::Attached { number, .. }) if number == SEND_SLOT
+        ));
+        for request in [SessionRequest::New(None), SessionRequest::Resume(None)] {
+            let mut login = Login::new(ID, (80, 24), request, START)?;
+            login.accept(
+                START,
+                A,
+                Msg::Challenge(ID, B),
+                || Some(A),
+                |_, _, _| Ok(vec![1]),
+            )?;
+            assert!(
+                login
+                    .accept(
+                        START,
+                        A,
+                        Msg::Welcome(ID, ID, SEND_SLOT, &A),
+                        || Some(A),
+                        |_, _, _| unreachable!()
+                    )
+                    .is_err()
+            );
+        }
         Ok(())
     }
 }

@@ -16,6 +16,7 @@ pub mod network;
 pub mod pipe;
 pub mod proof;
 mod protocol;
+pub mod send;
 mod session;
 pub mod signals;
 mod transport;

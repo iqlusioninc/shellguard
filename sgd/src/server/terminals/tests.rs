@@ -411,7 +411,9 @@ fn a_welcome_borrows_one_live_key_and_retires_on_confirmation() -> Result<()> {
     let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
     let attempt = [7; 16];
     let reply = Admission::Welcome(INITIAL.id, 2);
-    let stamp = sessions.welcome_target(a, INITIAL.id);
+    let stamp = sessions
+        .welcome_target(a, INITIAL.id)
+        .map(WelcomeTarget::Driver);
     assert!(sessions.login_message(a, attempt, reply, None).is_none());
     let active = sessions.active().unwrap();
     let original = Arc::downgrade(&active.key);
@@ -444,7 +446,9 @@ fn a_welcome_borrows_one_live_key_and_retires_on_confirmation() -> Result<()> {
 fn expiry_retires_io_and_handover_but_preserves_the_job_for_fresh_resume() -> Result<()> {
     let mut sessions = test_sessions()?;
     let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
-    let stamp = sessions.welcome_target(a, INITIAL.id);
+    let stamp = sessions
+        .welcome_target(a, INITIAL.id)
+        .map(WelcomeTarget::Driver);
     let previous = Arc::clone(&sessions.active().unwrap().key);
     sessions.terminals.entries[1]
         .driver
@@ -584,7 +588,8 @@ fn deferred(target: Target) -> Result<()> {
     let original = matches!(target, Target::Original);
     let receipt = Admission::Welcome(INITIAL.id, 1);
     assert_eq!(
-        s.login_message(path, [9; 16], receipt, welcome).is_some(),
+        s.login_message(path, [9; 16], receipt, welcome.map(WelcomeTarget::Driver),)
+            .is_some(),
         original
     );
     s.receive_terminal(&mut link, input)?;
@@ -656,5 +661,355 @@ fn rekey_preserves_queued_bytes_but_retires_unsubmitted_records() -> Result<()> 
     shell.flush()?;
     assert_eq!(shell.terminal.input_attempts, 1);
     assert_eq!(shell.session.accepted(), 1);
+    Ok(())
+}
+
+fn open_send_target(s: &mut Sessions, owner: u8, name: SessionName, path: ReplyPath) -> Result<()> {
+    let grant = OwnerGrant::fixture(OwnerRequest {
+        owner: Owner::Sha256([owner; 32]),
+        binding: path,
+        size: (80, 24),
+        request: SessionRequest::New(Some(name)),
+        validity: Validity(0..u64::MAX),
+    });
+    assert!(matches!(s.login(grant)?, Admission::Welcome(_, 1)));
+    Ok(())
+}
+
+fn admit_send_for(
+    s: &mut Sessions,
+    owner: u8,
+    path: ReplyPath,
+    name: SessionName,
+    payload: &[u8],
+) -> Result<Id> {
+    let spec = SendSpec::new(shellguard_protocol::Selector::Name(name), payload)?;
+    let grant = SendGrant::fixture(SendRequest {
+        owner: Owner::Sha256([owner; 32]),
+        binding: path,
+        spec,
+        validity: Validity(0..u64::MAX),
+    });
+    let Admission::SendWelcome(id) = s.login_send(grant)? else {
+        panic!("expected send welcome");
+    };
+    Ok(id)
+}
+
+#[test]
+fn send_input_enforces_exact_payload_blocks_close_and_dedups_retry() -> Result<()> {
+    let mut s = Sessions::default();
+    let mut link = test_link()?;
+    let owner_path = ReplyPath::fixture(3);
+    let send_path = ReplyPath::fixture(4);
+    let name: SessionName = "target".parse().unwrap();
+    open_send_target(&mut s, 1, name, owner_path)?;
+    let driver_scope = s.active().unwrap().scope;
+    s.receive(&mut link, owner_path, Msg::Detach(driver_scope))?;
+
+    let payload = b"echo hi\n";
+    let send_id = admit_send_for(&mut s, 1, send_path, name, payload)?;
+    let send_scope = Scope {
+        id: send_id,
+        epoch: 0,
+    };
+
+    // Wrong payload bytes or length are rejected with zero effect.
+    for bad in [b"echo no\n".as_slice(), b"echo hi".as_slice()] {
+        s.receive(
+            &mut link,
+            send_path,
+            Msg::Send(send_scope, SendMsg::Bytes(bad)),
+        )?;
+    }
+    // Disallowed commands on a SendInput scope have zero effect.
+    for forbidden in [
+        Msg::Close(send_scope),
+        Msg::Resize(send_scope, 1, 100, 40),
+        Msg::Input(send_scope, 1, payload),
+        Msg::Pull(send_scope, Default::default()),
+        Msg::Detach(send_scope),
+    ] {
+        s.receive(&mut link, send_path, forbidden)?;
+    }
+    assert_eq!(s.terminals.entries.len(), 1);
+    assert_eq!(s.terminals.entries[0].terminal.input_attempts, 0);
+    assert_eq!(s.terminals.entries[0].session.accepted(), 0);
+    assert!(s.active().is_some());
+
+    // Exact payload commits once, retires SendInput driver, and records send_acked.
+    s.receive(
+        &mut link,
+        send_path,
+        Msg::Send(send_scope, SendMsg::Bytes(payload)),
+    )?;
+    assert_eq!(s.terminals.entries[0].terminal.input_attempts, 1);
+    assert!(s.active().is_none());
+    assert!(s.send_acked.is_some());
+
+    // Retry recovers ACK from send_acked without a second PTY write.
+    s.receive(
+        &mut link,
+        send_path,
+        Msg::Send(send_scope, SendMsg::Bytes(payload)),
+    )?;
+    assert_eq!(s.terminals.entries[0].terminal.input_attempts, 1);
+
+    // Shell remains detached and resumable.
+    let resume = OwnerGrant::fixture(OwnerRequest {
+        owner: Owner::Sha256([1; 32]),
+        binding: owner_path,
+        size: (80, 24),
+        request: SessionRequest::Resume(Some(shellguard_protocol::Selector::Name(name))),
+        validity: Validity(0..u64::MAX),
+    });
+    assert!(matches!(s.login(resume)?, Admission::Welcome(_, 1)));
+    Ok(())
+}
+
+#[test]
+fn send_input_is_mutually_exclusive_with_interactive_driver() -> Result<()> {
+    let mut s = Sessions::default();
+    let mut link = test_link()?;
+    let path = ReplyPath::fixture(3);
+    let name: SessionName = "busy".parse().unwrap();
+    open_send_target(&mut s, 1, name, path)?;
+    let driver_scope = s.active().unwrap().scope;
+    let spec = SendSpec::new(shellguard_protocol::Selector::Name(name), b"x")?;
+
+    let send_grant = || {
+        SendGrant::fixture(SendRequest {
+            owner: Owner::Sha256([1; 32]),
+            binding: path,
+            spec,
+            validity: Validity(0..u64::MAX),
+        })
+    };
+    assert!(matches!(
+        s.login_send(send_grant())?,
+        Admission::Reply(LoginReply::Busy)
+    ));
+
+    s.receive(&mut link, path, Msg::Detach(driver_scope))?;
+    assert!(matches!(
+        s.login_send(send_grant())?,
+        Admission::SendWelcome(_)
+    ));
+
+    // Resume must see Busy while the SendInput driver is active.
+    let resume = OwnerGrant::fixture(OwnerRequest {
+        owner: Owner::Sha256([1; 32]),
+        binding: path,
+        size: (80, 24),
+        request: SessionRequest::Resume(Some(shellguard_protocol::Selector::Name(name))),
+        validity: Validity(0..u64::MAX),
+    });
+    assert!(matches!(
+        s.login(resume)?,
+        Admission::Reply(LoginReply::Busy)
+    ));
+    Ok(())
+}
+
+#[test]
+fn send_input_short_write_survives_handover_and_completes_on_new_binding() -> Result<()> {
+    let mut s = Sessions::default();
+    let mut link = test_link()?;
+    let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
+    let name: SessionName = "move".parse().unwrap();
+    open_send_target(&mut s, 1, name, a)?;
+    let driver_scope = s.active().unwrap().scope;
+    s.receive(&mut link, a, Msg::Detach(driver_scope))?;
+
+    let send_id = admit_send_for(&mut s, 1, a, name, b"xy")?;
+    let send_scope = Scope {
+        id: send_id,
+        epoch: 0,
+    };
+    let stale_record = dispatch::SendRecord::fixture(
+        &s.terminals,
+        a,
+        send_scope,
+        Msg::Send(send_scope, SendMsg::Bytes(b"xy")),
+    );
+
+    // Simulate a 1-byte short write mid-delivery.
+    let shell = &mut s.terminals.entries[0];
+    let Some(driver) = &mut shell.driver else {
+        panic!("missing send driver");
+    };
+    let DriverKind::SendInput { submitted, .. } = &mut driver.kind else {
+        panic!("expected send driver");
+    };
+    *submitted = true;
+    driver.channel.confirmed = true;
+    assert!(shell.session.queue(1, b"xy"));
+    shell.session.written(1, Duration::ZERO)?;
+    assert!(s.send_acked.is_none());
+
+    // Handover preserves the 1-byte suffix and rejects the stale pre-move record.
+    assert!(s.try_move(send_id, a, 0, b));
+    s.receive_send(&mut link, stale_record)?;
+    assert_eq!(s.terminals.entries[0].terminal.input_attempts, 0);
+    assert_eq!(s.terminals.entries[0].session.pending(), Some(&b"y"[..]));
+
+    // poll_terminals flushes the remaining byte, retires the driver, and
+    // records send_acked on the moved binding at epoch 1.
+    s.poll_terminals(&mut link)?;
+    assert_eq!(s.terminals.entries[0].terminal.input_attempts, 1);
+    assert!(s.active().is_none());
+    let receipt = s.send_acked.as_ref().expect("missing send_acked receipt");
+    assert_eq!(receipt.binding, b);
+    assert_eq!(
+        receipt.scope,
+        Scope {
+            id: send_id,
+            epoch: 1
+        }
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum SendTarget {
+    Original,
+    Resumed,
+    ReplacedSameSubject,
+    ReplacedDifferentSubject,
+    Expired,
+}
+
+fn deferred_send(target: SendTarget) -> Result<()> {
+    let mut s = Sessions::default();
+    let mut link = test_link()?;
+    let path = ReplyPath::fixture(3);
+    let name: SessionName = "build".parse().unwrap();
+    open_send_target(&mut s, 1, name, path)?;
+    let driver_scope = s.active().unwrap().scope;
+    s.receive(&mut link, path, Msg::Detach(driver_scope))?;
+    let send_id = admit_send_for(&mut s, 1, path, name, b"z")?;
+    let send_scope = Scope {
+        id: send_id,
+        epoch: 0,
+    };
+    let welcome = s.send_welcome_target(path, send_id);
+    let record = dispatch::SendRecord::fixture(
+        &s.terminals,
+        path,
+        send_scope,
+        Msg::Send(send_scope, SendMsg::Bytes(b"z")),
+    );
+    let proposed = Move::fixture(
+        &s.active().unwrap().key,
+        send_scope,
+        path,
+        ReplyPath::fixture(5),
+    );
+
+    match target {
+        SendTarget::Original => {}
+        SendTarget::Resumed => {
+            s.terminals.entries[0].retire();
+            let grant = OwnerGrant::fixture(OwnerRequest {
+                owner: Owner::Sha256([1; 32]),
+                binding: path,
+                size: (80, 24),
+                request: SessionRequest::Resume(Some(shellguard_protocol::Selector::Name(name))),
+                validity: Validity(0..u64::MAX),
+            });
+            assert!(matches!(s.login(grant)?, Admission::Welcome(_, 1)));
+            s.terminals.entries[0]
+                .driver
+                .as_mut()
+                .unwrap()
+                .channel
+                .scope = send_scope;
+        }
+        SendTarget::ReplacedSameSubject => {
+            s.terminals.entries.remove(0);
+            open_send_target(&mut s, 1, name, path)?;
+            let driver_scope = s.active().unwrap().scope;
+            s.receive(&mut link, path, Msg::Detach(driver_scope))?;
+            admit_send_for(&mut s, 1, path, name, b"z")?;
+            s.terminals.entries[0]
+                .driver
+                .as_mut()
+                .unwrap()
+                .channel
+                .scope = send_scope;
+        }
+        SendTarget::ReplacedDifferentSubject => {
+            s.terminals.entries.remove(0);
+            open_send_target(&mut s, 2, name, path)?;
+            let driver_scope = s.active().unwrap().scope;
+            s.receive(&mut link, path, Msg::Detach(driver_scope))?;
+            admit_send_for(&mut s, 2, path, name, b"z")?;
+            s.terminals.entries[0]
+                .driver
+                .as_mut()
+                .unwrap()
+                .channel
+                .scope = send_scope;
+        }
+        SendTarget::Expired => {
+            s.terminals.entries[0]
+                .driver
+                .as_mut()
+                .unwrap()
+                .channel
+                .validity = Validity(0..1);
+        }
+    }
+
+    let original = matches!(target, SendTarget::Original);
+    assert_eq!(
+        s.login_message(
+            path,
+            [9; 16],
+            Admission::SendWelcome(send_id),
+            welcome.map(WelcomeTarget::Send),
+        )
+        .is_some(),
+        original
+    );
+    if !original {
+        s.receive_send(&mut link, record)?;
+        assert_eq!(s.terminals.entries[0].terminal.input_attempts, 0);
+        assert!(s.send_acked.is_none());
+        assert!(!s.commit_handover(proposed));
+    } else {
+        // Handover succeeds while the send driver is still live; committing
+        // the send payload then completes and retires the driver.
+        assert!(s.commit_handover(proposed));
+        let moved_scope = Scope {
+            id: send_id,
+            epoch: 1,
+        };
+        let moved_record = dispatch::SendRecord::fixture(
+            &s.terminals,
+            ReplyPath::fixture(5),
+            moved_scope,
+            Msg::Send(moved_scope, SendMsg::Bytes(b"z")),
+        );
+        s.receive_send(&mut link, record)?;
+        assert_eq!(s.terminals.entries[0].terminal.input_attempts, 0);
+        s.receive_send(&mut link, moved_record)?;
+        assert_eq!(s.terminals.entries[0].terminal.input_attempts, 1);
+        assert!(s.send_acked.is_some());
+    }
+    Ok(())
+}
+
+#[test]
+fn deferred_send_work_follows_exact_object_and_tenure() -> Result<()> {
+    for target in [
+        SendTarget::Original,
+        SendTarget::Resumed,
+        SendTarget::ReplacedSameSubject,
+        SendTarget::ReplacedDifferentSubject,
+        SendTarget::Expired,
+    ] {
+        deferred_send(target)?;
+    }
     Ok(())
 }

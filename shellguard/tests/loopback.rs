@@ -9,6 +9,8 @@ mod interactive;
 #[cfg(feature = "network")]
 #[path = "loopback/network.rs"]
 mod network;
+#[path = "loopback/send.rs"]
+mod send;
 mod support;
 
 use anyhow::{Context, Result, ensure};

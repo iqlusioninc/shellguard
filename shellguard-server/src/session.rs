@@ -78,6 +78,9 @@ pub enum Decision {
 /// retained command.
 pub fn select(list: SessionList, request: SessionRequest) -> Decision {
     use Decision::{Reply, Resume, Start};
+    if matches!(request, SessionRequest::SendInput(_)) {
+        return Reply(LoginReply::Denied);
+    }
     if request != SessionRequest::List && list.iter().flatten().any(|s| s.attached) {
         return Reply(LoginReply::Busy);
     }
@@ -107,9 +110,10 @@ pub fn select(list: SessionList, request: SessionRequest) -> Decision {
             }
         }
         SessionRequest::List => Reply(LoginReply::Sessions(list)),
-        SessionRequest::Exec(_) | SessionRequest::Recover(..) | SessionRequest::Jobs(_) => {
-            Reply(LoginReply::Denied)
-        }
+        SessionRequest::Exec(_)
+        | SessionRequest::Recover(..)
+        | SessionRequest::Jobs(_)
+        | SessionRequest::SendInput(_) => Reply(LoginReply::Denied),
     }
 }
 

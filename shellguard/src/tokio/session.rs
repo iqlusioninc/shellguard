@@ -11,7 +11,7 @@ use crate::{
         Delivery, Hash, Id, LoginReply, Scope, SessionRequest,
         handover::{HandoverKey, Point},
         jobs::Request,
-        parse, parse_jobs,
+        parse, parse_jobs, parse_send,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -130,6 +130,8 @@ impl Link {
     ) -> Result<Admission> {
         let decode = if matches!(request, SessionRequest::Jobs(_)) {
             parse_jobs
+        } else if matches!(request, SessionRequest::SendInput(_)) {
+            parse_send
         } else {
             parse
         };

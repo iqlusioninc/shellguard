@@ -117,10 +117,11 @@ pub fn message(
 ) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
 
-    // The signed marker follows the Hello envelope. The experimental
-    // jobs selection has a separate domain even for a familiar operation.
+    // The signed marker follows the Hello envelope. Experimental jobs and
+    // serialized send-input each have a separate domain.
     let marker = match request {
         SessionRequest::Jobs(_) => crate::protocol::JOBS_MAGIC[2],
+        SessionRequest::SendInput(_) => crate::protocol::SEND_MAGIC[2],
         _ => crate::protocol::MARKER,
     };
 
@@ -321,5 +322,39 @@ mod tests {
             rx.accept(part(2048, 1, &[1; PIECE])),
             Some(Progress::Complete(bytes)) if bytes == [1; 2048]
         ));
+    }
+
+    #[test]
+    fn send_input_uses_sgi_signing_domain_and_binds_payload() {
+        let target = "build".parse().unwrap();
+        let spec_a = crate::send::SendSpec::new(target, b"echo a\n").unwrap();
+        let spec_b = crate::send::SendSpec::new(target, b"echo b\n").unwrap();
+        let a = message(
+            &[4; 32],
+            &[5; 32],
+            "alice",
+            b"example",
+            SessionRequest::SendInput(spec_a),
+        )
+        .unwrap();
+        let b = message(
+            &[4; 32],
+            &[5; 32],
+            "alice",
+            b"example",
+            SessionRequest::SendInput(spec_b),
+        )
+        .unwrap();
+        let resume = message(
+            &[4; 32],
+            &[5; 32],
+            "alice",
+            b"example",
+            SessionRequest::Resume(Some(target)),
+        )
+        .unwrap();
+        assert!(a.starts_with(&[0, 0, 0, b'I']));
+        assert_ne!(a, b);
+        assert_ne!(a, resume);
     }
 }

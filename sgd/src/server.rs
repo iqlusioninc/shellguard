@@ -23,7 +23,7 @@ mod dispatch;
 pub use dispatch::serve;
 mod jobs;
 mod terminals;
-use admission::Admitted;
+use admission::{Admitted, AdmittedSend};
 pub(crate) use jobs::{ObserverSlot, ReaderPolicy};
 use terminals::ResumePrograms;
 pub(crate) use terminals::configure;
@@ -31,18 +31,22 @@ pub(crate) use terminals::configure;
 use crate::{
     exec::Job,
     handover::{Active, Handover, Move},
-    handshake::{Admission, Handshake, LoginDelivery, OwnerGrant, OwnerRequest, Validity},
+    handshake::{
+        Admission, Handshake, LoginDelivery, OwnerGrant, OwnerRequest, SendGrant, SendRequest,
+        Validity, WelcomeTarget,
+    },
     reactor::{Interests, Signals},
     reply::{ReplyPath, ServerLink},
     worker::Reaper,
 };
 use anyhow::Result;
 use shellguard_protocol::{
-    Delivery, Id, LoginReply, Msg, Scope, SessionRequest,
+    Delivery, Hash, Id, LoginReply, Msg, Scope, SessionRequest,
     auth::{Authority, Owner},
     handover::HandoverKey,
     keys::random,
     parse,
+    send::{SEND_SLOT, SendMsg},
 };
 use shellguard_server::session::authority::Tenure;
 use std::{
@@ -154,6 +158,7 @@ pub(crate) struct Sessions {
     collector: Option<Attachment>,
     detached: Option<DetachReceipt>,
     closed: Option<CloseReceipt>,
+    send_acked: Option<SendAckReceipt>,
     reaper: Reaper,
     resume_programs: ResumePrograms,
     // Pre-enrollment applies before the first job, including a signed List.
@@ -185,6 +190,16 @@ struct DetachReceipt {
     scope: Scope,
     binding: ReplyPath,
     validity: Validity,
+    at: Instant,
+}
+
+/// Retransmission receipt for a completed single-payload `SendInput`.
+struct SendAckReceipt {
+    scope: Scope,
+    binding: ReplyPath,
+    validity: Validity,
+    len: u16,
+    digest: Hash,
     at: Instant,
 }
 
@@ -279,6 +294,13 @@ impl Sessions {
         {
             self.closed = None;
         }
+        if self
+            .send_acked
+            .as_ref()
+            .is_some_and(|r| !r.validity.contains(now))
+        {
+            self.send_acked = None;
+        }
     }
 
     #[cfg(test)]
@@ -294,6 +316,10 @@ impl Sessions {
 
     pub(crate) fn welcome_target(&self, binding: ReplyPath, id: Id) -> Option<Tenure> {
         self.terminals.stamp(binding, Scope { id, epoch: 0 })
+    }
+
+    pub(crate) fn send_welcome_target(&self, binding: ReplyPath, id: Id) -> Option<Tenure> {
+        self.terminals.send_stamp(binding, Scope { id, epoch: 0 })
     }
 
     /// Resolve and send in one place. The dispatcher supplies a delivery
@@ -314,7 +340,7 @@ impl Sessions {
         binding: ReplyPath,
         attempt: Id,
         reply: Admission,
-        approved: Option<Tenure>,
+        approved: Option<WelcomeTarget>,
     ) -> Option<Msg<'_>> {
         let (id, number) = match reply {
             Admission::Status(receipt) => {
@@ -326,13 +352,35 @@ impl Sessions {
             Admission::ObserverWelcome(id) => {
                 return self.observer_welcome_message(binding, attempt, id);
             }
+            Admission::SendWelcome(id) => {
+                let Some(WelcomeTarget::Send(tenure)) = approved else {
+                    return None;
+                };
+                let active = self.terminals.send_welcome(tenure)?;
+                if active.confirmed
+                    || active.binding != binding
+                    || active.scope != (Scope { id, epoch: 0 })
+                    || !active.validity.live()
+                {
+                    return None;
+                }
+                return Some(Msg::Welcome(
+                    attempt,
+                    id,
+                    SEND_SLOT,
+                    active.key.welcome_bytes(),
+                ));
+            }
             Admission::Reply(result) => return Some(Msg::Login(attempt, result)),
             Admission::Welcome(id, number) => (id, number),
         };
         let (active, slot) = if let Some(collector) = &self.collector {
             (collector, 0)
         } else {
-            self.terminals.welcome(approved?)?
+            let Some(WelcomeTarget::Driver(tenure)) = approved else {
+                return None;
+            };
+            self.terminals.welcome(tenure)?
         };
         if active.confirmed
             || active.binding != binding
@@ -460,6 +508,10 @@ impl Sessions {
             deadlines.add(c.at + CLOSE_WINDOW);
             deadlines.certificate(&c.validity);
         }
+        if let Some(r) = &self.send_acked {
+            deadlines.add(r.at + QUIET);
+            deadlines.certificate(&r.validity);
+        }
         if let Some(a) = self.active() {
             deadlines.certificate(&a.validity);
         }
@@ -500,7 +552,38 @@ impl Sessions {
         {
             self.closed = None;
         }
+        if self
+            .send_acked
+            .as_ref()
+            .is_some_and(|r| now.duration_since(r.at) >= QUIET)
+        {
+            self.send_acked = None;
+        }
         self.poll_terminals(link)
+    }
+
+    fn ack_send(
+        &mut self,
+        link: &mut ServerLink,
+        active: Attachment,
+        len: u16,
+        digest: Hash,
+    ) -> Result<()> {
+        if !active.validity.live() {
+            return Ok(());
+        }
+        self.send_acked = Some(SendAckReceipt {
+            scope: active.scope,
+            binding: active.binding,
+            validity: active.validity,
+            len,
+            digest,
+            at: Instant::now(),
+        });
+        active
+            .binding
+            .send(link, Msg::Send(active.scope, SendMsg::Ack))?;
+        Ok(())
     }
 
     fn ack_close(

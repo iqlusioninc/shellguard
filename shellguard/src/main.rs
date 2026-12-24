@@ -329,6 +329,16 @@ enum Command {
     },
     /// List sessions for the authenticated user without opening a terminal.
     Sessions(Destination),
+    /// Deliver one exact serialized input payload to a detached shell.
+    Send {
+        #[command(flatten)]
+        destination: Destination,
+        /// Target shell name or numeric slot.
+        #[arg(short = 'S', long, value_name = "SELECTOR")]
+        session: Selector,
+        /// Literal text to send (reads stdin if omitted).
+        text: Option<String>,
+    },
     /// Experimental signed job operations. Requires a jobs-enabled listener.
     Jobs(jobs::Jobs),
     // Keep the first spike's invocation working without advertising a second syntax.
@@ -482,6 +492,58 @@ fn main() -> Result<()> {
         Some(Command::Ssh(login)) => drive(login.run(&dir()?)),
         Some(Command::Sessions(destination)) => {
             drive(destination.run(&dir()?, SessionRequest::List))
+        }
+        Some(Command::Send {
+            destination,
+            session,
+            text,
+        }) => {
+            use std::io::Read as _;
+            let bytes = match text {
+                Some(t) => t.into_bytes(),
+                None => {
+                    let mut buf = Vec::new();
+                    io::stdin()
+                        .take(shellguard_protocol::MAX_INPUT as u64 + 1)
+                        .read_to_end(&mut buf)?;
+                    buf
+                }
+            };
+            ensure!(
+                (1..=shellguard_protocol::MAX_INPUT).contains(&bytes.len()),
+                "send payload must be 1..={} bytes",
+                shellguard_protocol::MAX_INPUT
+            );
+            let dir = dir()?;
+            drive(async {
+                let (link, user, identity) = destination.open(&dir).await?;
+                let sign = move |binding: &_, nonce: &_, operation| {
+                    identity.sign(binding, nonce, &user, operation)
+                };
+                match link
+                    .send_input(
+                        session,
+                        &bytes,
+                        shellguard::tokio::Cancellation::default(),
+                        sign,
+                    )
+                    .await?
+                {
+                    shellguard::tokio::Decision::Attached(permit) => permit.run().await,
+                    shellguard::tokio::Decision::Reply(reply) => match reply {
+                        shellguard_protocol::LoginReply::Busy => {
+                            anyhow::bail!("shell is busy; detach before sending")
+                        }
+                        shellguard_protocol::LoginReply::Unavailable => {
+                            anyhow::bail!("session unavailable")
+                        }
+                        shellguard_protocol::LoginReply::Denied => {
+                            anyhow::bail!("send refused")
+                        }
+                        _ => anyhow::bail!("unexpected send reply"),
+                    },
+                }
+            })
         }
         Some(Command::Jobs(jobs)) => drive(jobs.run(&dir()?)),
         #[cfg(feature = "network")]
@@ -662,5 +724,12 @@ mod tests {
         assert_eq!(resolve("[::1]:42", None).unwrap().port(), 42);
         assert!(resolve("127.0.0.1:42", Some(43)).is_err());
         assert!(resolve("0.0.0.0", None).is_err());
+    }
+
+    #[test]
+    fn send_options() {
+        assert!(Cli::try_parse_from(["sg", "send", "-S", "build", "host", "hi\n"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "send", "-S", "1", "host"]).is_ok());
+        assert!(Cli::try_parse_from(["sg", "send", "host", "hi\n"]).is_err());
     }
 }

@@ -12,7 +12,9 @@ Use [ShellGuard Protocol V0.1][wire] with one UDP endpoint per account.
 Require a pinned device, an enrolled signing key, and a user certificate
 from a pinned CA for each account. Start with administrator-managed
 policy. Defer sharing endpoints. Plain keys and alternate certificate
-principals require a later protocol review.
+principals require a later protocol review. Serialized `SGI` automation
+input (`sg send`) is currently accepted only by ordinary non-jobs
+listeners; `sgd privsep` and `--jobs` listeners reject it.
 
 The [original implementation][tree] runs workers and the listener
 under one UID. Its [listener][listener] derives the login from that

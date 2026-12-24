@@ -17,6 +17,7 @@ pub mod continuity;
 pub mod jobs;
 pub mod login;
 pub mod pipe;
+pub mod send;
 #[cfg(feature = "terminal")]
 pub mod terminal;
 pub mod workflow;

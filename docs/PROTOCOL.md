@@ -53,6 +53,23 @@ for each direction. This profile defines no new V0.1 messages or login
 permissions. Ordinary receivers continue to require the IPv6 envelope
 specified here.
 
+### Serialized automation input (`SGI`)
+
+An ordinary non-jobs, non-privsep listener MAY accept a single-payload PTY
+input request under the distinct three-byte prefix `SGI` (`53 47 49`).
+`Hello` carries `(attempt, 0, 0, SessionRequest::SendInput(SendSpec))`
+where `SendSpec` binds the target `Selector`, exact length (`1..=960`),
+and BLAKE2s-256 digest of the payload. The login transcript uses signing
+marker `BE32(73)` (`'I'`). `Welcome` uses reserved slot `140` (`SEND_SLOT`),
+disjoint from `0`, `1..=4`, `132..=135`, `136..=139`, and `255`.
+`Msg::Send(scope, SendMsg::Bytes(bytes) | SendMsg::Ack)` (tag `30`) also
+uses `SGI`. The server MUST verify the exact length and digest before
+queuing the payload through the terminal's single ordered input queue
+(`Session`), MUST reject `Input`, `Resize`, `Pull`, `SignalsAck`, `Detach`,
+and `Close` on a `SendInput` scope, and retires the ephemeral driver once
+the record is acknowledged. `parse()` and `parse_jobs()` reject `SGI`;
+`parse_send()` accepts `SG\x05` and `SGI` while rejecting `SGK`.
+
 The client initiates a [WireGuard](https://www.wireguard.com/protocol/)
 handshake over UDP, by default to port 51821. Each endpoint pins the
 other's static public key. The reference implementation configures no
