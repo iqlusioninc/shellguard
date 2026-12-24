@@ -75,6 +75,111 @@ impl Instance {
             && self.generation == tenure.generation
             && unix.is_some_and(|now| validity.contains(&now))
     }
+
+    /// Create a non-wrapping allocator for shared read-only viewers bound
+    /// to this PTY instance.
+    pub fn viewers(&self) -> Viewers {
+        Viewers {
+            serial: self.serial,
+            next: 0,
+        }
+    }
+}
+
+/// Allocates monotonic, non-wrapping read-only viewer generations scoped
+/// to one PTY instance.
+pub struct Viewers {
+    serial: u64,
+    next: u64,
+}
+
+impl Viewers {
+    /// Acquire one independent viewer slot and tenure. Fails closed on
+    /// generation exhaustion.
+    pub fn acquire(&mut self) -> Option<(ViewerSlot, ViewerTenure)> {
+        let generation = self.next.checked_add(1)?;
+        self.next = generation;
+        Some((
+            ViewerSlot {
+                serial: self.serial,
+                generation,
+                live: true,
+            },
+            ViewerTenure {
+                serial: self.serial,
+                generation,
+            },
+        ))
+    }
+}
+
+/// Revocable slot held by a single read-only viewer on one PTY instance.
+pub struct ViewerSlot {
+    serial: u64,
+    generation: u64,
+    live: bool,
+}
+
+impl ViewerSlot {
+    /// Permanently revoke this viewer without affecting the driver or siblings.
+    pub fn retire(&mut self) {
+        self.live = false;
+    }
+
+    /// Check immediately before disclosing a screen frame or signal to this viewer.
+    pub fn permits(&self, tenure: &ViewerTenure, validity: &Range<u64>, unix: Option<u64>) -> bool {
+        self.live
+            && self.serial == tenure.serial
+            && self.generation == tenure.generation
+            && unix.is_some_and(|now| validity.contains(&now))
+    }
+}
+
+/// Evidence of one read-only viewer acquisition. Distinct from [`Tenure`]
+/// so a viewer stamp can never be passed to a driver handler.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ViewerTenure {
+    serial: u64,
+    generation: u64,
+}
+
+#[cfg(test)]
+mod viewer_tests {
+    use super::*;
+
+    #[test]
+    fn viewer_slots_are_isolated_non_wrapping_and_revocable() {
+        let mut instances = Instances::default();
+        let mut first_instance = instances.allocate().unwrap();
+        let driver = first_instance.acquire().unwrap();
+        let mut viewers = first_instance.viewers();
+
+        let (mut v1, t1) = viewers.acquire().unwrap();
+        let (v2, t2) = viewers.acquire().unwrap();
+        assert_ne!(t1, t2);
+        assert!(v1.permits(&t1, &(10..20), Some(10)));
+        assert!(!v1.permits(&t1, &(10..20), Some(20)));
+        assert!(!v1.permits(&t1, &(10..20), None));
+        assert!(!v1.permits(&t2, &(10..20), Some(10)));
+
+        v1.retire();
+        assert!(!v1.permits(&t1, &(10..20), Some(10)));
+        assert!(v2.permits(&t2, &(10..20), Some(10)));
+        assert!(first_instance.permits(&driver, &(10..20), Some(10)));
+
+        let second_instance = instances.allocate().unwrap();
+        let mut second_viewers = second_instance.viewers();
+        let (r1, rt1) = second_viewers.acquire().unwrap();
+        assert_ne!(rt1, t1);
+        assert!(!r1.permits(&t1, &(10..20), Some(10)));
+        assert!(r1.permits(&rt1, &(10..20), Some(10)));
+
+        let mut exhausted = Viewers {
+            serial: 1,
+            next: u64::MAX,
+        };
+        assert!(exhausted.acquire().is_none());
+    }
 }
 
 #[cfg(any(test, kani))]

@@ -13,7 +13,8 @@ mod credential;
 
 use credential::{Access, Verified};
 pub(crate) use credential::{
-    ObserverGrant, ObserverRequest, OwnerGrant, StatusAnswer, StatusQuery,
+    ObserverGrant, ObserverRequest, OwnerGrant, StatusAnswer, StatusQuery, ViewerGrant,
+    ViewerRequest,
 };
 
 use crate::{
@@ -30,7 +31,7 @@ use shellguard_protocol::{
 pub(crate) use shellguard_server::login::Admission;
 use shellguard_server::{
     login::{Action, Login, Time},
-    session::authority::Tenure,
+    session::authority::{Tenure, ViewerTenure},
 };
 use std::{
     ops::Range,
@@ -67,12 +68,20 @@ impl Validity {
     }
 }
 
+/// Local identity paired with a cached Welcome retry. Keeps driver and
+/// read-only viewer tenures distinct.
+#[derive(Clone, Copy)]
+pub(crate) enum WelcomeTarget {
+    Driver(Tenure),
+    Viewer(ViewerTenure),
+}
+
 /// Only the handshake can pair a checked decision with its original exchange.
 /// A copied status receipt alone cannot ask the listener to disclose a reply.
-pub(crate) struct LoginDelivery(ReplyPath, Id, Admission, Option<Tenure>);
+pub(crate) struct LoginDelivery(ReplyPath, Id, Admission, Option<WelcomeTarget>);
 
 impl LoginDelivery {
-    pub(crate) fn into_parts(self) -> (ReplyPath, Id, Admission, Option<Tenure>) {
+    pub(crate) fn into_parts(self) -> (ReplyPath, Id, Admission, Option<WelcomeTarget>) {
         (self.0, self.1, self.2, self.3)
     }
 }
@@ -82,10 +91,10 @@ impl LoginDelivery {
 pub struct Handshake {
     origin: Instant,
     login: Login<ReplyPath>,
-    // Local identity for the portable cache's single owner Welcome.
-    // Replace only when recording a new owner Welcome. A retry can
-    // never recapture the tenure of the then-current terminal.
+    // Local identities for the portable cache's unconfirmed Welcomes.
+    // Replace each only when recording a new Welcome of that kind.
     terminal: Option<Tenure>,
+    viewer: Option<ViewerTenure>,
     verifying: Pending<Verified>,
 }
 
@@ -95,6 +104,7 @@ impl Default for Handshake {
             origin: Instant::now(),
             login: Login::default(),
             terminal: None,
+            viewer: None,
             verifying: Pending::default(),
         }
     }
@@ -167,6 +177,9 @@ impl Handshake {
                     .map_or(denied, |answer| Admission::Status(answer.0));
                 (reply, Some(validity.0))
             }
+            Some((Access::View(grant), validity)) => {
+                (sessions.login_viewer(grant)?, Some(validity.0))
+            }
             None => (denied, None),
         };
 
@@ -174,14 +187,31 @@ impl Handshake {
         // the outcome before sending it. Losing a Welcome must never
         // repeat the launch that made that Welcome possible.
         let reply = self.login.record(self.now(), decision, reply, validity);
-        if let Admission::Welcome(id, number) = reply {
-            self.terminal = if number == 0 {
-                None
-            } else {
-                sessions.welcome_target(binding, id)
-            };
+        match reply {
+            Admission::Welcome(id, number) => {
+                self.terminal = if number == 0 {
+                    None
+                } else {
+                    sessions.welcome_target(binding, id)
+                };
+            }
+            Admission::ViewerWelcome(id, _) => {
+                self.viewer = sessions.viewer_welcome_target(binding, id);
+            }
+            _ => {}
         }
-        sessions.send_login(link, LoginDelivery(binding, attempt, reply, self.terminal))
+        let target = self.welcome_target(reply);
+        sessions.send_login(link, LoginDelivery(binding, attempt, reply, target))
+    }
+
+    fn welcome_target(&self, reply: Admission) -> Option<WelcomeTarget> {
+        match reply {
+            Admission::Welcome(_, number) if number != 0 => {
+                self.terminal.map(WelcomeTarget::Driver)
+            }
+            Admission::ViewerWelcome(..) => self.viewer.map(WelcomeTarget::Viewer),
+            _ => None,
+        }
     }
 
     /// Turn a packet into at most one action. Only a complete proof
@@ -210,7 +240,8 @@ impl Handshake {
             Some(Action::Retry(attempt, reply)) => {
                 // Resolve a receipt against the live attachment or
                 // reader policy again. The cache has no handover key.
-                sessions.send_login(link, LoginDelivery(binding, attempt, reply, self.terminal))?;
+                let target = self.welcome_target(reply);
+                sessions.send_login(link, LoginDelivery(binding, attempt, reply, target))?;
             }
             Some(Action::Verify(proof)) => {
                 // The proof carries the original path through the worker.

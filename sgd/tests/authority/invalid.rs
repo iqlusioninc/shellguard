@@ -3,7 +3,8 @@
 
 use crate::{
     handshake::{
-        Admission, LoginDelivery, ObserverGrant, ObserverRequest, OwnerGrant, OwnerRequest, StatusAnswer, StatusQuery, Validity,
+        Admission, LoginDelivery, ObserverGrant, ObserverRequest, OwnerGrant, OwnerRequest,
+        StatusAnswer, StatusQuery, Validity, ViewerGrant, ViewerRequest,
     },
     reply::{ReplyPath, ServerLink},
     server::Sessions,
@@ -114,4 +115,19 @@ fn reuse_slot(s: &mut Sessions, first: ObserverGrant, second: ObserverGrant) {
     let slot = s.observer_slot().unwrap();
     let _ = first.join(slot);
     let _ = second.join(slot); //~ E0382
+}
+
+#[rustfmt::skip]
+fn forge_viewer(request: ViewerRequest) {
+    let _ = ViewerGrant(request); //~ E0423
+    let _ = ViewerGrant::fixture(request); //~ E0599
+}
+
+fn misuse_viewer(s: &mut Sessions, grant: ViewerGrant, owner: OwnerGrant) {
+    let _ = grant.clone(); //~ E0599
+    let _ = &grant.0; //~ E0616
+    let _ = s.login(grant); //~ E0308
+    let _ = s.login_viewer(owner); //~ E0308
+    let _ = s.login_viewer(grant);
+    let _ = s.login_viewer(grant); //~ E0382
 }

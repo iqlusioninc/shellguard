@@ -78,6 +78,9 @@ pub enum Decision {
 /// retained command.
 pub fn select(list: SessionList, request: SessionRequest) -> Decision {
     use Decision::{Reply, Resume, Start};
+    if matches!(request, SessionRequest::View(_)) {
+        return Reply(LoginReply::Denied);
+    }
     if request != SessionRequest::List && list.iter().flatten().any(|s| s.attached) {
         return Reply(LoginReply::Busy);
     }
@@ -107,9 +110,26 @@ pub fn select(list: SessionList, request: SessionRequest) -> Decision {
             }
         }
         SessionRequest::List => Reply(LoginReply::Sessions(list)),
-        SessionRequest::Exec(_) | SessionRequest::Recover(..) | SessionRequest::Jobs(_) => {
-            Reply(LoginReply::Denied)
-        }
+        SessionRequest::Exec(_)
+        | SessionRequest::Recover(..)
+        | SessionRequest::Jobs(_)
+        | SessionRequest::View(_) => Reply(LoginReply::Denied),
+    }
+}
+
+/// Select a running shell for a shared read-only viewer. An active primary
+/// driver does not block viewing. Ambiguous matches return the listing.
+#[allow(clippy::result_large_err)]
+pub fn select_view(list: SessionList, selector: Option<Selector>) -> Result<u8, LoginReply> {
+    let mut matches = list.iter().flatten().filter(|s| match selector {
+        None => true,
+        Some(Selector::Name(name)) => s.name == Some(name),
+        Some(Selector::Number(number)) => s.number == number.get(),
+    });
+    match (matches.next(), matches.next()) {
+        (None, _) => Err(LoginReply::Unavailable),
+        (Some(shell), None) => Ok(shell.number),
+        (Some(_), Some(_)) => Err(LoginReply::Sessions(list)),
     }
 }
 
@@ -466,5 +486,35 @@ mod tests {
         let mut activity = Session::new(start);
         assert!(!activity.expired(start + IDLE, || Some(false)));
         assert!(activity.expired(start + IDLE + Duration::from_secs(1), || Some(true)));
+    }
+
+    #[test]
+    fn select_view_allows_attached_shells_and_reports_ambiguity() {
+        let mut list = [None; MAX_SHELLS];
+        assert_eq!(select_view(list, None), Err(LoginReply::Unavailable));
+        list[0] = Some(SessionInfo {
+            number: 1,
+            name: Some("build".parse().unwrap()),
+            attached: true,
+        });
+        assert_eq!(
+            select(list, SessionRequest::View(None)),
+            Decision::Reply(LoginReply::Denied)
+        );
+        assert_eq!(select_view(list, None), Ok(1));
+        assert_eq!(select_view(list, Some("build".parse().unwrap())), Ok(1));
+        assert_eq!(select_view(list, Some("1".parse().unwrap())), Ok(1));
+        assert_eq!(
+            select_view(list, Some("missing".parse().unwrap())),
+            Err(LoginReply::Unavailable)
+        );
+        list[1] = Some(SessionInfo {
+            number: 2,
+            name: Some("logs".parse().unwrap()),
+            attached: false,
+        });
+        assert_eq!(select_view(list, None), Err(LoginReply::Sessions(list)));
+        assert_eq!(select_view(list, Some("logs".parse().unwrap())), Ok(2));
+        assert_eq!(select_view(list, Some("1".parse().unwrap())), Ok(1));
     }
 }

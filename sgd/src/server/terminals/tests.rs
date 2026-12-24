@@ -411,7 +411,9 @@ fn a_welcome_borrows_one_live_key_and_retires_on_confirmation() -> Result<()> {
     let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
     let attempt = [7; 16];
     let reply = Admission::Welcome(INITIAL.id, 2);
-    let stamp = sessions.welcome_target(a, INITIAL.id);
+    let stamp = sessions
+        .welcome_target(a, INITIAL.id)
+        .map(WelcomeTarget::Driver);
     assert!(sessions.login_message(a, attempt, reply, None).is_none());
     let active = sessions.active().unwrap();
     let original = Arc::downgrade(&active.key);
@@ -444,7 +446,9 @@ fn a_welcome_borrows_one_live_key_and_retires_on_confirmation() -> Result<()> {
 fn expiry_retires_io_and_handover_but_preserves_the_job_for_fresh_resume() -> Result<()> {
     let mut sessions = test_sessions()?;
     let (a, b) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
-    let stamp = sessions.welcome_target(a, INITIAL.id);
+    let stamp = sessions
+        .welcome_target(a, INITIAL.id)
+        .map(WelcomeTarget::Driver);
     let previous = Arc::clone(&sessions.active().unwrap().key);
     sessions.terminals.entries[1]
         .driver
@@ -584,7 +588,8 @@ fn deferred(target: Target) -> Result<()> {
     let original = matches!(target, Target::Original);
     let receipt = Admission::Welcome(INITIAL.id, 1);
     assert_eq!(
-        s.login_message(path, [9; 16], receipt, welcome).is_some(),
+        s.login_message(path, [9; 16], receipt, welcome.map(WelcomeTarget::Driver),)
+            .is_some(),
         original
     );
     s.receive_terminal(&mut link, input)?;
@@ -656,5 +661,308 @@ fn rekey_preserves_queued_bytes_but_retires_unsubmitted_records() -> Result<()> 
     shell.flush()?;
     assert_eq!(shell.terminal.input_attempts, 1);
     assert_eq!(shell.session.accepted(), 1);
+    Ok(())
+}
+
+fn open_owner_shell(
+    s: &mut Sessions,
+    path: ReplyPath,
+    owner: u8,
+    name: Option<SessionName>,
+    request: SessionRequest,
+) -> Result<()> {
+    let grant = OwnerGrant::fixture(OwnerRequest {
+        owner: Owner::Sha256([owner; 32]),
+        binding: path,
+        size: (80, 24),
+        request,
+        validity: Validity(0..u64::MAX),
+    });
+    assert!(matches!(s.login(grant)?, Admission::Welcome(_, 1)));
+    assert_eq!(s.terminals.entries[0].name, name);
+    Ok(())
+}
+
+fn open_viewer(
+    s: &mut Sessions,
+    path: ReplyPath,
+    owner: u8,
+    selector: Option<shellguard_protocol::Selector>,
+    validity: Validity,
+) -> Result<Admission> {
+    s.login_viewer(ViewerGrant::fixture(ViewerRequest {
+        owner: Owner::Sha256([owner; 32]),
+        binding: path,
+        selector,
+        validity,
+    }))
+}
+
+#[test]
+fn readonly_viewer_blocks_mutations_and_discloses_frames() -> Result<()> {
+    let mut s = Sessions::default();
+    let mut link = test_link()?;
+    let path = ReplyPath::fixture(3);
+    let viewer_path = ReplyPath::fixture(4);
+    let name: SessionName = "shared".parse().unwrap();
+    open_owner_shell(&mut s, path, 1, Some(name), SessionRequest::New(Some(name)))?;
+
+    let Admission::ViewerWelcome(viewer_id, slot) = open_viewer(
+        &mut s,
+        viewer_path,
+        1,
+        Some(shellguard_protocol::Selector::Name(name)),
+        Validity(0..u64::MAX),
+    )?
+    else {
+        panic!("expected viewer welcome");
+    };
+    assert_eq!(slot, shellguard_protocol::VIEWER_SLOT_BASE);
+    let viewer_scope = Scope {
+        id: viewer_id,
+        epoch: 0,
+    };
+
+    for msg in [
+        Msg::Input(viewer_scope, 1, b"rm -rf /\n"),
+        Msg::Resize(viewer_scope, 1, 100, 40),
+        Msg::Close(viewer_scope),
+    ] {
+        s.receive(&mut link, viewer_path, msg)?;
+    }
+    assert_eq!(s.terminals.entries.len(), 1);
+    assert_eq!(s.terminals.entries[0].terminal.input_attempts, 0);
+    assert_eq!(s.terminals.entries[0].session.accepted(), 0);
+    assert!(s.active().is_some());
+
+    s.receive(
+        &mut link,
+        viewer_path,
+        Msg::Pull(viewer_scope, Default::default()),
+    )?;
+    assert!(link.frame_attempts > 0);
+    assert_eq!(s.terminals.entries[0].terminal.input_attempts, 0);
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum ViewerTarget {
+    Original,
+    ViewerDetached,
+    ReplacedSameSubject,
+    ReplacedDifferentSubject,
+    Expired,
+}
+
+fn deferred_viewer(target: ViewerTarget) -> Result<()> {
+    let mut s = Sessions::default();
+    let mut link = test_link()?;
+    let owner_path = ReplyPath::fixture(3);
+    let viewer_path = ReplyPath::fixture(4);
+    let name: SessionName = "build".parse().unwrap();
+    let selector = Some(shellguard_protocol::Selector::Name(name));
+    open_owner_shell(
+        &mut s,
+        owner_path,
+        1,
+        Some(name),
+        SessionRequest::New(Some(name)),
+    )?;
+    let driver_scope = s.active().unwrap().scope;
+    let Admission::ViewerWelcome(vid, slot) =
+        open_viewer(&mut s, viewer_path, 1, selector, Validity(0..u64::MAX))?
+    else {
+        panic!("expected viewer welcome");
+    };
+    s.terminals.entries[0].viewers[0].channel.scope = Scope { id: vid, epoch: 0 };
+    let viewer_scope = Scope { id: vid, epoch: 0 };
+    let welcome = s.viewer_welcome_target(viewer_path, vid);
+    let pull = dispatch::ViewerRecord::fixture(
+        &s.terminals,
+        viewer_path,
+        viewer_scope,
+        Msg::Pull(viewer_scope, Default::default()),
+    );
+    let proposed = Move::fixture(
+        &s.terminals.entries[0].viewers[0].channel.key,
+        viewer_scope,
+        viewer_path,
+        ReplyPath::fixture(5),
+    );
+
+    match target {
+        ViewerTarget::Original => {}
+        ViewerTarget::ViewerDetached => {
+            s.receive(&mut link, viewer_path, Msg::Detach(viewer_scope))?;
+            let Admission::ViewerWelcome(_, _) =
+                open_viewer(&mut s, viewer_path, 1, selector, Validity(0..u64::MAX))?
+            else {
+                panic!("expected replacement viewer");
+            };
+            s.terminals.entries[0].viewers[0].channel.scope = viewer_scope;
+        }
+        ViewerTarget::ReplacedSameSubject => {
+            s.receive(&mut link, owner_path, Msg::Close(driver_scope))?;
+            open_owner_shell(
+                &mut s,
+                owner_path,
+                1,
+                Some(name),
+                SessionRequest::New(Some(name)),
+            )?;
+            let Admission::ViewerWelcome(_, _) =
+                open_viewer(&mut s, viewer_path, 1, selector, Validity(0..u64::MAX))?
+            else {
+                panic!("expected viewer on replacement");
+            };
+            s.terminals.entries[0].viewers[0].channel.scope = viewer_scope;
+        }
+        ViewerTarget::ReplacedDifferentSubject => {
+            s.receive(&mut link, owner_path, Msg::Close(driver_scope))?;
+            open_owner_shell(
+                &mut s,
+                owner_path,
+                2,
+                Some(name),
+                SessionRequest::New(Some(name)),
+            )?;
+            let Admission::ViewerWelcome(_, _) =
+                open_viewer(&mut s, viewer_path, 2, selector, Validity(0..u64::MAX))?
+            else {
+                panic!("expected viewer on replacement");
+            };
+            s.terminals.entries[0].viewers[0].channel.scope = viewer_scope;
+        }
+        ViewerTarget::Expired => {
+            s.terminals.entries[0].viewers[0].channel.validity = Validity(0..1);
+        }
+    }
+
+    let original = matches!(target, ViewerTarget::Original);
+    assert_eq!(
+        s.login_message(
+            viewer_path,
+            [8; 16],
+            Admission::ViewerWelcome(vid, slot),
+            welcome.map(WelcomeTarget::Viewer),
+        )
+        .is_some(),
+        original
+    );
+    s.receive_viewer(&mut link, pull)?;
+    assert_eq!(link.frame_attempts > 0, original);
+    assert_eq!(
+        s.terminals.entries[0].viewers[0].channel.confirmed,
+        original
+    );
+    assert_eq!(s.commit_handover(proposed), original);
+    Ok(())
+}
+
+#[test]
+fn deferred_viewer_work_follows_exact_object_and_tenure() -> Result<()> {
+    for target in [
+        ViewerTarget::Original,
+        ViewerTarget::ViewerDetached,
+        ViewerTarget::ReplacedSameSubject,
+        ViewerTarget::ReplacedDifferentSubject,
+        ViewerTarget::Expired,
+    ] {
+        deferred_viewer(target)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn viewer_is_isolated_from_driver_and_respects_limits_and_quiet_expiry() -> Result<()> {
+    let mut s = Sessions::default();
+    let mut link = test_link()?;
+    let owner_path = ReplyPath::fixture(3);
+    let viewer_path = ReplyPath::fixture(4);
+    let name = Some("main".parse().unwrap());
+    open_owner_shell(&mut s, owner_path, 1, name, SessionRequest::New(name))?;
+    let driver_scope = s.active().unwrap().scope;
+    s.terminals.entries[0]
+        .session
+        .resize(1, 80, 24, |_, _| Ok(()))?;
+
+    let mut viewer_ids = Vec::new();
+    for _ in 0..shellguard_protocol::MAX_SHARED_VIEWERS {
+        let Admission::ViewerWelcome(id, _) =
+            open_viewer(&mut s, viewer_path, 1, None, Validity(0..u64::MAX))?
+        else {
+            panic!("expected viewer slot");
+        };
+        viewer_ids.push(id);
+    }
+    assert!(matches!(
+        open_viewer(&mut s, viewer_path, 1, None, Validity(0..u64::MAX))?,
+        Admission::Reply(LoginReply::Full)
+    ));
+
+    // Moving a viewer advances only that viewer's binding/epoch and never
+    // touches the primary driver's scope, binding, or accepted sequence.
+    let moved_path = ReplyPath::fixture(9);
+    let moved_viewer_scope = s.terminals.entries[0].viewers[0].channel.scope;
+    let viewer_move = Move::fixture(
+        &s.terminals.entries[0].viewers[0].channel.key,
+        moved_viewer_scope,
+        viewer_path,
+        moved_path,
+    );
+    assert!(s.commit_handover(viewer_move));
+    assert_eq!(
+        s.terminals.entries[0].viewers[0].channel.binding,
+        moved_path
+    );
+    assert_eq!(s.terminals.entries[0].viewers[0].channel.scope.epoch, 1);
+    assert_eq!(s.active().unwrap().scope, driver_scope);
+    assert_eq!(s.active().unwrap().binding, owner_path);
+    assert_eq!(s.terminals.entries[0].session.accepted(), 1);
+
+    // Detaching and resuming the primary driver preserves attached viewers.
+    s.receive(&mut link, owner_path, Msg::Detach(driver_scope))?;
+    assert_eq!(s.terminals.viewer_count(), 4);
+    let resume = OwnerGrant::fixture(OwnerRequest {
+        owner: Owner::Sha256([1; 32]),
+        binding: owner_path,
+        size: (80, 24),
+        request: SessionRequest::Resume(None),
+        validity: Validity(0..u64::MAX),
+    });
+    assert!(matches!(s.login(resume)?, Admission::Welcome(_, 1)));
+    assert_eq!(s.terminals.viewer_count(), 4);
+
+    // Viewer quiet expiry arms a deadline and evicts only the quiet viewer.
+    let v0_contact = s.terminals.entries[0].viewers[0].contact;
+    let mut deadlines = Deadlines::default();
+    let mut wait = Interests::default();
+    s.terminals.interests(&mut wait, &mut deadlines)?;
+    assert!(
+        deadlines
+            .host
+            .is_some_and(|at| at <= v0_contact + terminals::VIEWER_QUIET)
+    );
+    s.terminals
+        .expire_viewers(SystemTime::now(), v0_contact + terminals::VIEWER_QUIET);
+    assert_eq!(s.terminals.viewer_count(), 0);
+
+    // Re-attach one viewer, then close the shell via the primary driver:
+    // viewer_closed records accepted == 0 (never the driver's sequence).
+    let Admission::ViewerWelcome(vid, _) =
+        open_viewer(&mut s, viewer_path, 1, None, Validity(0..u64::MAX))?
+    else {
+        panic!("expected viewer slot");
+    };
+    let driver_scope = s.active().unwrap().scope;
+    s.terminals.entries[0]
+        .session
+        .resize(1, 80, 24, |_, _| Ok(()))?;
+    s.receive(&mut link, owner_path, Msg::Close(driver_scope))?;
+    assert_eq!(s.terminals.viewer_count(), 0);
+    assert_eq!(s.viewer_closed.len(), 1);
+    assert_eq!(s.viewer_closed[0].scope.id, vid);
+    assert_eq!(s.viewer_closed[0].accepted, 0);
+    assert_eq!(s.closed.as_ref().unwrap().accepted, 1);
     Ok(())
 }

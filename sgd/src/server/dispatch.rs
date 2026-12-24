@@ -1,7 +1,7 @@
 //! Trusted dispatch. A terminal handler consumes the record that was
 //! checked here. No sibling can combine a path with newly supplied bytes.
 use super::*;
-use shellguard_server::session::authority::Tenure;
+use shellguard_server::session::authority::{Tenure, ViewerTenure};
 
 /// The route and payload came from one authenticated packet. Stamp it
 /// once. Holding this value never keeps a PTY, driver or key alive.
@@ -22,6 +22,43 @@ impl<'a> Record<'a> {
         path: ReplyPath,
         scope: Scope,
         msg: Msg<'a>,
+    ) -> Self {
+        Self::bind(table, path, scope, msg).unwrap()
+    }
+}
+
+/// Read-only actions permitted on a shared viewer scope.
+pub(super) enum ViewerAction {
+    Pull(shellguard_protocol::Request),
+    SignalsAck(u64),
+    Detach,
+}
+
+/// Authenticated single-use read-only viewer record stamped against one
+/// exact `ViewerTenure`. Cannot carry `Input`, `Resize`, `Close`, or `Pipe`.
+pub(super) struct ViewerRecord(ViewerTenure, ReplyPath, Scope, ViewerAction);
+
+impl ViewerRecord {
+    fn bind(table: &terminals::Table, path: ReplyPath, scope: Scope, msg: Msg<'_>) -> Option<Self> {
+        let action = match msg {
+            Msg::Pull(_, req) => ViewerAction::Pull(req),
+            Msg::SignalsAck(_, rev) => ViewerAction::SignalsAck(rev),
+            Msg::Detach(_) => ViewerAction::Detach,
+            _ => return None,
+        };
+        Some(Self(table.viewer_stamp(path, scope)?, path, scope, action))
+    }
+
+    pub(super) fn into_parts(self) -> (ViewerTenure, ReplyPath, Scope, ViewerAction) {
+        (self.0, self.1, self.2, self.3)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture(
+        table: &terminals::Table,
+        path: ReplyPath,
+        scope: Scope,
+        msg: Msg<'_>,
     ) -> Self {
         Self::bind(table, path, scope, msg).unwrap()
     }
@@ -54,6 +91,17 @@ impl Sessions {
                 binding.send(link, Msg::Detached(scope))?;
                 return Ok(());
             }
+            Msg::Detach(scope)
+                if self.viewer_detached.iter().any(|d| {
+                    d.scope == scope
+                        && d.binding == binding
+                        && d.at.elapsed() < QUIET
+                        && d.validity.live()
+                }) =>
+            {
+                binding.send(link, Msg::Detached(scope))?;
+                return Ok(());
+            }
             Msg::Input(scope, ..)
             | Msg::Resize(scope, ..)
             | Msg::Pull(scope, _)
@@ -64,6 +112,16 @@ impl Sessions {
             _ => return Ok(()),
         };
 
+        // Shared read-only viewers are routed strictly through ViewerRecord.
+        // Any disallowed message (Input, Resize, Close, Pipe) on a viewer
+        // scope is silently ignored without touching the shell or driver.
+        if self.terminals.viewer_stamp(binding, scope).is_some() {
+            if let Some(record) = ViewerRecord::bind(&self.terminals, binding, scope, msg) {
+                self.receive_viewer(link, record)?;
+            }
+            return Ok(());
+        }
+
         // Beyond the generic Unavailable response, only detach and close
         // receipts can answer a former viewer. Both require the old path.
         if self
@@ -72,10 +130,16 @@ impl Sessions {
         {
             // Unknown and unauthorized IDs get the same generic response.
             // Never let the ID alone recover the final input sequence.
+            let now = Instant::now();
             let reply = self
                 .closed
                 .as_ref()
-                .and_then(|r| r.ack(scope, binding, Instant::now()))
+                .and_then(|r| r.ack(scope, binding, now))
+                .or_else(|| {
+                    self.viewer_closed
+                        .iter()
+                        .find_map(|r| r.ack(scope, binding, now))
+                })
                 .map_or(Msg::Unavailable(scope), |accepted| {
                     Msg::Closed(scope, accepted)
                 });
@@ -141,8 +205,10 @@ pub async fn serve(
     let signals = Signals::new(sessions.revocable())?;
     let decode = if sessions.jobs.is_some() {
         shellguard_protocol::parse_jobs
-    } else {
+    } else if sessions.subject.is_some() {
         parse
+    } else {
+        shellguard_protocol::parse_view
     };
     loop {
         // Advance local time before accepting more work. A worker may

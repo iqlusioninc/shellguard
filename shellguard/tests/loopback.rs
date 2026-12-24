@@ -10,6 +10,8 @@ mod interactive;
 #[path = "loopback/network.rs"]
 mod network;
 mod support;
+#[path = "loopback/viewer.rs"]
+mod viewer;
 
 use anyhow::{Context, Result, ensure};
 use base64ct::{Base64, Encoding};

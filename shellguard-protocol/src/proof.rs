@@ -117,10 +117,11 @@ pub fn message(
 ) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
 
-    // The signed marker follows the Hello envelope. The experimental
-    // jobs selection has a separate domain even for a familiar operation.
+    // The signed marker follows the Hello envelope. Experimental jobs and
+    // shared read-only viewers each have a separate domain.
     let marker = match request {
         SessionRequest::Jobs(_) => crate::protocol::JOBS_MAGIC[2],
+        SessionRequest::View(_) => crate::protocol::VIEW_MAGIC[2],
         _ => crate::protocol::MARKER,
     };
 
@@ -321,5 +322,29 @@ mod tests {
             rx.accept(part(2048, 1, &[1; PIECE])),
             Some(Progress::Complete(bytes)) if bytes == [1; 2048]
         ));
+    }
+
+    #[test]
+    fn view_request_uses_sgv_signing_domain() {
+        let selector = Some("build".parse().unwrap());
+        let view = message(
+            &[4; 32],
+            &[5; 32],
+            "alice",
+            b"example",
+            SessionRequest::View(selector),
+        )
+        .unwrap();
+        let resume = message(
+            &[4; 32],
+            &[5; 32],
+            "alice",
+            b"example",
+            SessionRequest::Resume(selector),
+        )
+        .unwrap();
+        assert!(view.starts_with(&[0, 0, 0, b'V']));
+        assert!(resume.starts_with(&[0, 0, 0, 5]));
+        assert_ne!(view, resume);
     }
 }

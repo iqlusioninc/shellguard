@@ -211,6 +211,7 @@ async fn control_rejects_every_attachment_before_login() -> Result<()> {
         SessionRequest::Jobs(Request::Attach(job)),
         SessionRequest::Jobs(Request::Recover(job, [None; 2])),
         SessionRequest::Jobs(Request::Observe(job, [None; 2])),
+        SessionRequest::View(None),
     ] {
         let stop = Cancellation::default();
         let outcome = timeout(
@@ -225,5 +226,94 @@ async fn control_rejects_every_attachment_before_login() -> Result<()> {
         };
         ensure!(error.to_string() == "expected a non-attaching control request");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn viewer_receives_screen_and_detaches_without_input() -> Result<()> {
+    use shellguard::{
+        protocol::{VIEWER_SLOT_BASE, parse_view},
+        tokio::terminal::{ViewerHost, ViewerInput},
+    };
+
+    #[derive(Default)]
+    struct ReadOnlyPane {
+        screen: Option<String>,
+        saw_activity: bool,
+    }
+    impl ViewerHost for ReadOnlyPane {
+        fn input(&mut self) -> Result<Option<ViewerInput>> {
+            Ok(self.screen.is_some().then_some(ViewerInput::Detach))
+        }
+        fn event(&mut self, event: Event) -> Result<()> {
+            match event {
+                Event::Screen(text) => self.screen = Some(text),
+                Event::Activity(_) => self.saw_activity = true,
+                Event::Resized(_) => bail!("viewer cannot emit resize events"),
+            }
+            Ok(())
+        }
+    }
+
+    let (mut a, mut peer) = super::pair().await?;
+    a.connect()?;
+    let mut pane = ReadOnlyPane::default();
+    let frame = SCREEN.as_bytes();
+    let client = async {
+        let sign = |_: &Hash, nonce: &Hash, request: SessionRequest| {
+            ensure!(*nonce == NONCE && request == SessionRequest::View(None));
+            Ok(vec![1])
+        };
+        let Decision::Attached(viewer) = a.view(None, Cancellation::default(), sign).await? else {
+            bail!("viewer refused");
+        };
+        ensure!(viewer.number() == 2);
+        viewer.run(&mut pane).await
+    };
+    let server = async {
+        let (binding, packet) = receive(&mut peer).await?;
+        let Some(Msg::Hello(id, 0, 0, SessionRequest::View(None))) = parse_view(&packet) else {
+            bail!("expected SGV Hello");
+        };
+        reply(&mut peer, binding, Msg::Challenge(id, NONCE))?;
+        let mut detached = false;
+        loop {
+            let (source, packet) = receive(&mut peer).await?;
+            ensure!(source == binding);
+            let msg = match parse(&packet) {
+                Some(Msg::Proof(id, [1])) => {
+                    Msg::Welcome(id, SCOPE.id, VIEWER_SLOT_BASE + 1, &[5; 32])
+                }
+                Some(Msg::Pull(SCOPE, pull)) if pull.seen == 0 => Msg::Frame(
+                    SCOPE,
+                    Chunk {
+                        id: 1,
+                        base: 0,
+                        prefix: 0,
+                        suffix: 0,
+                        length: frame.len() as u32,
+                        offset: 0,
+                        bytes: frame,
+                    },
+                ),
+                Some(Msg::Pull(SCOPE, _)) => Msg::Current(SCOPE),
+                Some(Msg::Detach(SCOPE)) => {
+                    detached = true;
+                    Msg::Detached(SCOPE)
+                }
+                Some(Msg::Input(..) | Msg::Resize(..) | Msg::Close(..)) => {
+                    bail!("read-only viewer emitted a mutating message");
+                }
+                _ => continue,
+            };
+            reply(&mut peer, binding, msg)?;
+            if detached {
+                return Ok(());
+            }
+        }
+    };
+    let (end, _) = timeout(LIMIT, async { tokio::try_join!(client, server) }).await??;
+    ensure!(end == End::Detached);
+    ensure!(pane.saw_activity && pane.screen.as_deref().is_some_and(|s| s.contains("ready")));
     Ok(())
 }

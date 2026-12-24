@@ -23,7 +23,7 @@ mod dispatch;
 pub use dispatch::serve;
 mod jobs;
 mod terminals;
-use admission::Admitted;
+use admission::{Admitted, AdmittedViewer};
 pub(crate) use jobs::{ObserverSlot, ReaderPolicy};
 use terminals::ResumePrograms;
 pub(crate) use terminals::configure;
@@ -31,20 +31,23 @@ pub(crate) use terminals::configure;
 use crate::{
     exec::Job,
     handover::{Active, Handover, Move},
-    handshake::{Admission, Handshake, LoginDelivery, OwnerGrant, OwnerRequest, Validity},
+    handshake::{
+        Admission, Handshake, LoginDelivery, OwnerGrant, OwnerRequest, Validity, ViewerGrant,
+        ViewerRequest, WelcomeTarget,
+    },
     reactor::{Interests, Signals},
     reply::{ReplyPath, ServerLink},
     worker::Reaper,
 };
 use anyhow::Result;
 use shellguard_protocol::{
-    Delivery, Id, LoginReply, Msg, Scope, SessionRequest,
+    Delivery, Id, LoginReply, MAX_SHARED_VIEWERS, Msg, Scope, SessionRequest,
     auth::{Authority, Owner},
     handover::HandoverKey,
     keys::random,
     parse,
 };
-use shellguard_server::session::authority::Tenure;
+use shellguard_server::session::authority::{Tenure, ViewerTenure};
 use std::{
     future::poll_fn,
     sync::Arc,
@@ -154,6 +157,8 @@ pub(crate) struct Sessions {
     collector: Option<Attachment>,
     detached: Option<DetachReceipt>,
     closed: Option<CloseReceipt>,
+    viewer_detached: Vec<DetachReceipt>,
+    viewer_closed: Vec<CloseReceipt>,
     reaper: Reaper,
     resume_programs: ResumePrograms,
     // Pre-enrollment applies before the first job, including a signed List.
@@ -211,7 +216,7 @@ impl Sessions {
     }
 
     fn handover_states(&self) -> Vec<Active<'_>> {
-        let mut out = Vec::with_capacity(2);
+        let mut out = Vec::with_capacity(2 + MAX_SHARED_VIEWERS);
         if let Some(active) = self.active().filter(|a| a.validity.live()) {
             out.push(Active {
                 id: active.scope.id,
@@ -220,6 +225,7 @@ impl Sessions {
                 key: &active.key,
             });
         }
+        out.extend(self.terminals.viewer_handover_states());
         if let Some(observer) = self.observer_handover_state() {
             out.push(observer);
         }
@@ -238,13 +244,16 @@ impl Sessions {
     /// Keep pending input, the job, the key, and every deadline. Reset
     /// the screen transfer so the new channel can start with a full image.
     fn commit_handover(&mut self, proposed: Move) -> bool {
-        if self.active().is_none_or(|a| a.scope.id != proposed.id()) {
-            return self.commit_observer_handover(proposed);
+        if self.active().is_some_and(|a| a.scope.id == proposed.id()) {
+            if let Some(reader) = self.collector.as_mut() {
+                return reader.advance(proposed);
+            }
+            return self.terminals.handover(proposed);
         }
-        if let Some(reader) = self.collector.as_mut() {
-            return reader.advance(proposed);
+        if self.terminals.has_viewer_id(proposed.id()) {
+            return self.terminals.handover_viewer(proposed);
         }
-        self.terminals.handover(proposed)
+        self.commit_observer_handover(proposed)
     }
 
     /// Revoke the old driver before installing a fresh one. Do not let a
@@ -279,6 +288,9 @@ impl Sessions {
         {
             self.closed = None;
         }
+        self.terminals.expire_viewers(now, Instant::now());
+        self.viewer_detached.retain(|d| d.validity.contains(now));
+        self.viewer_closed.retain(|c| c.validity.contains(now));
     }
 
     #[cfg(test)]
@@ -289,11 +301,16 @@ impl Sessions {
     fn is_unconfirmed(&self, id: Id) -> bool {
         self.active()
             .is_some_and(|a| !a.confirmed && a.scope.id == id)
+            || self.terminals.unconfirmed_viewer(id)
             || self.unconfirmed_observer() == Some(id)
     }
 
     pub(crate) fn welcome_target(&self, binding: ReplyPath, id: Id) -> Option<Tenure> {
         self.terminals.stamp(binding, Scope { id, epoch: 0 })
+    }
+
+    pub(crate) fn viewer_welcome_target(&self, binding: ReplyPath, id: Id) -> Option<ViewerTenure> {
+        self.terminals.viewer_stamp(binding, Scope { id, epoch: 0 })
     }
 
     /// Resolve and send in one place. The dispatcher supplies a delivery
@@ -314,7 +331,7 @@ impl Sessions {
         binding: ReplyPath,
         attempt: Id,
         reply: Admission,
-        approved: Option<Tenure>,
+        approved: Option<WelcomeTarget>,
     ) -> Option<Msg<'_>> {
         let (id, number) = match reply {
             Admission::Status(receipt) => {
@@ -326,13 +343,36 @@ impl Sessions {
             Admission::ObserverWelcome(id) => {
                 return self.observer_welcome_message(binding, attempt, id);
             }
+            Admission::ViewerWelcome(id, number) => {
+                let Some(WelcomeTarget::Viewer(tenure)) = approved else {
+                    return None;
+                };
+                let (viewer, slot) = self.terminals.viewer_welcome(tenure)?;
+                if viewer.confirmed
+                    || viewer.binding != binding
+                    || viewer.scope != (Scope { id, epoch: 0 })
+                    || !viewer.validity.live()
+                    || number != slot
+                {
+                    return None;
+                }
+                return Some(Msg::Welcome(
+                    attempt,
+                    id,
+                    number,
+                    viewer.key.welcome_bytes(),
+                ));
+            }
             Admission::Reply(result) => return Some(Msg::Login(attempt, result)),
             Admission::Welcome(id, number) => (id, number),
         };
         let (active, slot) = if let Some(collector) = &self.collector {
             (collector, 0)
         } else {
-            self.terminals.welcome(approved?)?
+            let Some(WelcomeTarget::Driver(tenure)) = approved else {
+                return None;
+            };
+            self.terminals.welcome(tenure)?
         };
         if active.confirmed
             || active.binding != binding
@@ -460,6 +500,14 @@ impl Sessions {
             deadlines.add(c.at + CLOSE_WINDOW);
             deadlines.certificate(&c.validity);
         }
+        for d in &self.viewer_detached {
+            deadlines.add(d.at + QUIET);
+            deadlines.certificate(&d.validity);
+        }
+        for c in &self.viewer_closed {
+            deadlines.add(c.at + CLOSE_WINDOW);
+            deadlines.certificate(&c.validity);
+        }
         if let Some(a) = self.active() {
             deadlines.certificate(&a.validity);
         }
@@ -500,7 +548,36 @@ impl Sessions {
         {
             self.closed = None;
         }
+        self.viewer_detached
+            .retain(|d| now.duration_since(d.at) < QUIET);
+        self.viewer_closed
+            .retain(|r| now.duration_since(r.at) < CLOSE_WINDOW);
         self.poll_terminals(link)
+    }
+
+    fn record_viewer_detach(&mut self, receipt: DetachReceipt) {
+        if self.viewer_detached.len() >= MAX_SHARED_VIEWERS {
+            self.viewer_detached.remove(0);
+        }
+        self.viewer_detached.push(receipt);
+    }
+
+    fn ack_viewer_close(&mut self, link: &mut ServerLink, active: Attachment) -> Result<()> {
+        if !active.validity.live() {
+            return Ok(());
+        }
+        if self.viewer_closed.len() >= MAX_SHARED_VIEWERS {
+            self.viewer_closed.remove(0);
+        }
+        self.viewer_closed.push(CloseReceipt {
+            scope: active.scope,
+            binding: active.binding,
+            validity: active.validity,
+            accepted: 0,
+            at: Instant::now(),
+        });
+        active.binding.send(link, Msg::Closed(active.scope, 0))?;
+        Ok(())
     }
 
     fn ack_close(

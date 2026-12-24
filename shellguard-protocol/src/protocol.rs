@@ -42,6 +42,9 @@ pub(crate) const MAGIC: &[u8; 3] = &[b'S', b'G', MARKER];
 // experiment (SGJ), whose Stop and reader Cancel destroyed output.
 pub(crate) const JOBS_MAGIC: &[u8; 3] = b"SGK";
 
+// Shared read-only viewer Hello requests use their own envelope and signing domain.
+pub(crate) const VIEW_MAGIC: &[u8; 3] = b"SGV";
+
 /// Largest terminal input record or pipe data frame in bytes. Even the
 /// widest counters must fit alongside it in [`MAX_PAYLOAD`].
 pub const MAX_INPUT: usize = 960;
@@ -219,6 +222,7 @@ impl Msg<'_> {
             | Self::JobPart(..)
             | Self::JobAck(..)
             | Self::Observe(..) => JOBS_MAGIC,
+            Self::Hello(_, _, _, SessionRequest::View(_)) => VIEW_MAGIC,
             _ => MAGIC,
         }
     }
@@ -271,22 +275,28 @@ impl Msg<'_> {
 /// still checks direction, field values, and authority in the current
 /// state. See [`Msg`] for a local round trip.
 pub fn parse(packet: &[u8]) -> Option<Msg<'_>> {
-    decode(packet, false)
+    decode(packet, false, false)
 }
 
 /// Also accept the opt-in jobs envelopes. Require the exact marker for
 /// each message, including the nested request or result of a login.
 /// A jobs listener still has to reject ordinary login selections.
 pub fn parse_jobs(packet: &[u8]) -> Option<Msg<'_>> {
-    decode(packet, true)
+    decode(packet, true, false)
 }
 
-fn decode(packet: &[u8], jobs: bool) -> Option<Msg<'_>> {
+/// Also accept shared read-only viewer `SGV` login requests while rejecting
+/// experimental `SGK` jobs envelopes.
+pub fn parse_view(packet: &[u8]) -> Option<Msg<'_>> {
+    decode(packet, false, true)
+}
+
+fn decode(packet: &[u8], jobs: bool, view: bool) -> Option<Msg<'_>> {
     if packet.len() > MAX_PAYLOAD {
         return None;
     }
     let (prefix, body) = packet.split_at_checked(MAGIC.len())?;
-    if prefix != MAGIC && !(jobs && prefix == JOBS_MAGIC) {
+    if prefix != MAGIC && !(jobs && prefix == JOBS_MAGIC) && !(view && prefix == VIEW_MAGIC) {
         return None;
     }
 
@@ -524,6 +534,48 @@ mod tests {
                 .unwrap()
                 .len();
             assert!(parse(&wire[..len]).is_none());
+        }
+    }
+
+    #[test]
+    fn view_hello_uses_distinct_sgv_envelope() {
+        use crate::{Selector, is_viewer_slot, viewer_shell_number};
+
+        for slot in 132..=135 {
+            assert!(is_viewer_slot(slot));
+            assert_eq!(viewer_shell_number(slot), Some(slot - 131));
+        }
+        for slot in [0, 1, 4, 131, 136, 139, 255] {
+            assert!(!is_viewer_slot(slot));
+            assert_eq!(viewer_shell_number(slot), None);
+        }
+
+        let mut wire = [0; MAX_PAYLOAD];
+        let mut copy = [0; MAX_PAYLOAD];
+        for selector in [
+            None,
+            Some(Selector::Name("build".parse().unwrap())),
+            Some("2".parse().unwrap()),
+        ] {
+            let request = SessionRequest::View(selector);
+            let encoded = Msg::Hello([9; 16], 0, 0, request)
+                .encode(&mut wire)
+                .unwrap();
+            assert_eq!(&encoded[..3], VIEW_MAGIC);
+            assert!(parse(encoded).is_none());
+            assert!(parse_jobs(encoded).is_none());
+            assert!(matches!(
+                parse_view(encoded),
+                Some(Msg::Hello(id, 0, 0, decoded)) if id == [9; 16] && decoded == request
+            ));
+
+            copy[..encoded.len()].copy_from_slice(encoded);
+            for wrong in [MAGIC, JOBS_MAGIC] {
+                copy[..3].copy_from_slice(wrong);
+                assert!(parse(&copy[..encoded.len()]).is_none());
+                assert!(parse_jobs(&copy[..encoded.len()]).is_none());
+                assert!(parse_view(&copy[..encoded.len()]).is_none());
+            }
         }
     }
 }

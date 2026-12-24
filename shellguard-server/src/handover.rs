@@ -132,13 +132,13 @@ pub enum Action<B> {
     Verify(Proof<B>),
 }
 
-/// One outstanding challenge, one in-flight proof, and up to two recent
-/// committed moves (one per concurrent attachment). A newer offer can arrive
-/// during verification.
+/// One outstanding challenge, one in-flight proof, and up to six recent
+/// committed moves (primary, observer, and up to four shared viewers). A
+/// newer offer can arrive during verification.
 pub struct Handover<B> {
     pending: Option<Offer<B>>,
     verifying: Option<Offer<B>>,
-    last: [Option<(Duration, Commit<B>)>; 2],
+    last: [Option<(Duration, Commit<B>)>; 6],
     next_check: Duration,
 }
 
@@ -147,7 +147,7 @@ impl<B> Default for Handover<B> {
         Self {
             pending: None,
             verifying: None,
-            last: [None, None],
+            last: [const { None }; 6],
             next_check: Duration::ZERO,
         }
     }
@@ -316,12 +316,12 @@ impl<B: Copy + Eq> Handover<B> {
             pos
         } else if let Some(pos) = self.last.iter().position(Option::is_none) {
             pos
-        } else if self.last[0].as_ref().map(|(at, _)| *at)
-            <= self.last[1].as_ref().map(|(at, _)| *at)
-        {
-            0
         } else {
-            1
+            self.last
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.as_ref().map(|(at, _)| *at))
+                .map_or(0, |(idx, _)| idx)
         };
         let (_, receipt) = self.last[slot].insert((now, commit));
         receipt.acknowledgement()
@@ -471,6 +471,39 @@ mod tests {
         let verified = proof.verify(&key, |b| [b; 32])?;
         assert!(moves.finish(WINDOW, Some(verified)).is_none());
         assert!(moves.proof(WINDOW, 2, part(&bytes), ORIGINAL).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn confirms_six_attachments_and_evicts_oldest() -> Result<()> {
+        let mut moves = Handover::default();
+        for i in 0..7u8 {
+            let commit = Commit {
+                id: [i + 1; 16],
+                from: ORIGINAL.binding,
+                epoch: ORIGINAL.epoch,
+                to: MOVED.binding,
+                attempt: ATTEMPT,
+                nonce: NONCE,
+                proof: Vec::new(),
+            };
+            assert!(
+                moves
+                    .confirm(Duration::from_secs(u64::from(i)), commit)
+                    .is_some()
+            );
+        }
+        assert!(moves.last.iter().all(Option::is_some));
+        assert!(moves.last.iter().flatten().all(|(_, c)| c.id != [1; 16]));
+        for i in 1..7u8 {
+            assert!(
+                moves
+                    .last
+                    .iter()
+                    .flatten()
+                    .any(|(_, c)| c.id == [i + 1; 16])
+            );
+        }
         Ok(())
     }
 }

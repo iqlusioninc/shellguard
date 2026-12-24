@@ -73,6 +73,7 @@ a MAC over delegated signatures.
 | --- | --- |
 | See a real shell survive packet loss | [Run a loopback test](#try-it), then [open your own terminal](#open-a-terminal-by-hand) |
 | Come back to a running build | [Detach and resume](#detach-resume-and-expiry) |
+| Watch a running shell without typing | `sg -x --read-only [-S NAME\|NUMBER] HOST` (up to 4 concurrent viewers, `Ctrl-]` to detach) |
 | Run a program from a script | [Commands and pipes](#commands-and-pipes) and [output recovery](#collect-a-command-after-a-disconnect) |
 | Check whether a submission ran | [One-operation experiment](#recover-one-operation) and [job design](docs/JOBS.md) |
 | Understand the two layers of WireGuard | [Follow the route](docs/TOUR.md#where-does-each-tunnel-end) and [use a Tailscale subnet router](#through-a-tailscale-bastion) |
