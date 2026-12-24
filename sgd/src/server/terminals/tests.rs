@@ -658,3 +658,167 @@ fn rekey_preserves_queued_bytes_but_retires_unsubmitted_records() -> Result<()> 
     assert_eq!(shell.session.accepted(), 1);
     Ok(())
 }
+
+#[test]
+fn retired_or_replaced_shell_revokes_capture_and_isolates_wait() -> Result<()> {
+    let mut s = test_sessions()?;
+    let mut link = test_link()?;
+    let path = ReplyPath::fixture(3);
+    let other_path = ReplyPath::fixture(4);
+    let owner_a = Owner::Sha256([1; 32]);
+    let owner_b = Owner::Sha256([9; 32]);
+    let sel: shellguard_protocol::Selector = "1".parse().unwrap();
+
+    // Admit Capture + Wait(Prompt) on shell 1 (index 0).
+    let cap_grant = OwnerGrant::fixture(OwnerRequest {
+        owner: owner_a,
+        size: (0, 0),
+        request: SessionRequest::Control(ControlRequest::Capture {
+            target: sel,
+            plain: true,
+            scrollback: 0,
+        }),
+        binding: path,
+        validity: Validity(0..u64::MAX),
+    });
+    let Admission::ControlWelcome(cap_id, cap_slot) = s.login(cap_grant)? else {
+        panic!("expected ControlWelcome for capture");
+    };
+    assert!((CONTROL_SLOT_BASE..CONTROL_SLOT_BASE + 4).contains(&cap_slot));
+
+    let wait_grant = OwnerGrant::fixture(OwnerRequest {
+        owner: owner_a,
+        size: (0, 0),
+        request: SessionRequest::Control(ControlRequest::Wait {
+            target: sel,
+            kind: WaitKind::Prompt,
+            timeout_secs: 3600,
+        }),
+        binding: path,
+        validity: Validity(0..u64::MAX),
+    });
+    let Admission::ControlWelcome(wait_id, _wait_slot) = s.login(wait_grant)? else {
+        panic!("expected ControlWelcome for wait");
+    };
+
+    // Positive control: capture welcome is live before retirement.
+    assert!(
+        s.terminals
+            .control_welcome(path, cap_id, cap_slot)
+            .is_some()
+    );
+
+    // Prepare a pending Move for the capture before shell 1 retires.
+    let cap_key = s.terminals.entries[0].captures[0].channel.key.clone();
+    let cap_move = Move::fixture(
+        &cap_key,
+        Scope {
+            id: cap_id,
+            epoch: 0,
+        },
+        path,
+        other_path,
+    );
+
+    // Retire shell 1, then replace slot 1 under a different owner (owner_b).
+    s.finish_terminal(0, &mut link)?;
+    let new_instance = s.terminals.instances.allocate().unwrap();
+    let new_term = pty::test_terminal("/bin/sh", &[])?;
+    s.terminals
+        .entries
+        .push(Shell::new(new_instance, None, 1, None, owner_b, new_term));
+
+    // Capture grant, welcome retry, and pending handover are all revoked.
+    assert!(
+        s.terminals
+            .control_welcome(path, cap_id, cap_slot)
+            .is_none()
+    );
+    assert!(!s.commit_handover(cap_move));
+    assert!(!s.terminals.has_live_control(
+        path,
+        Scope {
+            id: cap_id,
+            epoch: 0,
+        },
+    ));
+
+    // The wait detached into finished_waits and MUST stay live only to report Exited.
+    assert!(s.terminals.has_live_control(
+        path,
+        Scope {
+            id: wait_id,
+            epoch: 0,
+        },
+    ));
+    assert!(s.terminals.finished_waits.len() == 1);
+    assert_eq!(s.terminals.entries.last().unwrap().waits.len(), 0);
+
+    // Abandoned wait is evicted after CONTROL_QUIET even with a 3600s timeout.
+    let mut deadlines = Deadlines::default();
+    let mut wait = Interests::default();
+    s.terminals.interests(&mut wait, &mut deadlines)?;
+    assert!(deadlines.host.is_some());
+
+    let future = Instant::now() + CONTROL_QUIET + Duration::from_secs(1);
+    s.terminals.expire_control(SystemTime::now(), future);
+    assert!(s.terminals.finished_waits.is_empty());
+    Ok(())
+}
+
+#[test]
+fn start_detached_preserves_active_driver_and_caps_control_slots() -> Result<()> {
+    let mut s = test_sessions()?;
+    let path = ReplyPath::fixture(3);
+    let owner = Owner::Sha256([1; 32]);
+    let name: shellguard_protocol::SessionName = "bg".parse().unwrap();
+
+    let start_grant = OwnerGrant::fixture(OwnerRequest {
+        owner,
+        size: (80, 24),
+        request: SessionRequest::Control(ControlRequest::StartDetached(Some(name))),
+        binding: path,
+        validity: Validity(0..u64::MAX),
+    });
+    let Admission::Reply(LoginReply::Control(ControlReply::Started(info))) =
+        s.login(start_grant)?
+    else {
+        panic!("expected Started reply");
+    };
+    assert_eq!(info.name, Some(name));
+    assert!(!info.attached);
+    // Original primary driver remains intact.
+    assert!(s.active().is_some());
+
+    let sel: shellguard_protocol::Selector = "bg".parse().unwrap();
+    for _ in 0..MAX_CONTROL_ATTACHMENTS {
+        let g = OwnerGrant::fixture(OwnerRequest {
+            owner,
+            size: (0, 0),
+            request: SessionRequest::Control(ControlRequest::Wait {
+                target: sel,
+                kind: WaitKind::Exit,
+                timeout_secs: 60,
+            }),
+            binding: path,
+            validity: Validity(0..u64::MAX),
+        });
+        assert!(matches!(s.login(g)?, Admission::ControlWelcome(..)));
+    }
+    let extra = OwnerGrant::fixture(OwnerRequest {
+        owner,
+        size: (0, 0),
+        request: SessionRequest::Control(ControlRequest::Wait {
+            target: sel,
+            kind: WaitKind::Exit,
+            timeout_secs: 60,
+        }),
+        binding: path,
+        validity: Validity(0..u64::MAX),
+    });
+    assert!(matches!(
+        s.login(extra)?,
+        Admission::Reply(LoginReply::Full)
+    ));
+    Ok(())
+}

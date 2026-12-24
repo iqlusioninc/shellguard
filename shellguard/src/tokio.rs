@@ -12,6 +12,7 @@
 //! The host chooses the signer and checks its own policy at signing time.
 //! No worker inherits a signing identity, host I/O or process policy.
 
+pub mod control;
 pub mod pipe;
 mod session;
 pub mod terminal;

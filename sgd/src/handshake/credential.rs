@@ -148,6 +148,7 @@ impl Verified {
             | SessionRequest::List
             | SessionRequest::Exec(_)
             | SessionRequest::Recover(..)
+            | SessionRequest::Control(_)
             | SessionRequest::Jobs(
                 Request::Window
                 | Request::Shell(..)

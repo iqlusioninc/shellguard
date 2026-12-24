@@ -171,6 +171,8 @@ pub enum Msg<'a> {
     Signals(Scope, crate::signals::TerminalSignals),
     /// Acknowledge the most recent terminal signal revision.
     SignalsAck(Scope, u64),
+    /// Bounded read-only PTY automation message (`SGC` envelope).
+    Control(Scope, #[serde(borrow)] crate::control::ControlMsg<'a>),
 }
 
 /// A viewer's progress on a screen transfer. Start with [`Request::default`]
@@ -219,6 +221,9 @@ impl Msg<'_> {
             | Self::JobPart(..)
             | Self::JobAck(..)
             | Self::Observe(..) => JOBS_MAGIC,
+            Self::Hello(_, _, _, SessionRequest::Control(_))
+            | Self::Login(_, LoginReply::Control(_))
+            | Self::Control(..) => crate::control::CONTROL_MAGIC,
             _ => MAGIC,
         }
     }
@@ -271,22 +276,30 @@ impl Msg<'_> {
 /// still checks direction, field values, and authority in the current
 /// state. See [`Msg`] for a local round trip.
 pub fn parse(packet: &[u8]) -> Option<Msg<'_>> {
-    decode(packet, false)
+    decode(packet, false, false)
 }
 
 /// Also accept the opt-in jobs envelopes. Require the exact marker for
 /// each message, including the nested request or result of a login.
 /// A jobs listener still has to reject ordinary login selections.
 pub fn parse_jobs(packet: &[u8]) -> Option<Msg<'_>> {
-    decode(packet, true)
+    decode(packet, true, false)
 }
 
-fn decode(packet: &[u8], jobs: bool) -> Option<Msg<'_>> {
+/// Also accept the `SGC` PTY automation envelopes on ordinary listeners.
+pub fn parse_control(packet: &[u8]) -> Option<Msg<'_>> {
+    decode(packet, false, true)
+}
+
+fn decode(packet: &[u8], jobs: bool, control: bool) -> Option<Msg<'_>> {
     if packet.len() > MAX_PAYLOAD {
         return None;
     }
     let (prefix, body) = packet.split_at_checked(MAGIC.len())?;
-    if prefix != MAGIC && !(jobs && prefix == JOBS_MAGIC) {
+    let allowed = prefix == MAGIC
+        || (jobs && prefix == JOBS_MAGIC)
+        || (control && prefix == crate::control::CONTROL_MAGIC);
+    if !allowed {
         return None;
     }
 
@@ -303,6 +316,12 @@ fn decode(packet: &[u8], jobs: bool) -> Option<Msg<'_>> {
         return None;
     }
     if matches!(&msg, Msg::Signals(_, sigs) if !sigs.valid()) {
+        return None;
+    }
+    if matches!(&msg, Msg::Hello(_, _, _, SessionRequest::Control(req)) if !req.valid()) {
+        return None;
+    }
+    if matches!(&msg, Msg::Control(_, ctrl) if !ctrl.valid()) {
         return None;
     }
     trailing.is_empty().then_some(msg)

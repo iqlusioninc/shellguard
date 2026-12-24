@@ -48,6 +48,7 @@ impl Sessions {
                 }
                 self.login_terminal(Admitted(grant))
             }
+            (false, SessionRequest::Control(_)) => self.login_control(Admitted(grant)),
         }
     }
 }

@@ -1120,6 +1120,12 @@ Restrict access to audit records. Bound event rates and encode untrusted
 fields. Omit credentials, helper output, argv, terminal data, attachment
 IDs, proofs, and secrets, including from diagnostics and crash reports.
 
+## PTY automation (`SGC`) under `privsep`
+
+The current `sgd` rejects `SessionRequest::Control` (`sg -d`, `sg capture`,
+`sg wait`) in `privsep` and `--jobs` mode. Only ordinary listeners accept
+`SGC` envelopes.
+
 [sources]: #openssh-authorization-sources
 [tree]: https://github.com/iqlusioninc/shellguard/tree/216ee17b690d4800e5bbc396ee1708085669f48558534989a75a5cd50efb562d
 [wire]: PROTOCOL.md

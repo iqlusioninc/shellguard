@@ -27,6 +27,36 @@ impl<'a> Record<'a> {
     }
 }
 
+/// Sealed control record stamped at the trusted dispatcher boundary.
+pub(super) struct ControlRecord<'a>(
+    ReplyPath,
+    Scope,
+    shellguard_protocol::control::ControlMsg<'a>,
+);
+
+impl<'a> ControlRecord<'a> {
+    fn bind(
+        table: &terminals::Table,
+        path: ReplyPath,
+        scope: Scope,
+        msg: shellguard_protocol::control::ControlMsg<'a>,
+    ) -> Option<Self> {
+        table
+            .has_live_control(path, scope)
+            .then_some(Self(path, scope, msg))
+    }
+
+    pub(super) fn into_parts(
+        self,
+    ) -> (
+        ReplyPath,
+        Scope,
+        shellguard_protocol::control::ControlMsg<'a>,
+    ) {
+        (self.0, self.1, self.2)
+    }
+}
+
 impl Sessions {
     #[cfg(test)]
     pub(super) fn receive(
@@ -44,6 +74,19 @@ impl Sessions {
         self.expire(SystemTime::now());
         if let Msg::Observe(scope, message) = msg {
             return self.observe_receive(link, binding, scope, message);
+        }
+        if let Msg::Control(scope, message) = msg {
+            if let Some(record) = ControlRecord::bind(&self.terminals, binding, scope, message) {
+                return self.receive_control(link, record);
+            }
+            let reply = self
+                .terminals
+                .closed_control_ack(binding, scope)
+                .map_or(Msg::Unavailable(scope), |accepted| {
+                    Msg::Closed(scope, accepted)
+                });
+            binding.send(link, reply)?;
+            return Ok(());
         }
         let scope = match msg {
             Msg::Detach(scope)
@@ -141,8 +184,10 @@ pub async fn serve(
     let signals = Signals::new(sessions.revocable())?;
     let decode = if sessions.jobs.is_some() {
         shellguard_protocol::parse_jobs
-    } else {
+    } else if sessions.reaper.split() {
         parse
+    } else {
+        shellguard_protocol::parse_control
     };
     loop {
         // Advance local time before accepting more work. A worker may
@@ -171,7 +216,10 @@ pub async fn serve(
             // A failed first launch may have consumed our only worker.
             started |= !sessions.empty() || sessions.reaper.spent();
         }
-        if sessions.draining(started) && sessions.closed.is_none() {
+        if sessions.draining(started)
+            && sessions.closed.is_none()
+            && sessions.terminals.control_closed_empty()
+        {
             return Ok(());
         }
 

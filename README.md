@@ -259,6 +259,9 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg [USER@]HOST[:PORT] -- PROGRAM [ARG]...` | Run a program with separate stdin, stdout, and stderr pipes. |
 | `sg --recover NAME HOST` | Authenticate again to collect the rest of a retained command. |
 | `sg -S NAME HOST` | Start a named shell. An existing name is an error. |
+| `sg -d [-S NAME] HOST` | Start a new shell detached without attaching a local terminal. |
+| `sg capture -S TARGET [--vt] [--scrollback N] HOST` | Capture a bounded read-only snapshot of a shell's screen (and up to 500 lines of plain scrollback). |
+| `sg wait -S TARGET [--until exit\|prompt\|attention] [--timeout SECS] HOST` | Wait for a shell condition (exits `0` on match, `124` on timeout). |
 | `sg -r HOST` | Resume the sole detached shell. If several are detached, list the choices and exit with an error. |
 | `sg -r -S NAME HOST` | Resume a detached shell by exact name or number. A missing session is an error. |
 | `sg sessions [-i KEY] [-p PORT] [USER@]HOST[:PORT]` | Authenticate and list sessions without opening a PTY. |

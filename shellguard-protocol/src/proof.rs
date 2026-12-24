@@ -121,6 +121,7 @@ pub fn message(
     // jobs selection has a separate domain even for a familiar operation.
     let marker = match request {
         SessionRequest::Jobs(_) => crate::protocol::JOBS_MAGIC[2],
+        SessionRequest::Control(_) => crate::control::CONTROL_MAGIC[2],
         _ => crate::protocol::MARKER,
     };
 

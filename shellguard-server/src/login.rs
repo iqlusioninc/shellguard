@@ -65,6 +65,7 @@ use alloc::vec::Vec;
 use core::{ops::Range, time::Duration};
 use shellguard_protocol::{
     Hash, Id, LoginReply, MAX_PAYLOAD, Msg, SessionRequest,
+    control::ControlRequest,
     jobs::{JobRef, Reply, Request},
     proof::{Assembly, Progress},
     valid_size,
@@ -90,6 +91,8 @@ pub enum Admission {
     Welcome(Id, u8),
     /// Read-only output observer attachment identifier.
     ObserverWelcome(Id),
+    /// Bounded control attachment identifier and slot (`136..=139`).
+    ControlWelcome(Id, u8),
     /// Resolve against the live observer grant at delivery, including retries.
     Observer(ObserverReceipt),
     /// Resolve against the live reader grant at delivery, including retries.
@@ -162,6 +165,7 @@ enum Role {
     Owner,
     Status(JobRef),
     Observe(JobRef),
+    Control,
 }
 
 /// The exact completing packet, retained across deferred verification.
@@ -220,6 +224,8 @@ pub struct Login<B> {
     status: Option<Completion<B>>,
     observer_welcome: Option<Completion<B>>,
     observer_other: Option<Completion<B>>,
+    control_welcome: Option<Completion<B>>,
+    control_other: Option<Completion<B>>,
     next_check: Duration,
 }
 
@@ -233,6 +239,8 @@ impl<B> Default for Login<B> {
             status: None,
             observer_welcome: None,
             observer_other: None,
+            control_welcome: None,
+            control_other: None,
             next_check: Duration::ZERO,
         }
     }
@@ -258,6 +266,8 @@ impl<B: Copy + Eq> Login<B> {
             .chain(&self.status)
             .chain(&self.observer_welcome)
             .chain(&self.observer_other)
+            .chain(&self.control_welcome)
+            .chain(&self.control_other)
     }
 
     /// Retire state on timeout and after every change to the attachment,
@@ -284,10 +294,18 @@ impl<B: Copy + Eq> Login<B> {
             &mut self.status,
             &mut self.observer_welcome,
             &mut self.observer_other,
+            &mut self.control_welcome,
+            &mut self.control_other,
         ] {
             if slot.as_ref().is_some_and(|c| {
                 !c.live(now)
-                    || matches!(c.reply, Admission::Welcome(id, _) | Admission::ObserverWelcome(id) if !unconfirmed(id))
+                    || matches!(
+                        c.reply,
+                        Admission::Welcome(id, _)
+                            | Admission::ObserverWelcome(id)
+                            | Admission::ControlWelcome(id, _)
+                            if !unconfirmed(id)
+                    )
             }) {
                 *slot = None;
             }
@@ -346,7 +364,11 @@ impl<B: Copy + Eq> Login<B> {
             let valid = match request {
                 SessionRequest::New(_)
                 | SessionRequest::Resume(_)
-                | SessionRequest::Jobs(Request::Attach(_)) => valid_size(cols, rows),
+                | SessionRequest::Jobs(Request::Attach(_))
+                | SessionRequest::Control(ControlRequest::StartDetached(_)) => {
+                    valid_size(cols, rows)
+                }
+                SessionRequest::Control(req) => size == (0, 0) && req.valid(),
                 _ => size == (0, 0),
             };
             if !valid {
@@ -394,6 +416,7 @@ impl<B: Copy + Eq> Login<B> {
                 role: match c.offer.request {
                     SessionRequest::Jobs(Request::Status(job)) => Role::Status(job),
                     SessionRequest::Jobs(Request::Observe(job, _)) => Role::Observe(job),
+                    SessionRequest::Control(_) => Role::Control,
                     _ => Role::Owner,
                 },
             },
@@ -448,6 +471,12 @@ impl<B: Copy + Eq> Login<B> {
             | (_, Admission::ObserverWelcome(_))
             | (_, Admission::Observer(_))
             | (_, Admission::Reply(LoginReply::Jobs(Reply::ObserveGap(..)))) => denied,
+            (Role::Control, Admission::ControlWelcome(..))
+            | (Role::Control, Admission::Reply(LoginReply::Control(_)))
+            | (Role::Control, Admission::Reply(_)) => reply,
+            (Role::Control, _)
+            | (_, Admission::ControlWelcome(..))
+            | (_, Admission::Reply(LoginReply::Control(_))) => denied,
             (Role::Owner, _) => reply,
         };
 
@@ -473,6 +502,10 @@ impl<B: Copy + Eq> Login<B> {
                 self.observer_welcome = Some(receipt)
             }
             Role::Observe(_) => self.observer_other = Some(receipt),
+            Role::Control if matches!(reply, Admission::ControlWelcome(..)) => {
+                self.control_welcome = Some(receipt)
+            }
+            Role::Control => self.control_other = Some(receipt),
             Role::Owner if matches!(reply, Admission::Welcome(..)) => self.welcome = Some(receipt),
             Role::Owner => self.other = Some(receipt),
         }

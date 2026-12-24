@@ -36,6 +36,7 @@ use anyhow::{Context, Result, bail, ensure};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::unistd::{Uid, User};
 use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
+use shellguard_protocol::control::{MAX_CAPTURE_BYTES, MAX_SCROLLBACK_LINES};
 use shellguard_protocol::signals::{ResumeContext, SignalParser, TerminalSignals};
 use zeroize::Zeroizing;
 
@@ -48,8 +49,14 @@ struct Emulator(Option<vt100::Parser>);
 
 impl Emulator {
     fn new(rows: NonZeroU16, cols: NonZeroU16) -> Result<Self> {
-        catch_unwind(|| Self(Some(vt100::Parser::new(rows, cols, 0))))
-            .map_err(|_| anyhow::anyhow!("terminal emulator initialization failed"))
+        catch_unwind(|| {
+            Self(Some(vt100::Parser::new(
+                rows,
+                cols,
+                usize::from(MAX_SCROLLBACK_LINES),
+            )))
+        })
+        .map_err(|_| anyhow::anyhow!("terminal emulator initialization failed"))
     }
 
     fn with<T>(&mut self, op: impl FnOnce(&mut vt100::Parser) -> T) -> Result<T> {
@@ -240,6 +247,60 @@ impl Terminal {
 
     pub fn signals(&self) -> &TerminalSignals {
         self.signals.signals()
+    }
+
+    /// Monotonic count of `OSC 133;A` prompt markers observed on this PTY.
+    pub fn prompt_seq(&self) -> u64 {
+        self.signals.prompt_seq()
+    }
+
+    /// Produce a bounded immutable capture of this terminal. When `plain` is
+    /// false, returns a self-contained VT repaint snapshot.
+    pub fn capture(&mut self, plain: bool, scrollback: u16) -> Result<Vec<u8>> {
+        if !plain {
+            return self.snapshot();
+        }
+        let scroll = usize::from(scrollback.min(MAX_SCROLLBACK_LINES));
+        self.emulator.with(|parser| {
+            let mut text = String::new();
+            if scroll > 0 {
+                let rows = usize::from(parser.screen().size().0.get());
+                let mut offset = scroll;
+                while offset > 0 {
+                    let step = offset.min(rows);
+                    parser.screen_mut().set_scrollback(offset);
+                    let chunk = parser.screen().contents();
+                    if !chunk.is_empty() {
+                        if !text.is_empty() {
+                            text.push('\n');
+                        }
+                        text.push_str(&chunk);
+                    }
+                    offset = offset.saturating_sub(step);
+                }
+                parser.screen_mut().set_scrollback(0);
+            }
+            let visible = parser.screen().contents();
+            if !visible.is_empty() {
+                if !text.is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&visible);
+            }
+            let mut out = Vec::with_capacity(text.len().min(MAX_CAPTURE_BYTES));
+            for ch in text.chars() {
+                if ch.is_control() && !matches!(ch, '\n' | '\t') {
+                    continue;
+                }
+                let mut enc = [0u8; 4];
+                let s = ch.encode_utf8(&mut enc);
+                if out.len() + s.len() > MAX_CAPTURE_BYTES {
+                    break;
+                }
+                out.extend_from_slice(s.as_bytes());
+            }
+            out
+        })
     }
 
     /// Make one nonblocking write. The session retains the unwritten suffix.

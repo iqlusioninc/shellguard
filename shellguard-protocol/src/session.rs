@@ -134,6 +134,8 @@ pub enum SessionRequest {
     Recover(SessionName, [Option<u64>; 2]),
     /// Use the separate [experimental jobs protocol](crate::jobs).
     Jobs(crate::jobs::Request),
+    /// Bounded read-only PTY automation under the `SGC` envelope.
+    Control(crate::control::ControlRequest),
 }
 
 /// A shell as observed when the server made its listing decision. A later
@@ -171,6 +173,8 @@ pub enum LoginReply {
     Busy,
     /// Response to an experimental operation, including owner and reader queries.
     Jobs(crate::jobs::Reply),
+    /// Response to a non-attaching PTY automation request (`SGC`).
+    Control(crate::control::ControlReply),
 }
 
 #[cfg(test)]

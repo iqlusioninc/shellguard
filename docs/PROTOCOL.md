@@ -1426,3 +1426,35 @@ Observer login results can reveal
 occupancy or whether a requested offset was available. Recheck the window,
 live grant and revocation before releasing `ObserveGap`, `Busy` or
 `Unavailable`, including on an identical retry.
+
+## Bounded read-only PTY automation (`SGC`)
+
+Detached shell creation (`sg -d`), screen capture (`sg capture`), and
+condition waiting (`sg wait`) travel under a dedicated three-byte marker
+`SGC` (`53 47 43`), preserving V0.1 (`SG\x05`) and jobs (`SGK`) wire
+encodings byte-for-byte. Signed login transcripts use `BE32(67)` (`b'C'`) as
+the marker prefix.
+
+Control attachments use reserved welcome slots `136..=139`
+(`CONTROL_SLOT_BASE`), disjoint from command slot `0`, PTY slots `1..=4`,
+and observer slot `255`. At most four concurrent control attachments and
+512 KiB of total retained capture data are permitted per listener.
+
+| Tag | `ControlRequest` variant | Size requirement |
+| ---: | --- | --- |
+| 0 | `StartDetached(Option<SessionName>)` | `valid_size(cols, rows)` |
+| 1 | `Capture { target: Selector, plain: bool, scrollback: u16 }` | `(0, 0)`, `scrollback <= 500`, `plain \|\| scrollback == 0` |
+| 2 | `Wait { target: Selector, kind: WaitKind, timeout_secs: u32 }` | `(0, 0)`, `1 <= timeout_secs <= 86400` |
+
+`Msg::Control` is variant `30` (`0x1e`) and carries `(Scope, ControlMsg)`:
+
+| Tag | Sender | `ControlMsg` variant |
+| ---: | :---: | --- |
+| 0 | C | `CapturePull { offset: u32 }` |
+| 1 | S | `CaptureData { total: u32, offset: u32, bytes: Bytes }` (`<= 900` B, `total <= 256 KiB`) |
+| 2 | C | `WaitPoll` |
+| 3 | S | `WaitStatus(WaitOutcome)` (`Pending`, `Exited`, `PromptReady`, `Attention`, `TimedOut`) |
+| 4 | C | `Close` |
+
+`parse()` and `parse_jobs()` reject `SGC` packets. `parse_control()` rejects
+`SGK` packets and V0.1 variants carrying the `SGC` marker.

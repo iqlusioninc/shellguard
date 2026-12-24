@@ -4,6 +4,8 @@
 
 #[path = "loopback/commands.rs"]
 mod commands;
+#[path = "loopback/control.rs"]
+mod control;
 #[path = "support/interactive.rs"]
 mod interactive;
 #[cfg(feature = "network")]

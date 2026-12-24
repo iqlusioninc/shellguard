@@ -12,6 +12,10 @@ use pty::Terminal;
 pub(crate) use pty::configure;
 use shellguard_protocol::{
     MAX_SHELLS, SessionInfo, SessionList, SessionName,
+    control::{
+        CONTROL_SLOT_BASE, ControlMsg, ControlReply, ControlRequest, MAX_CAPTURE_CHUNK,
+        MAX_CONTROL_ATTACHMENTS, MAX_TOTAL_CAPTURE_BYTES, WaitKind, WaitOutcome,
+    },
     display::Screens,
     jobs::{JobRef, Request, State},
 };
@@ -21,11 +25,40 @@ use shellguard_server::session::{
     select,
 };
 
+const CONTROL_QUIET: Duration = Duration::from_secs(30);
+
 #[derive(Default)]
 pub(super) struct Table {
     // Keep the allocator even when the last shell is removed.
     instances: Instances,
     entries: Vec<Shell>,
+    // Holds NO shell reference or PTY state: can only report WaitOutcome::Exited.
+    finished_waits: Vec<FinishedWait>,
+    control_closed: Vec<CloseReceipt>,
+}
+
+struct CaptureHandle {
+    slot: u8,
+    channel: Attachment,
+    data: Vec<u8>,
+    contact: Instant,
+}
+
+struct WaitHandle {
+    slot: u8,
+    channel: Attachment,
+    kind: WaitKind,
+    baseline_prompt: u64,
+    baseline_rev: u64,
+    deadline: Instant,
+    contact: Instant,
+    outcome: WaitOutcome,
+}
+
+struct FinishedWait {
+    slot: u8,
+    channel: Attachment,
+    contact: Instant,
 }
 
 struct Shell {
@@ -39,6 +72,8 @@ struct Shell {
     session: Session,
     driver: Option<Driver>,
     input_blocked: bool,
+    captures: Vec<CaptureHandle>,
+    waits: Vec<WaitHandle>,
 }
 
 /// One writer, screen base and handover key. A rekey keeps the tenure.
@@ -59,7 +94,191 @@ impl Driver {
 
 impl Table {
     pub(super) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.finished_waits.is_empty()
+    }
+
+    pub(super) fn control_closed_empty(&self) -> bool {
+        self.control_closed.is_empty()
+    }
+
+    fn control_count(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|s| s.captures.len() + s.waits.len())
+            .sum::<usize>()
+            + self.finished_waits.len()
+    }
+
+    fn capture_bytes(&self) -> usize {
+        self.entries
+            .iter()
+            .flat_map(|s| s.captures.iter())
+            .map(|c| c.data.len())
+            .sum()
+    }
+
+    fn alloc_control_slot(&self) -> Option<u8> {
+        if self.control_count() >= MAX_CONTROL_ATTACHMENTS {
+            return None;
+        }
+        (0..MAX_CONTROL_ATTACHMENTS as u8)
+            .map(|i| CONTROL_SLOT_BASE + i)
+            .find(|&slot| {
+                !self.entries.iter().any(|s| {
+                    s.captures.iter().any(|c| c.slot == slot)
+                        || s.waits.iter().any(|w| w.slot == slot)
+                }) && !self.finished_waits.iter().any(|w| w.slot == slot)
+            })
+    }
+
+    pub(super) fn has_live_control(&self, path: ReplyPath, scope: Scope) -> bool {
+        self.entries.iter().any(|s| {
+            s.captures.iter().any(|c| {
+                c.channel.scope == scope && c.channel.binding == path && c.channel.validity.live()
+            }) || s.waits.iter().any(|w| {
+                w.channel.scope == scope && w.channel.binding == path && w.channel.validity.live()
+            })
+        }) || self.finished_waits.iter().any(|w| {
+            w.channel.scope == scope && w.channel.binding == path && w.channel.validity.live()
+        })
+    }
+
+    pub(super) fn closed_control_ack(&self, path: ReplyPath, scope: Scope) -> Option<u64> {
+        let now = Instant::now();
+        self.control_closed
+            .iter()
+            .find_map(|r| r.ack(scope, path, now))
+    }
+
+    pub(super) fn control_welcome(
+        &self,
+        binding: ReplyPath,
+        id: Id,
+        slot: u8,
+    ) -> Option<&Attachment> {
+        let scope = Scope { id, epoch: 0 };
+        self.entries.iter().find_map(|s| {
+            s.captures
+                .iter()
+                .find_map(|c| {
+                    (!c.channel.confirmed
+                        && c.slot == slot
+                        && c.channel.scope == scope
+                        && c.channel.binding == binding
+                        && c.channel.validity.live())
+                    .then_some(&c.channel)
+                })
+                .or_else(|| {
+                    s.waits.iter().find_map(|w| {
+                        (!w.channel.confirmed
+                            && w.slot == slot
+                            && w.channel.scope == scope
+                            && w.channel.binding == binding
+                            && w.channel.validity.live())
+                        .then_some(&w.channel)
+                    })
+                })
+        })
+    }
+
+    pub(super) fn unconfirmed_control(&self, id: Id) -> bool {
+        self.entries.iter().any(|s| {
+            s.captures
+                .iter()
+                .any(|c| !c.channel.confirmed && c.channel.scope.id == id)
+                || s.waits
+                    .iter()
+                    .any(|w| !w.channel.confirmed && w.channel.scope.id == id)
+        })
+    }
+
+    pub(super) fn control_handovers<'a>(&'a self, out: &mut Vec<Active<'a>>) {
+        for s in &self.entries {
+            for c in &s.captures {
+                if c.channel.validity.live() {
+                    out.push(Active {
+                        id: c.channel.scope.id,
+                        binding: c.channel.binding,
+                        epoch: c.channel.scope.epoch,
+                        key: &c.channel.key,
+                    });
+                }
+            }
+            for w in &s.waits {
+                if w.channel.validity.live() {
+                    out.push(Active {
+                        id: w.channel.scope.id,
+                        binding: w.channel.binding,
+                        epoch: w.channel.scope.epoch,
+                        key: &w.channel.key,
+                    });
+                }
+            }
+        }
+        for w in &self.finished_waits {
+            if w.channel.validity.live() {
+                out.push(Active {
+                    id: w.channel.scope.id,
+                    binding: w.channel.binding,
+                    epoch: w.channel.scope.epoch,
+                    key: &w.channel.key,
+                });
+            }
+        }
+    }
+
+    pub(super) fn handover_control(&mut self, proposed: Move) -> bool {
+        let id = proposed.id();
+        for s in &mut self.entries {
+            if let Some(c) = s.captures.iter_mut().find(|c| c.channel.scope.id == id) {
+                return c.channel.advance(proposed);
+            }
+            if let Some(w) = s.waits.iter_mut().find(|w| w.channel.scope.id == id) {
+                return w.channel.advance(proposed);
+            }
+        }
+        if let Some(w) = self
+            .finished_waits
+            .iter_mut()
+            .find(|w| w.channel.scope.id == id)
+        {
+            return w.channel.advance(proposed);
+        }
+        false
+    }
+
+    pub(super) fn expire_control(&mut self, now: SystemTime, mono: Instant) {
+        for s in &mut self.entries {
+            s.captures.retain(|c| {
+                c.channel.validity.contains(now) && mono.duration_since(c.contact) < CONTROL_QUIET
+            });
+            s.waits.retain(|w| {
+                w.channel.validity.contains(now) && mono.duration_since(w.contact) < CONTROL_QUIET
+            });
+            for w in &mut s.waits {
+                if w.outcome == WaitOutcome::Pending {
+                    if w.kind == WaitKind::Prompt && s.terminal.prompt_seq() > w.baseline_prompt {
+                        w.outcome = WaitOutcome::PromptReady;
+                    } else if w.kind == WaitKind::Attention
+                        && s.terminal.signals().rev > w.baseline_rev
+                        && s.terminal
+                            .signals()
+                            .status
+                            .as_ref()
+                            .is_some_and(|st| st.needs_attention())
+                    {
+                        w.outcome = WaitOutcome::Attention;
+                    } else if mono >= w.deadline {
+                        w.outcome = WaitOutcome::TimedOut;
+                    }
+                }
+            }
+        }
+        self.finished_waits.retain(|w| {
+            w.channel.validity.contains(now) && mono.duration_since(w.contact) < CONTROL_QUIET
+        });
+        self.control_closed
+            .retain(|r| r.validity.contains(now) && mono.duration_since(r.at) < CLOSE_WINDOW);
     }
 
     pub(super) fn owned_by(&self, owner: Owner) -> bool {
@@ -121,6 +340,23 @@ impl Table {
                         .is_some_and(|d| d.live(&shell.instance));
                 shell.terminal.interests(wait, write)?;
             }
+            for c in &shell.captures {
+                deadlines.add(c.contact + CONTROL_QUIET);
+                deadlines.certificate(&c.channel.validity);
+            }
+            for w in &shell.waits {
+                deadlines.add(w.deadline);
+                deadlines.add(w.contact + CONTROL_QUIET);
+                deadlines.certificate(&w.channel.validity);
+            }
+        }
+        for w in &self.finished_waits {
+            deadlines.add(w.contact + CONTROL_QUIET);
+            deadlines.certificate(&w.channel.validity);
+        }
+        for r in &self.control_closed {
+            deadlines.add(r.at + CLOSE_WINDOW);
+            deadlines.certificate(&r.validity);
         }
         Ok(())
     }
@@ -208,6 +444,8 @@ impl Shell {
             session: Session::new(Duration::ZERO),
             driver: None,
             input_blocked: false,
+            captures: Vec::new(),
+            waits: Vec::new(),
         }
     }
 
@@ -371,6 +609,19 @@ impl Sessions {
             .as_ref()
             .is_some_and(|d| d.live(&shell.instance));
         let channel = shell.retire().filter(|_| live);
+        // Captures are revoked immediately when their shell retires.
+        // Waits retain NO shell reference and can only report Exited.
+        let now = SystemTime::now();
+        let mono = Instant::now();
+        for w in shell.waits.drain(..) {
+            if w.channel.validity.contains(now) && mono.duration_since(w.contact) < CONTROL_QUIET {
+                self.terminals.finished_waits.push(FinishedWait {
+                    slot: w.slot,
+                    channel: w.channel,
+                    contact: w.contact,
+                });
+            }
+        }
         drop(shell);
         self.retire_operation();
         if let Some(channel) = channel {
@@ -379,8 +630,307 @@ impl Sessions {
         Ok(())
     }
 
+    pub(super) fn login_control(&mut self, permit: Admitted) -> Result<Admission> {
+        let OwnerRequest {
+            owner,
+            binding,
+            size: (cols, rows),
+            request,
+            validity,
+        } = permit.into_request();
+        let SessionRequest::Control(req) = request else {
+            return Ok(Admission::Reply(LoginReply::Denied));
+        };
+        #[cfg(target_os = "linux")]
+        if self.reaper.split() {
+            return Ok(Admission::Reply(LoginReply::Denied));
+        }
+        if !req.valid() || !validity.live() {
+            return Ok(Admission::Reply(LoginReply::Denied));
+        }
+        match req {
+            ControlRequest::StartDetached(name) => {
+                if self.reaper.spent() {
+                    return Ok(Admission::Reply(LoginReply::Busy));
+                }
+                let list = self.terminals.list(Instant::now());
+                if name.is_some() && list.iter().flatten().any(|s| s.name == name) {
+                    return Ok(Admission::Reply(LoginReply::Exists));
+                }
+                let Some(idx) = list.iter().position(Option::is_none) else {
+                    return Ok(Admission::Reply(LoginReply::Full));
+                };
+                let number = (idx + 1) as u8;
+                let Some(instance) = self.terminals.instances.allocate() else {
+                    return Ok(Admission::Reply(LoginReply::Unavailable));
+                };
+                let terminal = match Terminal::spawn(
+                    cols,
+                    rows,
+                    &self.reaper,
+                    &validity,
+                    &self.resume_programs,
+                ) {
+                    Ok(t) => t,
+                    Err(error) => {
+                        eprintln!("start detached session {number}: {error}");
+                        return Ok(Admission::Reply(LoginReply::Unavailable));
+                    }
+                };
+                self.terminals
+                    .entries
+                    .push(Shell::new(instance, None, number, name, owner, terminal));
+                Ok(Admission::Reply(LoginReply::Control(
+                    ControlReply::Started(SessionInfo {
+                        number,
+                        name,
+                        attached: false,
+                    }),
+                )))
+            }
+            ControlRequest::Capture {
+                target,
+                plain,
+                scrollback,
+            } => {
+                let Some(index) = self.terminals.entries.iter().position(|s| match target {
+                    shellguard_protocol::Selector::Number(n) => s.number == n.get(),
+                    shellguard_protocol::Selector::Name(name) => s.name == Some(name),
+                }) else {
+                    return Ok(Admission::Reply(LoginReply::Unavailable));
+                };
+                let Some(slot) = self.terminals.alloc_control_slot() else {
+                    return Ok(Admission::Reply(LoginReply::Full));
+                };
+                if self.terminals.entries[index].owner != owner {
+                    return Ok(Admission::Reply(LoginReply::Denied));
+                }
+                let data = match self.terminals.entries[index]
+                    .terminal
+                    .capture(plain, scrollback)
+                {
+                    Ok(d) => d,
+                    Err(error) => {
+                        eprintln!("capture session: {error}");
+                        return Ok(Admission::Reply(LoginReply::Unavailable));
+                    }
+                };
+                if self.terminals.capture_bytes().saturating_add(data.len())
+                    > MAX_TOTAL_CAPTURE_BYTES
+                {
+                    return Ok(Admission::Reply(LoginReply::Full));
+                }
+                let channel = Attachment::new(binding, validity)?;
+                let id = channel.scope.id;
+                self.terminals.entries[index].captures.push(CaptureHandle {
+                    slot,
+                    channel,
+                    data,
+                    contact: Instant::now(),
+                });
+                Ok(Admission::ControlWelcome(id, slot))
+            }
+            ControlRequest::Wait {
+                target,
+                kind,
+                timeout_secs,
+            } => {
+                let Some(index) = self.terminals.entries.iter().position(|s| match target {
+                    shellguard_protocol::Selector::Number(n) => s.number == n.get(),
+                    shellguard_protocol::Selector::Name(name) => s.name == Some(name),
+                }) else {
+                    return Ok(Admission::Reply(LoginReply::Unavailable));
+                };
+                let Some(slot) = self.terminals.alloc_control_slot() else {
+                    return Ok(Admission::Reply(LoginReply::Full));
+                };
+                let shell = &mut self.terminals.entries[index];
+                if shell.owner != owner {
+                    return Ok(Admission::Reply(LoginReply::Denied));
+                }
+                let channel = Attachment::new(binding, validity)?;
+                let id = channel.scope.id;
+                let now = Instant::now();
+                shell.waits.push(WaitHandle {
+                    slot,
+                    channel,
+                    kind,
+                    baseline_prompt: shell.terminal.prompt_seq(),
+                    baseline_rev: shell.terminal.signals().rev,
+                    deadline: now + Duration::from_secs(u64::from(timeout_secs)),
+                    contact: now,
+                    outcome: WaitOutcome::Pending,
+                });
+                Ok(Admission::ControlWelcome(id, slot))
+            }
+        }
+    }
+
+    pub(super) fn receive_control(
+        &mut self,
+        link: &mut ServerLink,
+        record: dispatch::ControlRecord<'_>,
+    ) -> Result<()> {
+        let (binding, scope, msg) = record.into_parts();
+        let mono = Instant::now();
+        self.terminals.expire_control(SystemTime::now(), mono);
+
+        // 1. Live captures owned by their shell.
+        for shell in &mut self.terminals.entries {
+            if let Some(pos) = shell
+                .captures
+                .iter()
+                .position(|c| c.channel.scope == scope && c.channel.binding == binding)
+            {
+                let close_now = {
+                    let c = &mut shell.captures[pos];
+                    if !c.channel.validity.live() {
+                        true
+                    } else {
+                        c.channel.confirmed = true;
+                        c.contact = mono;
+                        match msg {
+                            ControlMsg::Close => true,
+                            ControlMsg::CapturePull { offset } => {
+                                let total = c.data.len() as u32;
+                                let start = (offset as usize).min(c.data.len());
+                                let end = (start + MAX_CAPTURE_CHUNK).min(c.data.len());
+                                binding.send(
+                                    link,
+                                    Msg::Control(
+                                        scope,
+                                        ControlMsg::CaptureData {
+                                            total,
+                                            offset: start as u32,
+                                            bytes: &c.data[start..end],
+                                        },
+                                    ),
+                                )?;
+                                false
+                            }
+                            _ => false,
+                        }
+                    }
+                };
+                if close_now {
+                    let c = shell.captures.remove(pos);
+                    if c.channel.validity.live() {
+                        self.terminals.control_closed.push(CloseReceipt {
+                            scope: c.channel.scope,
+                            binding: c.channel.binding,
+                            validity: c.channel.validity,
+                            accepted: 0,
+                            at: mono,
+                        });
+                        c.channel.binding.send(link, Msg::Closed(scope, 0))?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        // 2. Live waits owned by their shell.
+        for shell in &mut self.terminals.entries {
+            if let Some(pos) = shell
+                .waits
+                .iter()
+                .position(|w| w.channel.scope == scope && w.channel.binding == binding)
+            {
+                let close_now = {
+                    let w = &mut shell.waits[pos];
+                    if !w.channel.validity.live() {
+                        true
+                    } else {
+                        w.channel.confirmed = true;
+                        w.contact = mono;
+                        match msg {
+                            ControlMsg::Close => true,
+                            ControlMsg::WaitPoll => {
+                                binding.send(
+                                    link,
+                                    Msg::Control(scope, ControlMsg::WaitStatus(w.outcome)),
+                                )?;
+                                false
+                            }
+                            _ => false,
+                        }
+                    }
+                };
+                if close_now {
+                    let w = shell.waits.remove(pos);
+                    if w.channel.validity.live() {
+                        self.terminals.control_closed.push(CloseReceipt {
+                            scope: w.channel.scope,
+                            binding: w.channel.binding,
+                            validity: w.channel.validity,
+                            accepted: 0,
+                            at: mono,
+                        });
+                        w.channel.binding.send(link, Msg::Closed(scope, 0))?;
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        // 3. Finished waits (detached from any shell; can only report Exited).
+        if let Some(pos) = self
+            .terminals
+            .finished_waits
+            .iter()
+            .position(|w| w.channel.scope == scope && w.channel.binding == binding)
+        {
+            let close_now = {
+                let w = &mut self.terminals.finished_waits[pos];
+                if !w.channel.validity.live() {
+                    true
+                } else {
+                    w.channel.confirmed = true;
+                    w.contact = mono;
+                    match msg {
+                        ControlMsg::Close => true,
+                        ControlMsg::WaitPoll => {
+                            binding.send(
+                                link,
+                                Msg::Control(scope, ControlMsg::WaitStatus(WaitOutcome::Exited)),
+                            )?;
+                            false
+                        }
+                        _ => false,
+                    }
+                }
+            };
+            if close_now {
+                let w = self.terminals.finished_waits.remove(pos);
+                if w.channel.validity.live() {
+                    self.terminals.control_closed.push(CloseReceipt {
+                        scope: w.channel.scope,
+                        binding: w.channel.binding,
+                        validity: w.channel.validity,
+                        accepted: 0,
+                        at: mono,
+                    });
+                    w.channel.binding.send(link, Msg::Closed(scope, 0))?;
+                }
+            }
+            return Ok(());
+        }
+
+        let reply = self
+            .terminals
+            .control_closed
+            .iter()
+            .find_map(|r| r.ack(scope, binding, mono))
+            .map_or(Msg::Unavailable(scope), |accepted| {
+                Msg::Closed(scope, accepted)
+            });
+        binding.send(link, reply)?;
+        Ok(())
+    }
+
     pub(super) fn poll_terminals(&mut self, link: &mut ServerLink) -> Result<()> {
         let now = Instant::now();
+        self.terminals.expire_control(SystemTime::now(), now);
         for i in (0..self.terminals.entries.len()).rev() {
             let shell = &mut self.terminals.entries[i];
             match shell.finished(now) {
