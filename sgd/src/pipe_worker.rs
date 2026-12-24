@@ -23,7 +23,7 @@
 #[cfg(target_os = "linux")]
 pub mod launch;
 
-use crate::{handshake::Validity, reactor::Descriptor, terminal, worker};
+use crate::{handshake::Validity, reactor::Descriptor, server::configure, worker};
 use anyhow::{Context, Result, ensure};
 use nix::{
     errno::Errno,
@@ -189,7 +189,7 @@ impl Pipes {
         // the worker can bound its allocation before reading argv.
         let mut cmd = worker::reexec("pipe-worker")?;
         cmd.stdout(Stdio::null()).stderr(Stdio::null());
-        terminal::configure(&mut cmd)?;
+        configure(&mut cmd)?;
 
         let mut header = [0; HEADER];
         postcard::to_slice(&(spec, grant.0.clone(), deadline), &mut header)?;

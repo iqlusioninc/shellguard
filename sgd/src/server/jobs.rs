@@ -20,7 +20,7 @@
 //!
 //! [design]: https://github.com/iqlusioninc/shellguard/blob/main/docs/JOBS.md
 
-use super::{CloseReceipt, Job, Sessions, Shell, Terminal};
+use super::{Admitted, CloseReceipt, Job, Sessions};
 use crate::{
     ObserverConfig,
     handshake::{Admission, ObserverRequest, OwnerRequest, StatusAnswer, StatusQuery, Validity},
@@ -42,7 +42,6 @@ use shellguard_server::{
     },
     login::Time,
     pipe::{ObserveOpen, ObserveReceipt, Observer},
-    session::Session,
 };
 use std::{
     sync::{
@@ -80,7 +79,6 @@ pub(super) struct Jobs {
     revoked: Option<Arc<AtomicBool>>,
     pub(super) observer_active: Option<ObserverAttachment>,
     observer_closed: Option<(JobRef, CloseReceipt)>,
-    pub(super) input_blocked: bool,
     // An inert command cannot receive any ordinary pipe input.
     reserved: Option<Job>,
     retired: Option<Instant>,
@@ -370,13 +368,7 @@ impl Sessions {
         })
     }
 
-    pub(super) fn commit_observer_handover(
-        &mut self,
-        id: Id,
-        from: ReplyPath,
-        epoch: u64,
-        to: ReplyPath,
-    ) -> bool {
+    pub(super) fn commit_observer_handover(&mut self, proposed: super::Move) -> bool {
         let Some(jobs) = self.jobs.as_mut() else {
             return false;
         };
@@ -390,19 +382,11 @@ impl Sessions {
         let Some(active) = jobs.observer_active.as_mut() else {
             return false;
         };
-        let Some(next) = epoch.checked_add(1) else {
-            return false;
-        };
-        if from == to
-            || active.scope.id != id
-            || active.binding != from
-            || active.scope.epoch != epoch
-            || !active.validity.live()
+        if !active.validity.live()
+            || !proposed.apply(&mut active.scope, &mut active.binding, &active.key)
         {
             return false;
         }
-        active.scope.epoch = next;
-        active.binding = to;
         active.confirmed = true;
         active.cursor.resend();
         true
@@ -633,7 +617,8 @@ impl Sessions {
 
     /// Apply one signed owner request. First choose the operation window,
     /// then let its state machine decide whether an OS effect is due.
-    pub(super) fn jobs_login(&mut self, grant: OwnerRequest) -> Result<Admission> {
+    pub(super) fn jobs_login(&mut self, permit: Admitted) -> Result<Admission> {
+        let grant = permit.request();
         let SessionRequest::Jobs(request) = grant.request else {
             return Ok(Admission::Reply(LoginReply::Denied));
         };
@@ -672,12 +657,8 @@ impl Sessions {
             Request::Inspect(job) => {
                 let observed = if let Some(command) = &self.job {
                     Some(command.inspection())
-                } else if jobs.input_blocked {
-                    Some(State::InputBlocked)
                 } else {
-                    self.shells
-                        .last()
-                        .map(|s| State::Shell(s.number, self.active.is_some()))
+                    self.terminals.inspect(job)
                 };
                 answer(guard.inspect(job, now, observed))
             }
@@ -689,28 +670,14 @@ impl Sessions {
                 if let Decision::Reply(reply) = guard.claim(op, job, plan, now, None) {
                     return Ok(Admission::Reply(reply));
                 }
-                let terminal = match Terminal::spawn(
-                    cols,
-                    rows,
-                    &self.reaper,
-                    &grant.validity,
-                    &self.resume_programs,
-                ) {
-                    Ok(terminal) => terminal,
-                    Err(error) => {
-                        eprintln!("sgd: job shell startup: {error}");
-                        jobs.retired = Some(Instant::now());
-                        return Ok(unavailable);
-                    }
-                };
-                self.shells.push(Shell {
-                    number: 1,
-                    name,
-                    owner: grant.owner,
-                    terminal,
-                    started: Instant::now(),
-                    session: Session::new(Duration::ZERO),
-                });
+                if let Err(error) =
+                    self.terminals
+                        .spawn_job(permit, job, &self.reaper, &self.resume_programs)
+                {
+                    eprintln!("sgd: job shell startup: {error}");
+                    jobs.retired = Some(Instant::now());
+                    return Ok(unavailable);
+                }
                 answer(Reply::Known(job))
             }
             Request::Reserve(op, spec) => {
@@ -752,7 +719,13 @@ impl Sessions {
                 answer(Reply::Known(job))
             }
             Request::Stage(..) => {
-                match guard.stage(now, request, random()?, grant.binding, grant.validity.0) {
+                match guard.stage(
+                    now,
+                    request,
+                    random()?,
+                    grant.binding,
+                    grant.validity.0.clone(),
+                ) {
                     Some(reply) => answer(reply),
                     None => Ok(unavailable),
                 }
@@ -776,18 +749,14 @@ impl Sessions {
                 };
                 self.login_job(OwnerRequest {
                     request: SessionRequest::Recover(spec.id, offsets),
-                    ..grant
+                    ..permit.into_request()
                 })
             }
             Request::Attach(job) => {
-                if jobs.input_blocked || !matches!(guard.dispatched(job), Some(Plan::Shell(..))) {
+                if !matches!(guard.dispatched(job), Some(Plan::Shell(..))) {
                     return Ok(unavailable);
                 }
-                // This listener can contain only the referenced shell.
-                self.ordinary_login(OwnerRequest {
-                    request: SessionRequest::Resume(None),
-                    ..grant
-                })
+                self.login_terminal(permit)
             }
             Request::Stop(job) => {
                 let state = match guard.stop(job) {
@@ -806,15 +775,15 @@ impl Sessions {
                 };
                 jobs.reserved = None;
                 jobs.retired.get_or_insert_with(Instant::now);
-                self.retire();
-                self.shells.clear();
+                self.terminals.stop(permit);
                 answer(Reply::Status(job, state))
             }
             Request::Discard(job) => {
                 // Releasing stored output is a separate decision. Protect
                 // an active collector even after the command has exited.
                 let releasable = self.job.as_ref().is_some_and(|j| {
-                    j.complete() && (self.active.is_none() || j.contact.elapsed() >= super::QUIET)
+                    j.complete()
+                        && (self.collector.is_none() || j.contact.elapsed() >= super::QUIET)
                 });
                 if !guard.discard(job, releasable) {
                     return Ok(unavailable);
@@ -966,7 +935,7 @@ mod tests {
             return Ok(());
         }
         let (mut s, _, binding, scope) = observer_session()?;
-        let mut link = super::super::tests::test_link()?;
+        let mut link = super::super::terminals::tests::test_link()?;
         s.observe_receive(&mut link, binding, scope, ObserveMessage::Leave)?;
         let jobs = s.jobs.as_ref().unwrap();
         assert_eq!(jobs.observer_close_ack(scope, binding), Some(0));
@@ -989,7 +958,7 @@ mod tests {
         use std::cell::Cell;
 
         let (mut s, job, binding, scope) = observer_session()?;
-        let mut link = super::super::tests::test_link()?;
+        let mut link = super::super::terminals::tests::test_link()?;
         s.observe_receive(&mut link, binding, scope, ObserveMessage::Poll([0, 0]))?;
 
         // Without interruption both outputs would follow the status.
@@ -1069,7 +1038,7 @@ mod tests {
             matches!(before, State::Command(status, _, _, None) if status.exit == Some(Exit::LaunchFailed))
         );
 
-        let mut link = super::super::tests::test_link()?;
+        let mut link = super::super::terminals::tests::test_link()?;
         let recover = Request::Recover(job, [None; 2]);
         let Admission::Welcome(id, 0) = login(&mut s, recover)? else {
             panic!("first reader")
@@ -1133,7 +1102,7 @@ mod tests {
                 login(&mut s, Request::Attach(job))?,
                 Admission::Welcome(..)
             ));
-            let session = &mut s.shells[0].session;
+            let session = s.terminals.test_session();
             assert!(session.queue(1, b"xy"));
             session.written(written, Duration::ZERO)?;
             s.retire();

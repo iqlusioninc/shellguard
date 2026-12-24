@@ -43,6 +43,8 @@
 //! what the PTY accepted. It cannot say whether a shell read the input,
 //! executed a command, or saved anything to disk.
 
+pub mod authority;
+
 use alloc::vec::Vec;
 use anyhow::{Result, ensure};
 use core::time::Duration;

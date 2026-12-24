@@ -21,7 +21,7 @@ bash scripts/kani.sh
 digest. The [script](../scripts/kani.sh) runs the launch policy directly,
 then the protocol and server proofs with default features disabled.
 Separate runs enable `network` for service checks and `terminal` for the
-resume, input, session and detach proofs.
+resume, input, lifetime, session and detach proofs.
 Ordinary builds need no Kani dependency.
 
 Every harness includes `kani::cover!` checks. For example, the status
@@ -44,6 +44,7 @@ each. Update that list alongside new or renamed proofs.
 | [Status](../shellguard-server/src/jobs/proofs.rs) | The reader cannot acquire the owner's guard. A query outside the reader grant cannot sample completion. Revocation or expiry before delivery invalidates an outstanding receipt. |
 | [Status retry](../shellguard-server/src/jobs/proofs.rs) | A receipt can disclose a snapshot only for its original window and job. After retirement, a fresh query sees the change and a retry retains the earlier answer. Expiry and revocation disable both receipts. |
 | [Status cache](../shellguard-server/src/login/proofs.rs) | Recording a status decision preserves the pending owner Welcome and ordinary reply. Only a receipt for the signed job can survive as a successful reader decision. The reader and owner have independent retry deadlines and certificate intervals. |
+| [Terminal lifetime](#terminal-lifetimes) | A live driver's local stamp must match both the PTY and acquisition. Retiring an instance or changing drivers cannot make an old stamp current again. |
 | [Workflow success](../shellguard-client/tests/shikaku/README.md) | Activity and workflow completion agree with Shikaku on success for an owner command report. Success requires exit zero, uninterrupted collection, consistent stream positions and two final lengths. Unread output is allowed. |
 
 ## Private TCP services
@@ -196,6 +197,34 @@ a stale clear at age 61 and a repeated sequence with a newer timestamp.
 The proof starts after authentication and parsing. It takes the lookup
 result as input. The [fixture notes](../shellguard-protocol/tests/shikaku/README.md)
 describe the separate signed parser test and how to rebuild the program.
+
+## Terminal lifetimes
+
+The [two harnesses](../shellguard-server/src/session/authority/proofs.rs)
+exercise the [production check](../shellguard-server/src/session/authority.rs).
+The first compares it with the compiled [Shikaku policy](../shellguard-server/tests/shikaku/terminal.shk)
+over every combination of two flags and seven 64-bit words, including
+unreachable tables. The approval and current identities are independent
+inputs. The VM gets 19 instructions and the harness unwinds 20 times.
+Four covers require admission at the lower bound and refusal on a new
+instance, a new driver or the exclusive upper bound.
+
+The second starts with an arbitrary prior serial no greater than the
+allocator's high-water mark, and a prior generation no greater than the
+last issued one. It checks retirement, reacquisition and replacement,
+including exhaustion. Four covers require reuse of a driver number
+on another instance, successful reacquisition and both exhaustion cases.
+The host must keep one allocator for the lifetime of the inventory.
+
+These are local authority checks. They assume host-supplied clock
+samples and certificate bounds. They exclude transport authentication,
+PTY syscalls, scheduling, adapter wiring and the correctness of the Lean
+compiler. The [daemon tests](../sgd/src/server/terminals/tests.rs) separately
+suspend stamped work, force the public scope to repeat, and count writes
+and frame submissions. Repeating the scope stress-tests local work.
+Rejecting old wire traffic also relies on fresh attachment IDs and the
+authenticated transport. The queue and handover proofs have separate
+bounds below.
 
 ## Terminal input across handover
 

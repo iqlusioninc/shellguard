@@ -66,12 +66,14 @@ jobs:
           5f9f86136923cc319e8c87205e9807c4538db03343ace93f03e9591abf1037a6  resume.shikaku
           97c73ca346a978b3b61156d27fa4d20c1812da2364a60a5d009c8ea02aaa7167  resume.shk
           EOF
-      - name: Check the reviewed Shikaku source and program
+      - name: Check the status and terminal Shikaku policies and bytecode
         working-directory: shellguard-server/tests/shikaku
         run: |
           sha256sum --check <<'EOF'
           400a5287e3cb5c3c92061c60f62e9e6fa08e86b31c129e8d6ca4b2797f671f0c  status.shikaku
           0faaa63d7339f0b5fc046fabd202492c8d20a4908ad72ff90041edd530a0c845  status.shk
+          191deee2117ca6032a64bbb9829b4d7c2fedc375af72ffd4f6487c3f055f5b07  terminal.shk
+          fd660cea718f524fbd7260f47d2ebc7aef63b080f7d4ede5c25efa608f59d5af  terminal.shkc
           EOF
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:

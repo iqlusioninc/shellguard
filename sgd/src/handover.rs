@@ -18,10 +18,10 @@ use crate::{
     verification::Pending,
 };
 use anyhow::Result;
-use shellguard_protocol::{Id, Msg, handover::HandoverKey, keys::random};
+use shellguard_protocol::{Id, Msg, Scope, handover::HandoverKey, keys::random};
 use shellguard_server::handover::{self, Action};
 use std::{
-    sync::Arc,
+    sync::{Arc, Weak},
     task::{Context, Poll},
     time::Instant,
 };
@@ -35,6 +35,58 @@ pub struct Active<'a> {
     pub key: &'a Arc<HandoverKey>,
 }
 
+/// Only verification can propose a move. The weak pointer binds the proof
+/// to the exact key allocation without extending its lifetime. Even if all
+/// public fields repeat, a different attachment cannot use this result.
+pub(crate) struct Move {
+    key: Weak<HandoverKey>,
+    predecessor: Scope,
+    from: ReplyPath,
+    to: ReplyPath,
+}
+
+impl Move {
+    pub(crate) fn id(&self) -> Id {
+        self.predecessor.id
+    }
+
+    pub(crate) fn apply(
+        self,
+        scope: &mut Scope,
+        binding: &mut ReplyPath,
+        key: &Arc<HandoverKey>,
+    ) -> bool {
+        let Some(next) = self.predecessor.epoch.checked_add(1) else {
+            return false;
+        };
+        if self.from == self.to
+            || *scope != self.predecessor
+            || *binding != self.from
+            || !self.key.ptr_eq(&Arc::downgrade(key))
+        {
+            return false;
+        }
+        scope.epoch = next;
+        *binding = self.to;
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(
+        key: &Arc<HandoverKey>,
+        predecessor: Scope,
+        from: ReplyPath,
+        to: ReplyPath,
+    ) -> Self {
+        Self {
+            key: Arc::downgrade(key),
+            predecessor,
+            from,
+            to,
+        }
+    }
+}
+
 pub type Commit = handover::Commit<ReplyPath>;
 type Verified = handover::Verified<ReplyPath>;
 
@@ -43,7 +95,7 @@ type Verified = handover::Verified<ReplyPath>;
 pub struct Handover {
     origin: Instant,
     moves: handover::Handover<ReplyPath>,
-    verifying: Pending<Verified>,
+    verifying: Pending<(Verified, Weak<HandoverKey>)>,
 }
 
 impl Default for Handover {
@@ -104,8 +156,8 @@ impl Handover {
                 if self
                     .verifying
                     .start("sgd-handover", move || {
-                        let key = key.upgrade()?;
-                        proof.verify(&key, ReplyPath::hash).ok()
+                        let live = key.upgrade()?;
+                        Some((proof.verify(&live, ReplyPath::hash).ok()?, key))
                     })
                     .is_err()
                 {
@@ -127,12 +179,26 @@ impl Handover {
 
     /// Return a proposed move. The listener may still reject it if the
     /// original attachment changed while verification was in flight.
-    pub fn poll(&mut self, link: &mut ServerLink) -> Option<Commit> {
+    pub fn poll(&mut self, link: &mut ServerLink) -> Option<(Move, Commit)> {
         self.moves.expire(self.origin.elapsed());
-        let verified = self.verifying.take()?;
-        self.moves
-            .finish(self.origin.elapsed(), verified)
-            .filter(|mv| mv.to.is_current(link))
+        let Some((verified, key)) = self.verifying.take()? else {
+            self.moves.finish(self.origin.elapsed(), None);
+            return None;
+        };
+        let commit = self.moves.finish(self.origin.elapsed(), Some(verified))?;
+        if !commit.to.is_current(link) {
+            return None;
+        }
+        let proposed = Move {
+            key,
+            predecessor: Scope {
+                id: commit.id,
+                epoch: commit.epoch,
+            },
+            from: commit.from,
+            to: commit.to,
+        };
+        Some((proposed, commit))
     }
 
     /// Record an already committed move and send the ACK on its successor.

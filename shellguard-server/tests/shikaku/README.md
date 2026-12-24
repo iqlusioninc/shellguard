@@ -1,4 +1,26 @@
-# Status disclosure fixture
+# Terminal and status policies
+
+## Terminal effects
+
+The [source](terminal.shk) and [bytecode](terminal.shkc) compare the
+original instance and driver generation with the current PTY, occupancy
+and half-open certificate interval. See [proof bounds](../../../docs/KANI.md#terminal-lifetimes).
+The program occupies 42 bytes and takes 19 instructions.
+
+Regenerate with Shikaku at `ff5c320837fed07a589591936617348af298fd72b182903bdaecf4eb5f3d7a63`.
+From its `lean` directory, set `fixture` to the absolute path of this
+directory and run
+
+```sh
+lake build
+lake env lean --run Main.lean compile "$fixture/terminal.shk" ../terminal.shkc
+cmp ../terminal.shkc "$fixture/terminal.shkc"
+(cd "$fixture" && sha256sum terminal.shk terminal.shkc)
+```
+
+The older status fixture below uses the original extensions.
+
+## Status disclosure fixture
 
 [status.shikaku](status.shikaku) is the [Shikaku example][source] at
 `d0ff4f376c352276aa1caa31b7198a6e54f8210221b7cf6471360d10c08bb13e`.
