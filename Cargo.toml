@@ -59,3 +59,8 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
+# Temporary until both releases. Resolve the SDK and ShellGuard against
+# one reviewed WireGuard source, including the transitive dependency.
+[patch.crates-io]
+iq-sanstun = { git = "https://github.com/iqlusioninc/sanstun", rev = "7b8bb1593cdfcaf0487e38536b581bd37d49c10e" }

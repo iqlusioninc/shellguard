@@ -28,10 +28,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
-      - name: Keep private TCP services out of default builds
+      - name: Keep private TCP services and embedded Tailscale out of default builds
         run: |
           cargo tree --locked --edges normal,features --prefix none > "$RUNNER_TEMP/default-tree"
-          if grep -E '^(cap-async v|cap-std v|cap-fs-ext v|smoltcp v|shellguard-network feature "services"|shellguard-protocol feature "network")' "$RUNNER_TEMP/default-tree"; then
+          if grep -E '^(cap-async v|cap-std v|cap-fs-ext v|smoltcp v|iq-tailscale v|iq-ts-|ts_|shellguard-network feature "services"|shellguard-protocol feature "network")' "$RUNNER_TEMP/default-tree"; then
             exit 1
           fi
           cargo tree --locked -p shellguard-client -p shellguard-server \
@@ -48,10 +48,11 @@ jobs:
             exit 1
           fi
           cargo test --locked -p cap-async
+          cargo test --locked -p shellguard --bin sg
           cargo build --locked
           for bin in sg sgd; do
             target/debug/"$bin" --help > "$RUNNER_TEMP/$bin-help"
-            if grep -E '^[[:space:]]+network[[:space:]]' "$RUNNER_TEMP/$bin-help"; then
+            if grep -E '^[[:space:]]+network[[:space:]]|--tailscale' "$RUNNER_TEMP/$bin-help"; then
               exit 1
             fi
           done
@@ -60,13 +61,28 @@ jobs:
           cargo check --locked -p shellguard --lib --no-default-features --features tokio
           cargo tree --locked -p shellguard --no-default-features --features tokio \
             --edges normal,features --prefix none > "$RUNNER_TEMP/host-tree"
-          if grep -E '^(clap v|crossterm v|ssh-key v|smoltcp v|cap-std v|cap-fs-ext v|signal-hook v|shellguard-network feature "services")' "$RUNNER_TEMP/host-tree"; then
+          if grep -E '^(clap v|crossterm v|ssh-key v|smoltcp v|cap-std v|cap-fs-ext v|signal-hook v|iq-tailscale v|iq-ts-|ts_|shellguard-network feature "services")' "$RUNNER_TEMP/host-tree"; then
             exit 1
           fi
           cargo test --locked -p shellguard --no-default-features --features tokio --test tokio
+      - name: Check the embedded SDK without CLI or private TCP services
+        run: |
+          cargo check --locked -p shellguard --lib --no-default-features --features tailscale
+          cargo tree --locked -p shellguard --no-default-features --features tailscale \
+            --edges normal,features --prefix none > "$RUNNER_TEMP/tailscale-tree"
+          if grep -E '^(clap v|crossterm v|cap-async v|shellguard-network feature "services"|shellguard-protocol feature "network"|tailscale v|ts_runtime v|ts_dataplane v|ts_tunnel v|sanstun v|boringtun v)' "$RUNNER_TEMP/tailscale-tree"; then
+            exit 1
+          fi
+          for package in iq-tailscale iq-ts-runtime iq-ts-dataplane iq-ts-tunnel iq-sanstun; do
+            grep -q "^$package v" "$RUNNER_TEMP/tailscale-tree"
+          done
+          # The SDK and ShellGuard must share one WireGuard implementation.
+          test "$(grep -c '^name = "iq-sanstun"$' Cargo.lock)" -eq 1
+          cargo test --locked -p shellguard --lib --no-default-features --features tailscale
       - run: cargo check --workspace --all-features --all-targets --locked
       - run: cargo doc --workspace --all-features --no-deps --locked
-      # Build the archives together before the new libraries are on crates.io.
+      # Check real archives even while testing Git pins. Registry verification
+      # requires published versions of the two external dependencies.
       - run: cargo package --workspace --locked
 
   msrv:
@@ -78,6 +94,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: 1.91.0
+      # All features except the optional SDK, which requires Rust 1.92.
+      - run: cargo check --workspace --features network,ml-kem,shellguard-protocol/test-driver --all-targets --locked
+
+  tailscale-msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.92.0
       - run: cargo check --workspace --all-features --all-targets --locked
 
   clippy:

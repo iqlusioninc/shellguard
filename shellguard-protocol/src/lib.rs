@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod auth;
 #[cfg(feature = "terminal")]
 pub mod display;
+pub mod firewall;
 pub mod handover;
 pub mod history;
 pub mod jobs;

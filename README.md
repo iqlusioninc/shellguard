@@ -75,6 +75,7 @@ a MAC over delegated signatures.
 | Come back to a running build | [Detach and resume](#detach-resume-and-expiry) |
 | Run a program from a script | [Commands and pipes](#commands-and-pipes) and [output recovery](#collect-a-command-after-a-disconnect) |
 | Check whether a submission ran | [One-operation experiment](#recover-one-operation) and [job design](docs/JOBS.md) |
+| Reach a tailnet peer from a laptop without Tailscale installed | [Embedded Tailscale client](#embedded-tailscale-client) |
 | Understand the two layers of WireGuard | [Follow the route](docs/TOUR.md#where-does-each-tunnel-end) and [use a Tailscale subnet router](#through-a-tailscale-bastion) |
 | Write a client or server | [Embedding](#embedding-shellguard), [code tour](docs/README.md#find-the-code), and [wire specification](docs/PROTOCOL.md) |
 | Review the trust model | [Design](docs/DESIGN.md), [Linux privilege separation](docs/PRIVSEP.md#linux-privsep), and [deployment limits](#limits-and-next-steps) |
@@ -255,6 +256,7 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg genkey \| sg pubkey` | Generate and derive WireGuard keys with the standard padded base64 format. `genkey` refuses a terminal on stdout. |
 | `sg status` or `sg show` | Show local configuration and the peer pin. This reads files and does not query a running process. |
 | `sg ping HOST[:PORT]` | Measure an authenticated WireGuard round trip including setup. This does not test user authorization. |
+| `sg --tailscale [USER@]HOST[:PORT]` | Reach an existing peer through an [ephemeral Tailscale node](#embedded-tailscale-client). Requires the `tailscale` feature. |
 | `sg [USER@]HOST[:PORT]` | Start a new anonymous shell. The username defaults to the current account. |
 | `sg [USER@]HOST[:PORT] -- PROGRAM [ARG]...` | Run a program with separate stdin, stdout, and stderr pipes. |
 | `sg --recover NAME HOST` | Authenticate again to collect the rest of a retained command. |
@@ -797,9 +799,62 @@ If the local UDP stack rejects either piece of the first initiation as
 too large, `sg` reports its size and a path MTU hint. A silent drop
 further along the route can still cause a timeout.
 
+## Embedded Tailscale client
+
+If your laptop already has a route to the server, ordinary `sg` works.
+Otherwise, the experimental [iq-tailscale](https://github.com/iqlusioninc/tailscale-rs)
+adapter can join a test tailnet from inside the client. Build from this
+checkout with Rust 1.92 or newer. The feature is off by default.
+
+```sh
+cargo build --locked -p shellguard --features tailscale
+```
+
+On the server, use an existing Tailscale installation. Pair the ShellGuard
+keys, issue the user certificate, and run the usual daemon on the server's
+tailnet address, for example `sgd --listen 100.64.0.42:51821`. Allow the
+test client to reach that UDP port in tailnet policy and the host firewall.
+
+On the laptop, put one [Tailscale auth key](https://tailscale.com/docs/features/access-control/auth-keys)
+beginning with `tskey-auth-` in `tailscale.authkey` under the [client
+configuration directory](#cli). Use a regular file with mode `0600` and
+the same trusted path as `private.key`. Keep the key out of arguments,
+environment variables, and logs.
+
+**Each connection enrolls a new [ephemeral node](https://tailscale.com/docs/features/ephemeral-nodes).**
+Even a ping can consume a one-off key before ShellGuard authenticates
+the server. Supply a fresh key for each command below, or restrict a
+short-lived reusable key to a test identity with access only to this
+destination. Anyone holding a reusable key can enroll additional nodes.
+The client leaves the auth key file in place and keeps node keys in memory.
+
+```sh
+./target/debug/sg ping --tailscale 100.64.0.42
+./target/debug/sg --tailscale -S build alice@app01
+# Press Ctrl-] to detach before running the next command.
+./target/debug/sg sessions --tailscale alice@app01
+./target/debug/sg --tailscale -r -S build alice@app01
+```
+
+Use `--tailscale` before the destination for shell, pipe, and recovery
+commands, or after `ping`, `sessions`, or `jobs`. The dedicated `sg network`
+services require native UDP. The [hybrid handshake](#experimental-hybrid-key-exchange)
+still requires `--ml-kem` on both ends.
+
+`app01` must appear in the new node's network map. Names select the
+peer's IPv4 address. You can also supply its IPv4 or IPv6 address.
+Setup allows 30 seconds for enrollment, lookup, and UDP binding. The
+client never sends the peer name to the system resolver or retries over
+native UDP. The [local firewall](docs/FIREWALL.md) restricts ShellGuard
+traffic in each direction to the selected tailnet address and UDP port.
+The ShellGuard peer pin authenticates the device. Login still requires
+the user's SSH certificate and signature.
+
 ## Through a Tailscale bastion
 
-The intended path uses an existing [Tailscale subnet router](https://tailscale.com/kb/1019/subnets).
+For a host behind a [Tailscale subnet router](https://tailscale.com/kb/1019/subnets),
+use the system route and omit `--tailscale`. The embedded client looks
+up individual peers only.
 [Tailscale's 1,280-byte MTU](https://tailscale.com/docs/reference/troubleshooting/network-configuration/tcp-connection-two-devices)
 accommodates both hybrid handshake directions. The examples below use
 classical WireGuard. To test the hybrid path, add `--ml-kem` on both ends
@@ -970,7 +1025,14 @@ typos
 The integration tests run real `sg` and `sgd` processes on loopback with
 disposable keys. By default Cargo builds the server from the workspace.
 Set `SHELLGUARD_TEST_SGD` to an absolute executable path to test a prebuilt
-server. CI runs the per-crate tests and checks the Rust 1.91 MSRV on Linux.
+server. On Linux, CI checks Rust 1.91 without `tailscale` and Rust 1.92
+with all features. The [adapter tests](shellguard/src/tokio/tailscale/embedded/tests.rs)
+use in-memory UDP stacks. They exercise ShellGuard handshakes and queue
+behavior without testing live enrollment, tailnet policy, NAT, or relays.
+While the workspace pins unreleased `iq-sanstun` and `iq-tailscale` Git
+revisions, build from the workspace root with `--locked`. Switch to the
+corresponding registry releases before packaging ShellGuard.
+
 The [Kani proofs](docs/KANI.md) check authorization decisions across retries,
 expiry, revocation, and worker handoff. They also check that partial PTY
 writes leave the ACK unchanged and that only a matching reply can confirm

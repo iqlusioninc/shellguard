@@ -1,6 +1,7 @@
 //! A shared UDP readiness adapter. The optional Unix service owns
 //! authentication, its private TCP stack and all host effects.
 
+pub mod firewall;
 pub mod udp;
 
 #[cfg(feature = "services")]

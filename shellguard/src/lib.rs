@@ -2,7 +2,8 @@
 //!
 //! Use `default-features = false` and enable `tokio` to drive a paired
 //! endpoint from an existing runtime. The default `cli` feature builds
-//! the `sg` executable. Only `network` enables private TCP services.
+//! the `sg` executable. The `tailscale` feature adds an embedded client.
+//! Only `network` enables private TCP services.
 
 pub use shellguard_client as client;
 pub use shellguard_protocol as protocol;

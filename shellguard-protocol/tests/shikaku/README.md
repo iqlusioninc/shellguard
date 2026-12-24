@@ -64,6 +64,19 @@ cannot establish that either comparison detects the change.
 
 [source]: https://github.com/shikaku-lang/shikaku/tree/6f779986f9277729abeec0cc6634307360f865a5b7324653b15709848c7782fc
 
+## UDP firewall
+
+[firewall.shk](firewall.shk) specifies release after one more rule.
+The two flags summarize earlier matching grants and denials separately.
+The host supplies the location pairs, directions, remote service ports, and
+the bound and current revisions. The program computes the match itself.
+See [Kani](../../../docs/KANI.md#network-firewall) for the induction step.
+
+Run `cargo test --locked -p shellguard-protocol --lib firewall` for the
+ordinary comparison. As a negative control in a disposable copy, omit
+the comparison of peer networks, recompile, and confirm both the
+ordinary and symbolic comparisons fail.
+
 ## Private network policies
 
 [Permissions](permissions.shk) decides one certificate permission at a time.
@@ -103,11 +116,11 @@ cargo test --locked --lib -p shellguard-protocol --features network network::pro
 ```
 
 From the [compiler's](#compiler) `lean` directory with `fixture` set to
-this directory's absolute path, rebuild and compare all five programs.
+this directory's absolute path, rebuild and compare all six programs.
 
 ```sh
 lake build
-for name in confirmed effect live network permissions; do
+for name in confirmed effect firewall live network permissions; do
     lake env lean --run Main.lean compile "$fixture/$name.shk" "../$name.shkc"
     lake env lean --run Main.lean inspect "../$name.shkc"
     cmp "../$name.shkc" "$fixture/$name.shkc"
@@ -121,6 +134,7 @@ and slot assignments when changing a policy. The handover program has
 instructions. The tuple program has 94 bytes and 45 instructions.
 The permission program has 46 bytes and 21 instructions.
 The effect program has 114 bytes and 55 instructions.
+The firewall program has 126 bytes and 61 instructions.
 As negative controls in a disposable checkout, replace `require cert.upload;`
 with `require cert.download;` in the permission policy, compare `op.listener`
 instead of `op.backend` in `backend_matches`, or shrink both port windows
