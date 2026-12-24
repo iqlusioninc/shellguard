@@ -154,6 +154,9 @@ impl Run {
                             UnixOperation::Local | UnixOperation::Remote => {
                                 authority.verify_unix_forward(ctx, &proof)?.into_parts()
                             }
+                            UnixOperation::TcpToUnix { .. } | UnixOperation::UnixToTcp { .. } => {
+                                authority.verify_mixed_forward(ctx, &proof)?.into_parts()
+                            }
                             UnixOperation::Agent(_) => {
                                 authority.verify_agent(ctx, &proof)?.into_parts()
                             }
@@ -182,7 +185,10 @@ impl Run {
             Unix(UnixOperation),
         }
         let (approved_binding, (client_id, server_id), approved_op) = {
-            let approved = match self.authenticate(args.request()?, credential).await {
+            let approved = match self
+                .authenticate(args.request(self.stack.client())?, credential)
+                .await
+            {
                 Ok(approved) => approved,
                 Err(error) => {
                     // End setup without sending verifier diagnostics to the peer.
@@ -195,7 +201,12 @@ impl Run {
                 Authenticated::Tcp(a) => {
                     ApprovedOp::Tcp(a.request.operation.effect(self.stack.client()))
                 }
-                Authenticated::Unix(a) => ApprovedOp::Unix(a.request.operation),
+                Authenticated::Unix(a) => {
+                    match a.request.operation.tcp_endpoint(self.stack.client()) {
+                        Some(endpoint) => ApprovedOp::Tcp(Effect::Forward(endpoint)),
+                        None => ApprovedOp::Unix(a.request.operation),
+                    }
+                }
             };
             (approved.binding(), approved.ids(), op)
         };
@@ -218,7 +229,10 @@ impl Run {
         let action = match (
             approved_op,
             args.upload.or(args.download),
-            args.unix_local.or(args.unix_remote).or(args.agent),
+            args.unix_local
+                .or(args.unix_remote)
+                .or(args.agent)
+                .or(args.unix_path),
         ) {
             (ApprovedOp::Tcp(effect), file, None) => match (effect, file) {
                 (Effect::Forward(endpoint), None) => Action::Forward(endpoint),
@@ -241,7 +255,10 @@ impl Run {
                 };
                 match op {
                     UnixOperation::Agent(connections) => Action::Agent(endpoint, connections),
-                    UnixOperation::Local | UnixOperation::Remote => Action::UnixForward(endpoint),
+                    UnixOperation::Local
+                    | UnixOperation::Remote
+                    | UnixOperation::TcpToUnix { .. }
+                    | UnixOperation::UnixToTcp { .. } => Action::UnixForward(endpoint),
                 }
             }
             _ => anyhow::bail!("local selection differs from approved service"),

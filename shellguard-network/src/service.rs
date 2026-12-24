@@ -37,7 +37,10 @@ const DEFAULT_LEASE: u64 = 90;
 
 /// Locally selected service and account. Both ends must explicitly agree.
 #[derive(Parser)]
-#[command(group(clap::ArgGroup::new("operation").required(true).args(["local","remote","upload","download","unix_local","unix_remote","agent"])))]
+#[command(group(clap::ArgGroup::new("operation").required(true).args([
+    "local", "remote", "upload", "download", "unix_local", "unix_remote", "agent",
+    "local_tcp_to_unix", "remote_tcp_to_unix", "local_unix_to_tcp", "remote_unix_to_tcp",
+])))]
 pub struct Service {
     /// Account authorized by the client certificate, agreed on both ends.
     #[arg(long)]
@@ -66,15 +69,32 @@ pub struct Service {
     /// Local Unix socket path. Server listens, client connects to its own path.
     #[arg(long, value_name = "PATH")]
     unix_remote: Option<PathBuf>,
+    /// Client listens on loopback. The server connects to its --unix-path.
+    #[arg(long, group = "mixed", value_name = "127.0.0.1:PORT", value_parser = forward::loopback)]
+    local_tcp_to_unix: Option<u16>,
+    /// Server listens on loopback. The client connects to its --unix-path.
+    #[arg(long, group = "mixed", value_name = "127.0.0.1:PORT", value_parser = forward::loopback)]
+    remote_tcp_to_unix: Option<u16>,
+    /// Client listens at --unix-path. The server connects to loopback.
+    #[arg(long, group = "mixed", value_name = "127.0.0.1:PORT", value_parser = forward::backend)]
+    local_unix_to_tcp: Option<u16>,
+    /// Server listens at --unix-path. The client connects to loopback.
+    #[arg(long, group = "mixed", value_name = "127.0.0.1:PORT", value_parser = forward::backend)]
+    remote_unix_to_tcp: Option<u16>,
+    /// Supply only at the Unix end of a mixed forward. Both ends specify the TCP address.
+    #[arg(long, value_name = "PATH", requires = "mixed", conflicts_with_all = [
+        "local", "remote", "upload", "download", "unix_local", "unix_remote", "agent",
+    ])]
+    unix_path: Option<PathBuf>,
     /// Local SSH agent socket path. Server listens (0700 dir, 0600 socket), client connects.
     #[arg(long, value_name = "PATH")]
     agent: Option<PathBuf>,
     /// Lifetime agent connection limit agreed by both ends (1 to 256, default 8).
     #[arg(long, requires = "agent", value_name = "COUNT", value_parser = agent_connections,
-        conflicts_with_all = ["local", "remote", "upload", "download", "unix_local", "unix_remote"])]
+        conflicts_with_all = ["local", "remote", "upload", "download", "unix_local", "unix_remote", "mixed"])]
     agent_connections: Option<network::Connections>,
     /// Exact file length agreed in advance.
-    #[arg(long,conflicts_with_all=["local","remote","unix_local","unix_remote","agent"])]
+    #[arg(long, conflicts_with_all = ["local", "remote", "unix_local", "unix_remote", "agent", "mixed"])]
     bytes: Option<u64>,
 }
 
@@ -99,7 +119,7 @@ impl ServiceSelection<'_> {
 impl Service {
     // Only local values enter the signed selection. No host path appears
     // on the wire. The local owner retains it through consuming dispatch.
-    fn request(&self) -> Result<ServiceSelection<'_>> {
+    fn request(&self, client: bool) -> Result<ServiceSelection<'_>> {
         // Clap checks a single parse. Its public update API can also
         // combine selectors from separate parses. Reject ambiguity before
         // signing or approving an operation.
@@ -107,65 +127,82 @@ impl Service {
             self.agent_connections.is_none() || self.agent.is_some(),
             "--agent-connections requires --agent"
         );
-        match (
-            self.local,
-            self.remote,
-            &self.upload,
-            &self.download,
-            &self.unix_local,
-            &self.unix_remote,
-            &self.agent,
-            self.bytes,
+        ensure!(
+            self.bytes.is_some() == (self.upload.is_some() || self.download.is_some()),
+            "--bytes requires a transfer and every transfer requires --bytes"
+        );
+        let mixed = match (
+            self.local_tcp_to_unix,
+            self.remote_tcp_to_unix,
+            self.local_unix_to_tcp,
+            self.remote_unix_to_tcp,
         ) {
-            (Some(p), None, None, None, None, None, None, None) => {
-                Ok(ServiceSelection::Tcp(ServiceRequest {
-                    user: &self.user,
-                    name: &self.name,
-                    operation: Operation::Local(p.listen, p.target),
-                }))
-            }
-            (None, Some(p), None, None, None, None, None, None) => {
-                Ok(ServiceSelection::Tcp(ServiceRequest {
-                    user: &self.user,
-                    name: &self.name,
-                    operation: Operation::Remote(p.listen, p.target),
-                }))
-            }
-            (None, None, Some(_), None, None, None, None, Some(n)) => {
-                Ok(ServiceSelection::Tcp(ServiceRequest {
-                    user: &self.user,
-                    name: &self.name,
-                    operation: Operation::Upload(n),
-                }))
-            }
-            (None, None, None, Some(_), None, None, None, Some(n)) => {
-                Ok(ServiceSelection::Tcp(ServiceRequest {
-                    user: &self.user,
-                    name: &self.name,
-                    operation: Operation::Download(n),
-                }))
-            }
-            (None, None, None, None, Some(_), None, None, None) => {
-                Ok(ServiceSelection::Unix(UnixServiceRequest {
-                    user: &self.user,
-                    name: &self.name,
-                    operation: UnixOperation::Local,
-                }))
-            }
-            (None, None, None, None, None, Some(_), None, None) => {
-                Ok(ServiceSelection::Unix(UnixServiceRequest {
-                    user: &self.user,
-                    name: &self.name,
-                    operation: UnixOperation::Remote,
-                }))
-            }
-            (None, None, None, None, None, None, Some(_), None) => {
-                Ok(ServiceSelection::Unix(UnixServiceRequest {
-                    user: &self.user,
-                    name: &self.name,
-                    operation: UnixOperation::Agent(self.agent_connections.unwrap_or_default()),
-                }))
-            }
+            (Some(port), None, None, None) => Some(UnixOperation::TcpToUnix {
+                client_listens: true,
+                port,
+            }),
+            (None, Some(port), None, None) => Some(UnixOperation::TcpToUnix {
+                client_listens: false,
+                port,
+            }),
+            (None, None, Some(port), None) => Some(UnixOperation::UnixToTcp {
+                client_listens: true,
+                port,
+            }),
+            (None, None, None, Some(port)) => Some(UnixOperation::UnixToTcp {
+                client_listens: false,
+                port,
+            }),
+            (None, None, None, None) => None,
+            _ => anyhow::bail!("expected only one mixed forward"),
+        };
+        let needs_path = mixed.is_some_and(|op| op.tcp_endpoint(client).is_none());
+        ensure!(
+            self.unix_path.is_some() == needs_path,
+            "supply --unix-path only on the Unix side of a mixed forward"
+        );
+        let tcp = |operation| {
+            ServiceSelection::Tcp(ServiceRequest {
+                user: &self.user,
+                name: &self.name,
+                operation,
+            })
+        };
+        let unix = |operation| {
+            ServiceSelection::Unix(UnixServiceRequest {
+                user: &self.user,
+                name: &self.name,
+                operation,
+            })
+        };
+        let mut proposals = [
+            self.local
+                .map(|p| tcp(Operation::Local(p.listen, p.target))),
+            self.remote
+                .map(|p| tcp(Operation::Remote(p.listen, p.target))),
+            self.upload
+                .as_ref()
+                .and(self.bytes)
+                .map(|n| tcp(Operation::Upload(n))),
+            self.download
+                .as_ref()
+                .and(self.bytes)
+                .map(|n| tcp(Operation::Download(n))),
+            self.unix_local.as_ref().map(|_| unix(UnixOperation::Local)),
+            self.unix_remote
+                .as_ref()
+                .map(|_| unix(UnixOperation::Remote)),
+            self.agent.as_ref().map(|_| {
+                unix(UnixOperation::Agent(
+                    self.agent_connections.unwrap_or_default(),
+                ))
+            }),
+            mixed.map(unix),
+        ]
+        .into_iter()
+        .flatten();
+        match (proposals.next(), proposals.next()) {
+            (Some(choice), None) => Ok(choice),
             _ => anyhow::bail!("expected exactly one complete local selection"),
         }
     }
@@ -249,6 +286,8 @@ impl Service {
             !self.name.is_empty() && self.name.len() <= 128,
             "invalid service name"
         );
+        // Reject a path on the wrong host before loading keys or binding UDP.
+        self.request(remote.is_some())?;
         // Only the checked Unix account may open the SSH identity or CA pin.
         let credential = load()?;
         // Only this dedicated service creates a runtime or changes process

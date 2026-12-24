@@ -33,14 +33,15 @@ The daemon runs as its existing Unix identity throughout.
 | --- | --- | --- |
 | Local or reverse forward | `permit-port-forwarding` | Direction, loopback listener, and fixed backend |
 | Unix socket forward (`--unix-local`, `--unix-remote`) | `permit-unix-forwarding@shellguard.sh` | Direction and local Unix socket path on each host (paths never cross the wire) |
+| [TCP to Unix socket or Unix socket to TCP](#forward-between-tcp-and-a-unix-socket) | Both `permit-port-forwarding` and `permit-unix-forwarding@shellguard.sh` | Listening side, endpoint kinds, TCP port and the local path if the server owns the Unix socket |
 | Gated SSH agent forward (`--agent`) | `permit-agent-forwarding` | Server listens in an owner-only `0700` directory with a `0600` socket; client dials its own agent socket with `SO_PEERCRED` same-UID checks |
 | Upload | `permit-upload@shellguard.sh` | Receiving a named file of the agreed size at a local destination |
 | Download | `permit-download@shellguard.sh` | Sending a named file of the agreed size from a local source |
 
 [OpenSSH's certificate defaults](https://man.openbsd.org/ssh-keygen.1#CERTIFICATES)
 include port forwarding. Start with `-O clear` and add only the intended
-extensions. Even with `permit-port-forwarding`, the listener requires an
-explicit matching `-L` or `-R`. A PTY permission grants no network
+extensions. Even with `permit-port-forwarding`, both operators must
+select the exact forward. A PTY permission grants no network
 operation. Upload permission grants no download.
 
 Each process serves one operation. Each host enforces its own lease of
@@ -231,6 +232,52 @@ A numeric port does not authenticate the process occupying that port.
 Avoid backends that confer privilege by source address. Use application
 authentication where the identity of either process matters.
 
+## Forward between TCP and a Unix socket
+
+Suppose a program on the client expects a Unix socket, and a preview
+service on the server listens at `127.0.0.1:3000`. In the
+[loopback demo](#copy-a-regular-file-on-loopback), stop any previous
+forward and issue a certificate with both required extensions. Choose
+an unused socket name in the private `files` directory.
+
+```sh
+ssh-keygen -q -s ca -I preview -n shellguard-network:alice -V +10m \
+  -O clear -O permit-port-forwarding \
+  -O extension:permit-unix-forwarding@shellguard.sh a/sign.pub
+"$bin/sgd" --config-dir b --user-ca b/ca.pub --listen 127.0.0.1:51822 \
+  network --user alice --name preview --local-unix-to-tcp 127.0.0.1:3000 &
+"$bin/sg" --config-dir a network --connect 127.0.0.1:51822 \
+  --user alice -i a/sign --name preview --local-unix-to-tcp 127.0.0.1:3000 \
+  --unix-path files/preview.sock
+```
+
+Wait for `sg` to report the Unix listener, then connect the client program
+to `files/preview.sock`. The server dials the backend for each accepted
+connection. Stop both processes after use.
+
+Both ends specify the same option and TCP address. The first socket kind
+in the option names the listener. Only the host using the Unix socket
+adds `--unix-path PATH`.
+
+| Both ends specify | Listener | Backend | Host supplying `--unix-path` |
+| --- | --- | --- | --- |
+| `--local-tcp-to-unix 127.0.0.1:0` | Client TCP | Server Unix socket | Server |
+| `--remote-tcp-to-unix 127.0.0.1:0` | Server TCP | Client Unix socket | Client |
+| `--local-unix-to-tcp 127.0.0.1:3000` | Client Unix socket | Server TCP | Client |
+| `--remote-unix-to-tcp 127.0.0.1:3000` | Server Unix socket | Client TCP | Server |
+
+Only TCP listeners accept port zero. The listening process reports its
+assigned port. Each mixed forward allows eight connections over its
+lifetime, including failed backend dials. Use a private directory you
+own for Unix sockets. The listener creates a `0600` socket and refuses
+to replace an existing file. A Unix backend must already be listening
+when the connector dials it.
+
+**A TCP listener can expose a private Unix service to other local users.**
+The backend sees the connector's credentials. Choose a service that
+authenticates its own callers. Keep SSH agents on the
+[dedicated agent forward](#select-an-agent-socket-for-interactive-shells).
+
 ## How the service waits
 
 The [host library](../shellguard/README.md#embed-a-client) and the
@@ -335,7 +382,11 @@ to the sender. Check the destination after an uncertain result.
    u32 byte length. The selection starts with one ASCII tag. L and R take
    the listener and backend ports as big-endian u16s. U and D take the
    byte count as a big-endian u64. X and Y select local and remote Unix
-   forwarding. A selects SSH agent forwarding with exactly eight connections.
+   forwarding. T and t select TCP listeners with Unix backends. S and s
+   select Unix listeners with TCP backends. For these four mixed tags
+   uppercase selects a client listener and lowercase a server listener.
+   Each takes one big-endian u16 TCP port. Zero is valid only for T and t.
+   A selects SSH agent forwarding with exactly eight connections.
    B selects SSH agent forwarding with a big-endian u16 count in 1 to 256
    excluding 8. X, Y and A have no numeric field. The remaining 1 to 128
    bytes are the UTF-8 service name. Paths stay local.
@@ -347,14 +398,20 @@ to the sender. Check the destination after an uncertain result.
    | Reverse forward from 8080 to 3000 named `sample` | `52 1f 90 0b b8 73 61 6d 70 6c 65` |
    | Local Unix forward named `sock` | `58 73 6f 63 6b` |
    | Remote Unix forward named `sock` | `59 73 6f 63 6b` |
+   | Client TCP listener on 8080 to server Unix socket, `sock` | `54 1f 90 73 6f 63 6b` |
+   | Server TCP listener on 8080 to client Unix socket, `sock` | `74 1f 90 73 6f 63 6b` |
+   | Client Unix listener to server TCP port 8080, `sock` | `53 1f 90 73 6f 63 6b` |
+   | Server Unix listener to client TCP port 8080, `sock` | `73 1f 90 73 6f 63 6b` |
    | Agent `sock`, 8 connections | `41 73 6f 63 6b` |
    | Agent `sock`, 1 connection | `42 00 01 73 6f 63 6b` |
    | Agent `sock`, 16 connections | `42 00 10 73 6f 63 6b` |
    | Agent `sock`, 256 connections | `42 01 00 73 6f 63 6b` |
 
    Both endpoints construct this selection locally. The server verifies
-   the proof against its own selection and the corresponding empty
-   certificate extension. It returns the exact selection on success.
+   the proof against its own selection and checks the required empty
+   certificate extensions. For T, t, S and s require both
+   `permit-port-forwarding` and `permit-unix-forwarding@shellguard.sh`.
+   The server returns the exact selection on success.
    The client compares the expected number of bytes before enrollment.
    Its trust in this response comes from the pinned WireGuard responder.
    The server has no SSH signing key. Keep both the original certificate
@@ -369,9 +426,10 @@ to the sender. Check the destination after an uncertain result.
    that byte from the peer before dispatch. Keys stay out of TCP buffers.
    A rekey before completing this exchange aborts setup.
 4. For a [forward](../shellguard-network/src/forward.rs) each end sends
-   the five bytes `ready` on the setup socket. The listener reserves its
+   the five bytes `ready` on the setup socket. A TCP listener reserves its
    host port before sending and starts listening after checking the peer's
-   readiness. An early private SYN can be lost and retried. Each host
+   readiness. A Unix listener binds its local socket after that check.
+   An early private SYN can be lost and retried. Each host
    accept uses a fresh private source port to connect to port 9001. Allocate
    ports in order from 49152 through 49151 + N. N is eight for all forwards
    except B, which uses its signed count. Spend each source port before

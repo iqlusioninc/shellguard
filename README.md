@@ -28,8 +28,9 @@ Build the private TCP services with
 `cargo build --locked -p shellguard -p sgd --features network`.
 Use the same SSH identity to [copy a file](docs/NETWORK.md#copy-a-regular-file-on-loopback),
 [forward a loopback service](docs/NETWORK.md#forward-a-fixed-loopback-service),
-or forward a Unix socket (`--unix-local`/`--unix-remote`) or gated SSH agent
-(`--agent`) using independent certificate extensions.
+forward a Unix socket (`--unix-local`/`--unix-remote`), or share an SSH
+agent (`--agent`). A [forward between TCP and a Unix socket](docs/NETWORK.md#forward-between-tcp-and-a-unix-socket)
+requires both forwarding permissions.
 For repeated Git or SSH use, both operators can set
 [`--agent-connections COUNT`](docs/NETWORK.md#agent-connection-limits)
 on the agent forward. The default is eight connections over the service
@@ -289,8 +290,11 @@ selects a local control socket for connection sharing. ShellGuard reserves
 
 In the optional `network` commands, [OpenSSH's `-L` and `-R`](https://man.openbsd.org/ssh.1)
 select which end listens. ShellGuard requires the same option on **both**
-ends with explicit IPv4 loopback addresses. Every local process that can
-connect to the listener can use the forward.
+ends with explicit IPv4 loopback addresses. For mixed endpoints use
+`--local-tcp-to-unix`, `--remote-tcp-to-unix`, `--local-unix-to-tcp` or
+`--remote-unix-to-tcp` with the same `127.0.0.1:PORT` on both ends.
+Only the Unix socket host supplies `--unix-path PATH`. Every local process
+that can connect to a TCP listener can use the forward.
 
 Each endpoint needs the other endpoint's authenticated public key in
 `peer.pub`. Use independent keys for the endpoints. Keep each configuration

@@ -6,6 +6,14 @@ use std::{
 };
 
 fn pair(dir: &Path, hybrid: bool, permission: &str) -> Result<(Command, Command)> {
+    pair_with_permissions(dir, hybrid, &[permission])
+}
+
+fn pair_with_permissions(
+    dir: &Path,
+    hybrid: bool,
+    permissions: &[&str],
+) -> Result<(Command, Command)> {
     for side in ["a", "b"] {
         run(dir, SG, &["--config-dir", side, "init"])?;
     }
@@ -19,26 +27,24 @@ fn pair(dir: &Path, hybrid: bool, permission: &str) -> Result<(Command, Command)
     // Leave only the CA public key on the responder. Neither peer
     // needs a second signing identity or a service-specific public pin.
     fs::copy(dir.join("ca.pub"), dir.join("b/ca.pub"))?;
-    run(
-        dir,
-        "ssh-keygen",
-        &[
-            "-q",
-            "-s",
-            "ca",
-            "-I",
-            "network-test",
-            "-n",
-            "shellguard-network:alice",
-            "-V",
-            "-1m:+10m",
-            "-O",
-            "clear",
-            "-O",
-            permission,
-            "a/sign.pub",
-        ],
-    )?;
+    let mut sign = vec![
+        "-q",
+        "-s",
+        "ca",
+        "-I",
+        "network-test",
+        "-n",
+        "shellguard-network:alice",
+        "-V",
+        "-1m:+10m",
+        "-O",
+        "clear",
+    ];
+    for &permission in permissions {
+        sign.extend(["-O", permission]);
+    }
+    sign.push("a/sign.pub");
+    run(dir, "ssh-keygen", &sign)?;
     for (a, b) in [("a", "b"), ("b", "a")] {
         fs::copy(dir.join(a).join("public.key"), dir.join(b).join("peer.pub"))?;
     }
@@ -739,4 +745,204 @@ fn agent_round_trips(server_count: Option<u16>, client_count: u16) -> Result<()>
         ensure!(got_resp == resp);
     }
     Ok(())
+}
+
+mod mixed {
+    use super::*;
+    use nix::{
+        sys::signal::{Signal, kill},
+        unistd::Pid,
+    };
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    const TCP: &str = "permit-port-forwarding";
+    const UNIX: &str = "extension:permit-unix-forwarding@shellguard.sh";
+    const BOTH: &[&str] = &[TCP, UNIX];
+
+    fn start(
+        dir: &Path,
+        permissions: &[&str],
+        hybrid: bool,
+        server_args: &[&str],
+        client_args: &[&str],
+    ) -> Result<(Process, Process)> {
+        let (mut server, mut client) = pair_with_permissions(dir, hybrid, permissions)?;
+        for cmd in [&mut server, &mut client] {
+            cmd.args(["--name", "mixed", "--lease-seconds", "30"]);
+        }
+        let log = dir.join("sgd.log");
+        let daemon = Process(Box::new(
+            server
+                .args(server_args)
+                .stderr(fs::File::create(&log)?)
+                .spawn()?,
+        ));
+        let target = wait(|| reported(&log, "UDP bound ")).context("daemon startup")?;
+        let caller = Process(Box::new(
+            client
+                .args(client_args)
+                .args(["--connect", &target.to_string()])
+                .stderr(fs::File::create(dir.join("sg.log"))?)
+                .spawn()?,
+        ));
+        Ok((daemon, caller))
+    }
+
+    // Start from the TCP side even when that side is the backend. Both
+    // payloads span a private TCP window. Reply only after receiving EOF.
+    fn exchange(mut tcp: TcpStream, mut unix: UnixStream) -> Result<()> {
+        let timeout = Some(Duration::from_secs(5));
+        tcp.set_nonblocking(false)?;
+        tcp.set_read_timeout(timeout)?;
+        tcp.set_write_timeout(timeout)?;
+        unix.set_nonblocking(false)?;
+        unix.set_read_timeout(timeout)?;
+        unix.set_write_timeout(timeout)?;
+        let data: Vec<u8> = (0..=255).cycle().take(32 * 1024 + 1).collect();
+        tcp.write_all(&data)?;
+        tcp.shutdown(Shutdown::Write)?;
+        let mut buf = Vec::new();
+        unix.read_to_end(&mut buf)?;
+        ensure!(buf == data);
+        buf.reverse();
+        unix.write_all(&buf)?;
+        unix.shutdown(Shutdown::Write)?;
+        let mut reply = Vec::new();
+        tcp.read_to_end(&mut reply)?;
+        ensure!(reply == buf);
+        Ok(())
+    }
+
+    #[test]
+    fn tcp_listener_reaches_unix_backend_on_either_host() -> Result<()> {
+        for (selector, remote) in [
+            ("--local-tcp-to-unix", false),
+            ("--remote-tcp-to-unix", true),
+        ] {
+            let root = tempfile::tempdir()?;
+            let dir = root.path();
+            let backend = UnixListener::bind(dir.join("back.sock"))?;
+            backend.set_nonblocking(true)?;
+            let tcp = &[selector, LOCAL][..];
+            let unix = &[selector, LOCAL, "--unix-path", "back.sock"][..];
+            let (server, client, log) = if remote {
+                (tcp, unix, "sgd.log")
+            } else {
+                (unix, tcp, "sg.log")
+            };
+            let (_daemon, _caller) = start(
+                dir,
+                BOTH,
+                remote && cfg!(feature = "ml-kem"),
+                server,
+                client,
+            )?;
+            let addr = wait(|| reported(&dir.join(log), "Listening on ")).context(selector)?;
+            ensure!(addr.ip().is_loopback() && addr.port() != 0);
+            ensure!(available(backend.accept())?.is_none());
+            for _ in 0..8 {
+                let front = TcpStream::connect_timeout(&addr, Duration::from_secs(5))?;
+                let (back, _) = wait(|| available(backend.accept()))?;
+                exchange(front, back)?;
+            }
+            ensure!(TcpStream::connect_timeout(&addr, Duration::from_secs(1)).is_err());
+            ensure!(available(backend.accept())?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unix_listener_reaches_tcp_backend_and_unlinks_on_revocation() -> Result<()> {
+        for (selector, remote) in [
+            ("--local-unix-to-tcp", false),
+            ("--remote-unix-to-tcp", true),
+        ] {
+            let root = tempfile::tempdir()?;
+            let dir = root.path();
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(dir.join("socks"))?;
+            let path = dir.join("socks/front.sock");
+            let backend = TcpListener::bind(LOCAL)?;
+            backend.set_nonblocking(true)?;
+            let addr = backend.local_addr()?.to_string();
+            let tcp = &[selector, addr.as_str()][..];
+            let unix = &[selector, addr.as_str(), "--unix-path", "socks/front.sock"][..];
+            let (server, client, log) = if remote {
+                (unix, tcp, "sgd.log")
+            } else {
+                (tcp, unix, "sg.log")
+            };
+            let (mut daemon, mut caller) = start(
+                dir,
+                BOTH,
+                remote && cfg!(feature = "ml-kem"),
+                server,
+                client,
+            )?;
+            wait(|| {
+                Ok(fs::read_to_string(dir.join(log))?
+                    .contains("Listening on unix:")
+                    .then_some(()))
+            })
+            .context(selector)?;
+            ensure!(fs::symlink_metadata(&path)?.permissions().mode() & 0o777 == 0o600);
+            ensure!(available(backend.accept())?.is_none());
+            let front = UnixStream::connect(&path)?;
+            let (back, _) = wait(|| available(backend.accept()))?;
+            exchange(back, front)?;
+            let listener = if remote { &mut daemon } else { &mut caller };
+            let pid = Pid::from_raw(
+                listener
+                    .0
+                    .process_id()
+                    .context("listener PID")?
+                    .try_into()?,
+            );
+            kill(pid, Signal::SIGTERM)?;
+            ensure!(!wait(|| Ok(listener.0.try_wait()?))?.success());
+            ensure!(!path.try_exists()?);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_extensions_and_an_exact_tcp_port_are_required_before_listening() -> Result<()> {
+        let backend = TcpListener::bind(LOCAL)?;
+        backend.set_nonblocking(true)?;
+        let addr = backend.local_addr()?.to_string();
+        let other = TcpListener::bind(LOCAL)?;
+        other.set_nonblocking(true)?;
+        let different = other.local_addr()?.to_string();
+        for (permissions, requested) in [
+            (&[TCP][..], &addr),
+            (&[UNIX], &addr),
+            (&["permit-agent-forwarding"], &addr),
+            (BOTH, &different),
+        ] {
+            let root = tempfile::tempdir()?;
+            let dir = root.path();
+            let selector = "--local-unix-to-tcp";
+            let (mut daemon, mut caller) = start(
+                dir,
+                permissions,
+                false,
+                &[selector, &addr],
+                &[selector, requested, "--unix-path", "front.sock"],
+            )?;
+            ensure!(!wait(|| Ok(caller.0.try_wait()?))?.success());
+            ensure!(!wait(|| Ok(daemon.0.try_wait()?))?.success());
+            for log in ["sg.log", "sgd.log"] {
+                let trace = fs::read_to_string(dir.join(log))?;
+                ensure!(
+                    trace.contains("UDP bound ") && !trace.contains("Listening on "),
+                    "{trace}"
+                );
+            }
+            ensure!(!dir.join("front.sock").try_exists()?);
+            ensure!(available(backend.accept())?.is_none());
+            ensure!(available(other.accept())?.is_none());
+        }
+        Ok(())
+    }
 }

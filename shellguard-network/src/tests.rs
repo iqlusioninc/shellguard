@@ -758,10 +758,10 @@ fn only_one_operation_and_exact_signed_intent() -> Result<()> {
     }
     let mut changed = parse(&["--upload", "u", "--bytes", "5"])?;
     changed.try_update_from(["network", "-L", spec])?;
-    assert!(changed.request().is_err());
+    assert!(changed.request(true).is_err());
     let mut changed = parse(&["--agent", "a", "--agent-connections", "16"])?;
     changed.unix_remote = changed.agent.take();
-    assert!(changed.request().is_err());
+    assert!(changed.request(true).is_err());
     for lease in ["0", "86401"] {
         assert!(parse(&["-L", spec, "--lease-seconds", lease]).is_err());
     }
@@ -790,8 +790,67 @@ fn only_one_operation_and_exact_signed_intent() -> Result<()> {
         ),
     ] {
         let op = parse(args)?;
-        assert_eq!(op.request()?.operation_bytes(), expected);
+        assert_eq!(op.request(true)?.operation_bytes(), expected);
     }
+    Ok(())
+}
+
+#[test]
+fn mixed_requires_the_exact_tcp_address_and_only_a_local_unix_path() -> Result<()> {
+    let parse = |flags: &[&str]| {
+        Service::try_parse_from(
+            ["network", "--name", "sock", "--user", "alice"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+    };
+    let address = "127.0.0.1:8080";
+    for (flag, tag, unix_client) in [
+        ("--local-tcp-to-unix", b'T', false),
+        ("--remote-tcp-to-unix", b't', true),
+        ("--local-unix-to-tcp", b'S', true),
+        ("--remote-unix-to-tcp", b's', false),
+    ] {
+        let tcp = parse(&[flag, address])?;
+        let unix = parse(&[flag, address, "--unix-path", "local.sock"])?;
+        assert!(tcp.request(unix_client).is_err());
+        assert!(unix.request(!unix_client).is_err());
+        let mut expected = vec![tag];
+        expected.extend(b"\x1f\x90sock");
+        assert_eq!(tcp.request(!unix_client)?.operation_bytes(), expected);
+        assert_eq!(unix.request(unix_client)?.operation_bytes(), expected);
+        assert_eq!(
+            parse(&[flag, "127.0.0.1:0"]).is_ok(),
+            matches!(tag, b'T' | b't')
+        );
+        for bad in [
+            "0.0.0.0:1",
+            "127.0.0.2:1",
+            "localhost:1",
+            "[::1]:1",
+            "127.0.0.1:65536",
+            "127.0.0.1:80:unix",
+            "80",
+        ] {
+            assert!(parse(&[flag, bad]).is_err());
+        }
+        for (other, value) in [
+            ("--agent-connections", "8"),
+            ("--agent", "a"),
+            ("--unix-remote", "a"),
+            ("--remote-tcp-to-unix", address),
+            ("--bytes", "1"),
+        ] {
+            assert!(parse(&[flag, address, other, value]).is_err());
+        }
+    }
+    assert!(parse(&["--agent", "a", "--unix-path", "b"]).is_err());
+    let mut changed = parse(&["--local-tcp-to-unix", address])?;
+    changed.try_update_from(["network", "--remote-unix-to-tcp", address])?;
+    assert!(changed.request(true).is_err());
+    let mut changed = parse(&["--agent", "a"])?;
+    changed.try_update_from(["network", "--local-tcp-to-unix", address])?;
+    assert!(changed.request(true).is_err());
     Ok(())
 }
 

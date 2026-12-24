@@ -8,7 +8,7 @@
 use super::{Authority, CertType, Certificate, Encode, Identity, Owner};
 use crate::{
     Hash, Id, keys,
-    network::{Connections, Permission, Permissions},
+    network::{Connections, Endpoint, Permission, Permissions},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -296,6 +296,15 @@ impl Authority {
         self.verify_unix_service(ctx, proof)
     }
 
+    /// Verify the mixed forward, including both endpoint kinds and the TCP port.
+    pub fn verify_mixed_forward<'a>(
+        &self,
+        ctx: UnixServiceChallenge<'a>,
+        proof: &[u8],
+    ) -> Result<MixedForwardGrant<'a>> {
+        self.verify_unix_service(ctx, proof)
+    }
+
     /// Verify a gated SSH agent forward against the listener's local policy.
     pub fn verify_agent<'a>(
         &self,
@@ -339,6 +348,20 @@ pub enum UnixOperation {
     Local,
     /// Server listens on a local Unix socket; client connects to its own socket.
     Remote,
+    /// One endpoint listens on IPv4 loopback and the other dials a Unix socket.
+    TcpToUnix {
+        /// Whether the WireGuard initiator is the listener.
+        client_listens: bool,
+        /// Loopback listener port. Zero selects an ephemeral port.
+        port: u16,
+    },
+    /// One endpoint listens on a Unix socket and the other dials IPv4 loopback.
+    UnixToTcp {
+        /// Whether the WireGuard initiator is the listener.
+        client_listens: bool,
+        /// Fixed nonzero loopback backend port.
+        port: u16,
+    },
     /// Gated SSH agent forward with an agreed lifetime connection limit.
     /// The server listens on an owner-only socket and the client connects
     /// to its locally selected agent socket.
@@ -348,16 +371,26 @@ pub enum UnixOperation {
 impl UnixOperation {
     /// Return whether `client` (the WireGuard initiator) listens for this operation.
     pub fn is_listener(self, client: bool) -> bool {
-        matches!(
-            (self, client),
-            (Self::Local, true) | (Self::Remote | Self::Agent(_), false)
-        )
+        match self {
+            Self::Local => client,
+            Self::Remote | Self::Agent(_) => !client,
+            Self::TcpToUnix { client_listens, .. } | Self::UnixToTcp { client_listens, .. } => {
+                client == client_listens
+            }
+        }
     }
 
-    fn extension(self) -> &'static str {
+    /// Narrow the approved forward to its loopback endpoint on this host.
+    /// A Unix endpoint takes its path from local policy instead.
+    pub fn tcp_endpoint(self, client: bool) -> Option<Endpoint> {
         match self {
-            Self::Local | Self::Remote => "permit-unix-forwarding@shellguard.sh",
-            Self::Agent(_) => "permit-agent-forwarding",
+            Self::TcpToUnix { port, .. } if self.is_listener(client) => {
+                Some(Endpoint::Listen(port))
+            }
+            Self::UnixToTcp { port, .. } if !self.is_listener(client) => {
+                Some(Endpoint::Connect(port))
+            }
+            _ => None,
         }
     }
 }
@@ -380,6 +413,20 @@ impl UnixServiceRequest<'_> {
         match self.operation {
             UnixOperation::Local => bytes.push(b'X'),
             UnixOperation::Remote => bytes.push(b'Y'),
+            UnixOperation::TcpToUnix {
+                client_listens,
+                port,
+            } => {
+                bytes.push(if client_listens { b'T' } else { b't' });
+                bytes.extend(port.to_be_bytes());
+            }
+            UnixOperation::UnixToTcp {
+                client_listens,
+                port,
+            } => {
+                bytes.push(if client_listens { b'S' } else { b's' });
+                bytes.extend(port.to_be_bytes());
+            }
             // A already dedicates every remaining byte to the service name.
             // Give a nondefault limit its own tag and fixed-width field.
             UnixOperation::Agent(n) if n == Connections::default() => bytes.push(b'A'),
@@ -407,12 +454,18 @@ impl UnixServiceRequest<'_> {
         );
         let (account, _) = super::account_facts(cert, self.user);
         let dedicated = cert.valid_principals() == [format!("shellguard-network:{}", self.user)];
-        let has_extension = cert
-            .extensions()
-            .get(self.operation.extension())
-            .is_some_and(String::is_empty);
+        let empty = |key: &str| cert.extensions().get(key).is_some_and(String::is_empty);
+        let unix = empty("permit-unix-forwarding@shellguard.sh");
+        let permitted = match self.operation {
+            UnixOperation::Local | UnixOperation::Remote => unix,
+            UnixOperation::Agent(_) => empty("permit-agent-forwarding"),
+            UnixOperation::UnixToTcp { port: 0, .. } => false,
+            UnixOperation::TcpToUnix { .. } | UnixOperation::UnixToTcp { .. } => {
+                unix && empty("permit-port-forwarding")
+            }
+        };
         ensure!(
-            (account || dedicated) && has_extension,
+            (account || dedicated) && permitted,
             "certificate does not authorize this unix service"
         );
         Ok(())
@@ -472,7 +525,12 @@ impl Identity {
     }
 }
 
-/// Typed evidence for an exact Unix domain socket or gated SSH agent forward.
+/// Typed evidence for an exact Unix, mixed, or gated SSH agent forward.
+///
+/// ```compile_fail,E0308
+/// use shellguard_protocol::auth::service::{MixedForwardGrant, UnixForwardGrant};
+/// fn substitute(grant: UnixForwardGrant<'_>) -> MixedForwardGrant<'_> { grant }
+/// ```
 ///
 /// ```compile_fail,E0308
 /// use shellguard_protocol::auth::service::{AgentGrant, UnixForwardGrant};
@@ -517,10 +575,14 @@ impl<'a, T> UnixServiceGrant<'a, T> {
 
 /// Marker for a Unix domain socket forward.
 pub enum UnixForward {}
+/// Marker for a forward with one TCP endpoint and one Unix endpoint.
+pub enum MixedForward {}
 /// Marker for a gated SSH agent forward.
 pub enum AgentForward {}
 /// Evidence for one local or remote Unix domain socket forward.
 pub type UnixForwardGrant<'a> = UnixServiceGrant<'a, UnixForward>;
+/// Evidence for one mixed forward requiring both forwarding extensions.
+pub type MixedForwardGrant<'a> = UnixServiceGrant<'a, MixedForward>;
 /// Evidence for one gated SSH agent forward.
 pub type AgentGrant<'a> = UnixServiceGrant<'a, AgentForward>;
 
@@ -531,6 +593,15 @@ trait UnixKind {
 impl UnixKind for UnixForward {
     fn accepts(operation: UnixOperation) -> bool {
         matches!(operation, UnixOperation::Local | UnixOperation::Remote)
+    }
+}
+
+impl UnixKind for MixedForward {
+    fn accepts(operation: UnixOperation) -> bool {
+        matches!(
+            operation,
+            UnixOperation::TcpToUnix { .. } | UnixOperation::UnixToTcp { .. }
+        )
     }
 }
 
@@ -846,6 +917,144 @@ mod tests {
             assert_eq!(bytes, expected);
             assert_eq!(op.is_listener(true), op == UnixOperation::Local);
             assert_eq!(op.is_listener(false), op != UnixOperation::Local);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_transcript_binds_roles_port_and_service() -> Result<()> {
+        use crate::network::Endpoint::{Connect, Listen};
+        use UnixOperation::{TcpToUnix, UnixToTcp};
+
+        let (id, ca) = issue(
+            "shellguard-network:alice",
+            &[
+                ("permit-port-forwarding", ""),
+                ("permit-unix-forwarding@shellguard.sh", ""),
+            ],
+        )?;
+        let variants = [
+            (
+                TcpToUnix {
+                    client_listens: true,
+                    port: 8080,
+                },
+                b'T',
+                true,
+                Some(Listen(8080)),
+                None,
+            ),
+            (
+                TcpToUnix {
+                    client_listens: false,
+                    port: 8080,
+                },
+                b't',
+                false,
+                None,
+                Some(Listen(8080)),
+            ),
+            (
+                UnixToTcp {
+                    client_listens: true,
+                    port: 8080,
+                },
+                b'S',
+                true,
+                None,
+                Some(Connect(8080)),
+            ),
+            (
+                UnixToTcp {
+                    client_listens: false,
+                    port: 8080,
+                },
+                b's',
+                false,
+                Some(Connect(8080)),
+                None,
+            ),
+        ];
+        for (op, tag, local, client, server) in variants {
+            assert_eq!(op.is_listener(true), local);
+            assert_eq!(op.is_listener(false), !local);
+            assert_eq!(op.tcp_endpoint(true), client);
+            assert_eq!(op.tcp_endpoint(false), server);
+            let ctx = unix_challenge(op);
+            let mut expected = vec![1; 32];
+            expected.extend([2; 32]);
+            expected.extend([3; 16]);
+            expected.extend([4; 16]);
+            expected.extend(b"\0\0\0\x05alice\0\0\0\x04cert\0\0\0\x07");
+            expected.push(tag);
+            expected.extend(b"\x1f\x90sock");
+            assert_eq!(ctx.transcript(b"cert")?, expected);
+            let (proof, _) = id.sign_unix_service(&ctx)?;
+            let grant = ca.verify_mixed_forward(ctx, &proof)?;
+            assert_eq!(grant.context().request, ctx.request);
+            assert!(ca.verify_unix_forward(ctx, &proof).is_err());
+            assert!(ca.verify_agent(ctx, &proof).is_err());
+            for (other, ..) in variants {
+                if op != other {
+                    assert!(
+                        ca.verify_mixed_forward(unix_challenge(other), &proof)
+                            .is_err()
+                    );
+                }
+            }
+            let mut changed = ctx;
+            changed.request.name = "other";
+            assert!(ca.verify_mixed_forward(changed, &proof).is_err());
+            let mut changed = ctx;
+            match &mut changed.request.operation {
+                TcpToUnix { port, .. } | UnixToTcp { port, .. } => *port += 1,
+                _ => unreachable!(),
+            }
+            assert!(ca.verify_mixed_forward(changed, &proof).is_err());
+        }
+        let local = unix_challenge(UnixOperation::Local);
+        let (proof, _) = id.sign_unix_service(&local)?;
+        assert!(ca.verify_mixed_forward(local, &proof).is_err());
+        assert!(id.sign_unix_service(&unix_challenge(agent(8))).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_requires_both_empty_extensions_on_signer_and_verifier() -> Result<()> {
+        use UnixOperation::{TcpToUnix, UnixToTcp};
+        let tcp = "permit-port-forwarding";
+        let unix = "permit-unix-forwarding@shellguard.sh";
+        for extensions in [
+            &[(tcp, "")][..],
+            &[(unix, "")],
+            &[(tcp, "invalid"), (unix, "")],
+            &[(tcp, ""), (unix, "invalid")],
+            &[("permit-agent-forwarding", ""), ("permit-pty", "")],
+            &[(tcp, ""), (unix, "")],
+        ] {
+            let (id, ca) = issue("alice", extensions)?;
+            for op in [
+                TcpToUnix {
+                    client_listens: true,
+                    port: 0,
+                },
+                UnixToTcp {
+                    client_listens: false,
+                    port: 3000,
+                },
+                UnixToTcp {
+                    client_listens: true,
+                    port: 0,
+                },
+            ] {
+                let expected = extensions == [(tcp, ""), (unix, "")]
+                    && !matches!(op, UnixToTcp { port: 0, .. });
+                let ctx = unix_challenge(op);
+                assert_eq!(id.sign_unix_service(&ctx).is_ok(), expected);
+                // Bypass client policy and test the CA check independently.
+                let signed = id.sign_transcript(NAMESPACE, &ctx.transcript(&id.certificate)?)?;
+                assert_eq!(ca.verify_mixed_forward(ctx, &signed).is_ok(), expected);
+            }
         }
         Ok(())
     }
