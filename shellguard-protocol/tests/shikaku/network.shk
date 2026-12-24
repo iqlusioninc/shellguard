@@ -1,8 +1,9 @@
 // May the sender emit this TCP segment on the approved binding?
 struct Port(u64);
+struct Count(u64);
 struct Sender { initiator: bool, active: bool, listener: bool }
 struct Segment { src: Port, dst: Port }
-struct Ports { setup_src: Port, setup_dst: Port, first: Port, service: Port }
+struct Ports { setup_src: Port, setup_dst: Port, first: Port, service: Port, count: Count }
 
 predicate permitted(sender: Sender, tcp: Segment, ports: Ports) {
     require setup(sender, tcp, ports) || forward(sender, tcp, ports);
@@ -25,7 +26,7 @@ predicate reply(s: Sender, tcp: Segment, p: Ports) {
     require tcp.dst == p.setup_src;
 }
 
-// Only the listener opens connections from the eight ports starting
+// Only the listener opens connections from the approved range starting
 // at 49152. The service replies from port 9001 on the reverse tuple.
 predicate forward(s: Sender, tcp: Segment, p: Ports) {
     require s.active;
@@ -34,14 +35,14 @@ predicate forward(s: Sender, tcp: Segment, p: Ports) {
 
 predicate from_listener(s: Sender, tcp: Segment, p: Ports) {
     require s.listener;
-    require within(p.first, 8, tcp.src);
+    require within(p.first, p.count, tcp.src);
     require tcp.dst == p.service;
 }
 
 predicate from_service(s: Sender, tcp: Segment, p: Ports) {
     require !s.listener;
     require tcp.src == p.service;
-    require within(p.first, 8, tcp.dst);
+    require within(p.first, p.count, tcp.dst);
 }
 
 entry permitted {
@@ -54,4 +55,5 @@ entry permitted {
     ports.setup_dst = word:3;
     ports.first = word:4;
     ports.service = word:5;
+    ports.count = word:6;
 }

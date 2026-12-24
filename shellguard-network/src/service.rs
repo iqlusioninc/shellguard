@@ -69,9 +69,17 @@ pub struct Service {
     /// Local SSH agent socket path. Server listens (0700 dir, 0600 socket), client connects.
     #[arg(long, value_name = "PATH")]
     agent: Option<PathBuf>,
+    /// Lifetime agent connection limit agreed by both ends (1 to 256, default 8).
+    #[arg(long, requires = "agent", value_name = "COUNT", value_parser = agent_connections,
+        conflicts_with_all = ["local", "remote", "upload", "download", "unix_local", "unix_remote"])]
+    agent_connections: Option<network::Connections>,
     /// Exact file length agreed in advance.
     #[arg(long,conflicts_with_all=["local","remote","unix_local","unix_remote","agent"])]
     bytes: Option<u64>,
+}
+
+fn agent_connections(count: &str) -> Result<network::Connections> {
+    network::Connections::new(count.parse()?).context("expected 1 to 256 agent connections")
 }
 
 pub(super) enum ServiceSelection<'a> {
@@ -95,6 +103,10 @@ impl Service {
         // Clap checks a single parse. Its public update API can also
         // combine selectors from separate parses. Reject ambiguity before
         // signing or approving an operation.
+        ensure!(
+            self.agent_connections.is_none() || self.agent.is_some(),
+            "--agent-connections requires --agent"
+        );
         match (
             self.local,
             self.remote,
@@ -151,7 +163,7 @@ impl Service {
                 Ok(ServiceSelection::Unix(UnixServiceRequest {
                     user: &self.user,
                     name: &self.name,
-                    operation: UnixOperation::Agent,
+                    operation: UnixOperation::Agent(self.agent_connections.unwrap_or_default()),
                 }))
             }
             _ => anyhow::bail!("expected exactly one complete local selection"),

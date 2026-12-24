@@ -89,20 +89,25 @@ cargo kani --lib --no-default-features --features network \
   comparison and the 16-instruction policy.
 * **Tuples.** The [sender policy](../shellguard-protocol/tests/shikaku/network.shk)
   selects setup traffic by WireGuard role and forwarding traffic by host
-  role. Compare both the sender's egress and the receiver's ingress with
-  that decision for all pairs of 16-bit ports and all three Boolean flags.
-  The unwind bound of 46 covers 45 instructions and the final loop test.
-* **Dial budget.** Construction leaves all eight ports unspent. For every
-  prior bitmap and every 16-bit source port, one claim may spend only the
-  selected port. An invalid or repeated claim fails without changing any
-  slot. The unwind bound of nine covers all eight slots.
+  role and approved port count. Compare both the sender's egress and the
+  receiver's ingress with that decision for all pairs of 16-bit ports,
+  all three Boolean flags and every budget from 1 through 256. Compare
+  the ordinary service entry point separately at eight ports. The unwind
+  bound of 46 covers 45 instructions and the final loop test.
+* **Dial budget.** Construction accepts exactly 1 through 256 ports and
+  leaves the ledger empty. The default is eight. For every prior bitmap
+  and every 16-bit source port, a claim spends only the selected port
+  within the budget. Invalid and repeated claims leave the ledger intact.
+  Check the reported status before and after the claim. The unwind bound
+  of five covers all four 64-bit words and the final loop test.
 
 These are local decisions. The adapter must authenticate the service,
-validate the proof and receipt, supply the actual binding, clocks and
-roles, keep one dial budget per forward across moves and check the grant
-before each effect. The harnesses exclude
-packet parsing, TCP state, host I/O, the timing of cancellation and the
-transport's final batch check. See the [fixture notes](../shellguard-protocol/tests/shikaku/README.md#private-network-policies)
+validate the proof and receipt, and supply the actual binding, clocks and
+roles. It must use the signed count only for agent sockets, keep one dial
+ledger per forward across moves and check the grant before each effect.
+The harnesses exclude packet parsing, TCP state, host I/O, the timing of
+cancellation and the transport's final batch check. See the
+[fixture notes](../shellguard-protocol/tests/shikaku/README.md#private-network-policies)
 for reproduction and negative controls.
 
 ## Comparing status decisions with Shikaku

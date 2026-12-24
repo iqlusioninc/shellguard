@@ -100,6 +100,27 @@ only the intended keys. The login daemon ignores its own inherited
 `SSH_AUTH_SOCK`. Pipe commands never receive this setting, and the option
 is incompatible with `--jobs`, `privsep` and all subcommands.
 
+### Agent connection limits
+
+Each `ssh-add -l` or new SSH client can open another connection. The
+default forward stops accepting after eight. To allow up to 64 over the
+same lease, append `--agent-connections 64` to **both** `sgd network`
+and `sg network` in the example above. Only `--agent` accepts this
+option. Both sides must select the same value from 1 through 256.
+Omitting the option and specifying 8 produce the same signed request.
+
+At most eight streams run at once. With budget remaining, a ninth can
+wait in the listener queue while the first eight finish. Each authorized
+accept consumes one connection even if the backend dial fails. Closing
+a stream frees capacity without restoring its allowance. After the last
+accept, existing streams can finish within the lease. To accept more
+connections, stop the service and start a new approved forward. A
+handover leaves both the remaining count and the deadline unchanged.
+
+This limit counts connections. A single connection may carry many
+requests, including signature requests. Choose a small limit and lease
+appropriate for the work, and restrict the keys in the agent.
+
 ### Service-only certificates
 
 For an upload-only credential, issue a certificate with the single
@@ -313,9 +334,23 @@ to the sender. Check the destination after an uncertain result.
    certificate, and the service selection. SSH strings use a big-endian
    u32 byte length. The selection starts with one ASCII tag. L and R take
    the listener and backend ports as big-endian u16s. U and D take the
-   byte count as a big-endian u64. The remaining 1 to 128 bytes are the
-   UTF-8 service name. For example, a reverse forward from 8080 to 3000
-   named `sample` has selection bytes `52 1f 90 0b b8 73 61 6d 70 6c 65`.
+   byte count as a big-endian u64. X and Y select local and remote Unix
+   forwarding. A selects SSH agent forwarding with exactly eight connections.
+   B selects SSH agent forwarding with a big-endian u16 count in 1 to 256
+   excluding 8. X, Y and A have no numeric field. The remaining 1 to 128
+   bytes are the UTF-8 service name. Paths stay local.
+
+   The following selection vectors omit the enclosing SSH string length.
+
+   | Service | Selection bytes in hex |
+   | --- | --- |
+   | Reverse forward from 8080 to 3000 named `sample` | `52 1f 90 0b b8 73 61 6d 70 6c 65` |
+   | Local Unix forward named `sock` | `58 73 6f 63 6b` |
+   | Remote Unix forward named `sock` | `59 73 6f 63 6b` |
+   | Agent `sock`, 8 connections | `41 73 6f 63 6b` |
+   | Agent `sock`, 1 connection | `42 00 01 73 6f 63 6b` |
+   | Agent `sock`, 16 connections | `42 00 10 73 6f 63 6b` |
+   | Agent `sock`, 256 connections | `42 01 00 73 6f 63 6b` |
 
    Both endpoints construct this selection locally. The server verifies
    the proof against its own selection and the corresponding empty
@@ -337,10 +372,17 @@ to the sender. Check the destination after an uncertain result.
    the five bytes `ready` on the setup socket. The listener reserves its
    host port before sending and starts listening after checking the peer's
    readiness. An early private SYN can be lost and retried. Each host
-   accept uses a fresh private source port 49152 through 49159 to connect
-   to port 9001. Spend that source port before a backend dial, even on
-   refusal. Eight connections is a lifetime limit. There is a five-second
-   limit on a pending host connect, two 16 KiB buffers per private socket,
+   accept uses a fresh private source port to connect to port 9001. Allocate
+   ports in order from 49152 through 49151 + N. N is eight for all forwards
+   except B, which uses its signed count. Spend each source port before
+   attempting the backend dial, even on refusal. Never reuse a source port.
+   The connector can receive these ports out of order.
+
+   Keep at most eight host relays active. When N exceeds eight, drop a
+   duplicate SYN or a new SYN with no free slot and allow TCP to retry.
+   Keep closing sockets for final acknowledgments or resets. There is a
+   five-second limit on a pending host connect, two 16 KiB buffers per
+   private socket (at most N service sockets including those closing),
    and at most 32 queued packets per direction. TCP owns retransmission,
    congestion control, and half-close. A reset requests an abortive host
    close if the write half is still open. Listener readiness gives no

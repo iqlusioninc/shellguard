@@ -60,8 +60,8 @@ verify network '{
     "network::proofs::effect_matches_shikaku": 12,
     "network::proofs::confirmed_matches_shikaku": 5,
     "network::proofs::live_matches_shikaku": 6,
-    "network::proofs::tuples_match_shikaku": 7,
-    "network::proofs::dial_claims_are_permanent_and_independent": 4
+    "network::proofs::tuples_match_shikaku": 9,
+    "network::proofs::dial_claims_are_permanent_and_independent": 6
 }' cargo kani --lib --no-default-features --features network \
     -p shellguard-protocol --harness network::proofs
 

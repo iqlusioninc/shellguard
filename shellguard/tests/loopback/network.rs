@@ -563,7 +563,6 @@ fn unix_forward_requires_unix_extension_and_relays_streams() -> Result<()> {
 #[test]
 fn agent_forward_requires_agent_extension_and_serves_owner_only_socket() -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    use std::os::unix::net::{UnixListener, UnixStream};
 
     // Denied when certificate only grants Unix forwarding.
     let denied_root = tempfile::tempdir()?;
@@ -607,7 +606,15 @@ fn agent_forward_requires_agent_extension_and_serves_owner_only_socket() -> Resu
         "agent forward succeeded without agent extension"
     );
 
-    // Allowed with permit-agent-forwarding.
+    agent_round_trips(None, 8)?;
+    agent_round_trips(Some(16), 16)?;
+    agent_round_trips(Some(16), 15)
+}
+
+fn agent_round_trips(server_count: Option<u16>, client_count: u16) -> Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
     let root = tempfile::tempdir()?;
     let dir = root.path();
     let socks = dir.join("socks");
@@ -618,7 +625,13 @@ fn agent_forward_requires_agent_extension_and_serves_owner_only_socket() -> Resu
     real_agent.set_nonblocking(true)?;
     let (mut server, mut client) = pair(dir, false, "permit-agent-forwarding")?;
     let s_log = dir.join("sgd.log");
-    let _daemon = Process(Box::new(
+    if let Some(count) = server_count {
+        server.arg("--agent-connections").arg(count.to_string());
+    }
+    client
+        .arg("--agent-connections")
+        .arg(client_count.to_string());
+    let mut daemon = Process(Box::new(
         server
             .args([
                 "--name",
@@ -632,7 +645,7 @@ fn agent_forward_requires_agent_extension_and_serves_owner_only_socket() -> Resu
             .spawn()?,
     ));
     let target = wait(|| reported(&s_log, "UDP bound ")).context("daemon startup")?;
-    let _client = Process(Box::new(
+    let mut caller_process = Process(Box::new(
         client
             .args([
                 "--connect",
@@ -646,6 +659,14 @@ fn agent_forward_requires_agent_extension_and_serves_owner_only_socket() -> Resu
             ])
             .spawn()?,
     ));
+    let limit = server_count.unwrap_or(8);
+    if client_count != limit {
+        ensure!(!wait(|| Ok(daemon.0.try_wait()?))?.success());
+        ensure!(!wait(|| Ok(caller_process.0.try_wait()?))?.success());
+        ensure!(!fwd_agent_path.exists());
+        ensure!(!fs::read_to_string(&s_log)?.contains("Listening on unix:"));
+        return Ok(());
+    }
     wait(|| {
         let log = fs::read_to_string(&s_log)?;
         Ok(log.contains("Listening on unix:").then_some(()))
@@ -661,19 +682,61 @@ fn agent_forward_requires_agent_extension_and_serves_owner_only_socket() -> Resu
         fs::symlink_metadata(&fwd_agent_path)?.permissions().mode() & 0o777 == 0o600,
         "agent socket must be 0600"
     );
-    let mut caller = UnixStream::connect(&fwd_agent_path)?;
-    let (mut agent, _) = wait(|| available(real_agent.accept())).context("real agent accept")?;
-    // SSH_AGENTC_REQUEST_IDENTITIES
-    let req = [0u8, 0, 0, 1, 11];
-    caller.write_all(&req)?;
-    let mut got_req = [0u8; 5];
-    agent.read_exact(&mut got_req)?;
-    ensure!(got_req == req);
-    // SSH_AGENT_IDENTITIES_ANSWER (0 keys)
-    let resp = [0u8, 0, 0, 5, 12, 0, 0, 0, 0];
-    agent.write_all(&resp)?;
-    let mut got_resp = [0u8; 9];
-    caller.read_exact(&mut got_resp)?;
-    ensure!(got_resp == resp);
+    let connect = || -> Result<_> {
+        let stream = UnixStream::connect(&fwd_agent_path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        Ok(stream)
+    };
+    let accept = || -> Result<_> {
+        let (stream, _) = wait(|| available(real_agent.accept())).context("real agent accept")?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        Ok(stream)
+    };
+    // Hold eight streams open. The ninth can queue locally. Even after
+    // a caller FIN, its slot still belongs to the pending reply.
+    let mut held = Vec::new();
+    for _ in 0..8 {
+        held.push((connect()?, accept()?));
+    }
+    let mut queued = if limit > 8 { Some(connect()?) } else { None };
+    let (mut caller, mut agent) = held.pop().unwrap();
+    caller.shutdown(Shutdown::Write)?;
+    ensure!(agent.read(&mut [0; 1])? == 0);
+    ensure!(available(real_agent.accept())?.is_none());
+    let reply = vec![42; 64 * 1024 + 1];
+    agent.write_all(&reply)?;
+    agent.shutdown(Shutdown::Write)?;
+    let mut all = Vec::new();
+    caller.read_to_end(&mut all)?;
+    ensure!(all == reply);
+    // Keep the oldest streams alive as the newest slot turns over.
+    for i in 8..limit {
+        let mut next = match queued.take() {
+            Some(stream) => stream,
+            None => connect()?,
+        };
+        let mut backend = accept()?;
+        backend.write_all(&[i as u8])?;
+        let mut buf = [0; 1];
+        next.read_exact(&mut buf)?;
+        ensure!(buf == [i as u8]);
+    }
+    ensure!(UnixStream::connect(&fwd_agent_path).is_err());
+    ensure!(available(real_agent.accept())?.is_none());
+    ensure!(daemon.0.try_wait()?.is_none() && caller_process.0.try_wait()?.is_none());
+    for (mut caller, mut agent) in held {
+        // SSH_AGENTC_REQUEST_IDENTITIES
+        let req = [0u8, 0, 0, 1, 11];
+        caller.write_all(&req)?;
+        let mut got_req = [0u8; 5];
+        agent.read_exact(&mut got_req)?;
+        ensure!(got_req == req);
+        // SSH_AGENT_IDENTITIES_ANSWER (0 keys)
+        let resp = [0u8, 0, 0, 5, 12, 0, 0, 0, 0];
+        agent.write_all(&resp)?;
+        let mut got_resp = [0u8; 9];
+        caller.read_exact(&mut got_resp)?;
+        ensure!(got_resp == resp);
+    }
     Ok(())
 }

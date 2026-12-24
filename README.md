@@ -30,6 +30,10 @@ Use the same SSH identity to [copy a file](docs/NETWORK.md#copy-a-regular-file-o
 [forward a loopback service](docs/NETWORK.md#forward-a-fixed-loopback-service),
 or forward a Unix socket (`--unix-local`/`--unix-remote`) or gated SSH agent
 (`--agent`) using independent certificate extensions.
+For repeated Git or SSH use, both operators can set
+[`--agent-connections COUNT`](docs/NETWORK.md#agent-connection-limits)
+on the agent forward. The default is eight connections over the service
+lifetime. At most eight streams run at once.
 The user certificate grants forwarding, upload, and download independently
 of shell access. Both operators must also approve the exact operation.
 For [service-only access](docs/NETWORK.md#service-only-certificates), issue

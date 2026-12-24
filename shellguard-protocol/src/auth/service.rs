@@ -8,7 +8,7 @@
 use super::{Authority, CertType, Certificate, Encode, Identity, Owner};
 use crate::{
     Hash, Id, keys,
-    network::{Permission, Permissions},
+    network::{Connections, Permission, Permissions},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -339,9 +339,10 @@ pub enum UnixOperation {
     Local,
     /// Server listens on a local Unix socket; client connects to its own socket.
     Remote,
-    /// Gated SSH agent forward: server listens on an owner-only socket; client
-    /// connects to its locally selected agent socket.
-    Agent,
+    /// Gated SSH agent forward with an agreed lifetime connection limit.
+    /// The server listens on an owner-only socket and the client connects
+    /// to its locally selected agent socket.
+    Agent(Connections),
 }
 
 impl UnixOperation {
@@ -349,14 +350,14 @@ impl UnixOperation {
     pub fn is_listener(self, client: bool) -> bool {
         matches!(
             (self, client),
-            (Self::Local, true) | (Self::Remote | Self::Agent, false)
+            (Self::Local, true) | (Self::Remote | Self::Agent(_), false)
         )
     }
 
     fn extension(self) -> &'static str {
         match self {
             Self::Local | Self::Remote => "permit-unix-forwarding@shellguard.sh",
-            Self::Agent => "permit-agent-forwarding",
+            Self::Agent(_) => "permit-agent-forwarding",
         }
     }
 }
@@ -375,13 +376,18 @@ pub struct UnixServiceRequest<'a> {
 impl UnixServiceRequest<'_> {
     /// Canonical selection bytes with tags disjoint from [`Operation`] (`b'L'`, `b'R'`, `b'U'`, `b'D'`).
     pub fn operation_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(1 + self.name.len());
-        let tag = match self.operation {
-            UnixOperation::Local => b'X',
-            UnixOperation::Remote => b'Y',
-            UnixOperation::Agent => b'A',
-        };
-        bytes.push(tag);
+        let mut bytes = Vec::with_capacity(3 + self.name.len());
+        match self.operation {
+            UnixOperation::Local => bytes.push(b'X'),
+            UnixOperation::Remote => bytes.push(b'Y'),
+            // A already dedicates every remaining byte to the service name.
+            // Give a nondefault limit its own tag and fixed-width field.
+            UnixOperation::Agent(n) if n == Connections::default() => bytes.push(b'A'),
+            UnixOperation::Agent(n) => {
+                bytes.push(b'B');
+                bytes.extend(n.get().to_be_bytes());
+            }
+        }
         bytes.extend(self.name.as_bytes());
         bytes
     }
@@ -530,7 +536,7 @@ impl UnixKind for UnixForward {
 
 impl UnixKind for AgentForward {
     fn accepts(operation: UnixOperation) -> bool {
-        operation == UnixOperation::Agent
+        matches!(operation, UnixOperation::Agent(_))
     }
 }
 
@@ -816,29 +822,51 @@ mod tests {
         }
     }
 
+    fn agent(count: u16) -> UnixOperation {
+        UnixOperation::Agent(Connections::new(count).unwrap())
+    }
+
     #[test]
     fn unix_and_agent_transcript_vectors_and_roles() -> Result<()> {
-        for (op, tag) in [
-            (UnixOperation::Local, b'X'),
-            (UnixOperation::Remote, b'Y'),
-            (UnixOperation::Agent, b'A'),
+        for (op, selection) in [
+            (UnixOperation::Local, &b"\0\0\0\x05Xsock"[..]),
+            (UnixOperation::Remote, b"\0\0\0\x05Ysock"),
+            (agent(8), b"\0\0\0\x05Asock"),
+            (agent(1), b"\0\0\0\x07B\0\x01sock"),
+            (agent(16), b"\0\0\0\x07B\0\x10sock"),
+            (agent(256), b"\0\0\0\x07B\x01\0sock"),
         ] {
             let bytes = unix_challenge(op).transcript(b"cert")?;
             let mut expected = vec![1; 32];
             expected.extend([2; 32]);
             expected.extend([3; 16]);
             expected.extend([4; 16]);
-            expected.extend(b"\0\0\0\x05alice\0\0\0\x04cert\0\0\0\x05");
-            expected.push(tag);
-            expected.extend(b"sock");
+            expected.extend(b"\0\0\0\x05alice\0\0\0\x04cert");
+            expected.extend(selection);
             assert_eq!(bytes, expected);
+            assert_eq!(op.is_listener(true), op == UnixOperation::Local);
+            assert_eq!(op.is_listener(false), op != UnixOperation::Local);
         }
-        assert!(UnixOperation::Local.is_listener(true));
-        assert!(!UnixOperation::Local.is_listener(false));
-        assert!(!UnixOperation::Remote.is_listener(true));
-        assert!(UnixOperation::Remote.is_listener(false));
-        assert!(!UnixOperation::Agent.is_listener(true));
-        assert!(UnixOperation::Agent.is_listener(false));
+        Ok(())
+    }
+
+    #[test]
+    fn agent_proof_binds_the_lifetime_connection_limit() -> Result<()> {
+        let (id, ca) = issue(
+            "shellguard-network:alice",
+            &[("permit-agent-forwarding", "")],
+        )?;
+        for signed in [8, 16] {
+            let (proof, _) = id.sign_unix_service(&unix_challenge(agent(signed)))?;
+            for selected in [8, 16, 17] {
+                let result = ca.verify_agent(unix_challenge(agent(selected)), &proof);
+                assert_eq!(result.is_ok(), selected == signed);
+            }
+            // A legacy name can start with the same bytes as a limit.
+            let mut legacy = unix_challenge(agent(8));
+            legacy.request.name = "\0\x10sock";
+            assert!(ca.verify_agent(legacy, &proof).is_err());
+        }
         Ok(())
     }
 
@@ -857,7 +885,8 @@ mod tests {
         for op in [
             UnixOperation::Local,
             UnixOperation::Remote,
-            UnixOperation::Agent,
+            agent(8),
+            agent(16),
         ] {
             let ctx = unix_challenge(op);
             assert!(tcp_only.sign_unix_service(&ctx).is_err());
@@ -888,28 +917,20 @@ mod tests {
                 .verify_agent(unix_challenge(UnixOperation::Local), &local_proof)
                 .is_err()
         );
-        assert!(
-            unix_id
-                .sign_unix_service(&unix_challenge(UnixOperation::Agent))
-                .is_err()
-        );
 
         // Agent forwarding authorizes Agent only — never Unix Local/Remote or login.
         let (agent_id, agent_ca) = issue(
             "shellguard-network:alice",
             &[("permit-agent-forwarding", "")],
         )?;
-        let (agent_proof, _) = agent_id.sign_unix_service(&unix_challenge(UnixOperation::Agent))?;
-        assert!(
-            agent_ca
-                .verify_agent(unix_challenge(UnixOperation::Agent), &agent_proof)
-                .is_ok()
-        );
-        assert!(
-            agent_ca
-                .verify_unix_forward(unix_challenge(UnixOperation::Agent), &agent_proof)
-                .is_err()
-        );
+        for count in [8, 16] {
+            let ctx = unix_challenge(agent(count));
+            assert!(unix_id.sign_unix_service(&ctx).is_err());
+            let (agent_proof, _) = agent_id.sign_unix_service(&ctx)?;
+            let grant = agent_ca.verify_agent(ctx, &agent_proof)?;
+            assert_eq!(grant.context().request.operation, agent(count));
+            assert!(agent_ca.verify_unix_forward(ctx, &agent_proof).is_err());
+        }
         assert!(
             agent_id
                 .sign_unix_service(&unix_challenge(UnixOperation::Local))

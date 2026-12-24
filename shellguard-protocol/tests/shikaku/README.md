@@ -2,11 +2,10 @@
 
 ## Compiler
 
-Use Lean 4.37.1 and [Shikaku][source] with the change adding named
+Use Lean 4.37.1 and [Shikaku][source]. This revision supports named
 disjunctions and decimal word literals. The Git tree ID below pins the
 complete `lean/` directory independently of changes to upstream docs.
-From a clean Shikaku checkout with that change applied and staged, or
-after it lands, verify the compiler sources before building.
+Verify the compiler sources from a clean Shikaku checkout before building.
 
     test "$(git write-tree --prefix=lean/)" = a8901350d7cb14fde776faeca6fa7c290e08a6606d751f8cf04afc8b3d78ffbc &&
         git diff --exit-code -- lean/
@@ -62,7 +61,7 @@ and the [Kani comparison](../../../docs/KANI.md#checking-osc-7577-with-shikaku).
 Both should find a disagreement at age 60. A checksum failure alone
 cannot establish that either comparison detects the change.
 
-[source]: https://github.com/shikaku-lang/shikaku/tree/6f779986f9277729abeec0cc6634307360f865a5b7324653b15709848c7782fc
+[source]: https://github.com/shikaku-lang/shikaku/tree/d32172cc04b5bbbb322becd3a49f60db79ac20a99ebaabb03a3e5dfda06c4887
 
 ## Private network policies
 
@@ -84,9 +83,11 @@ requires exactly one match each time.
 
 [Network](network.shk) describes the sender's TCP ports. The three flags
 say whether the sender initiated WireGuard, a forward is active and the
-sender hosts the loopback listener. The harness supplies the two ports and
-the four fixed policy values independently of the Rust constants. Shikaku
-literals are limited to 255, so the larger values occupy word slots.
+sender hosts the listener. Words 0 and 1 carry the source and destination
+ports. Words 2 through 5 hold the four fixed policy values independently of
+the Rust constants. Word 6 is the approved source port count. The comparison
+uses eight for ordinary services and checks every agent budget from 1 through
+256. The same count limits the listener's source and the service's replies.
 [Live](live.shk) checks revocation, elapsed time and the entire binding.
 [Confirmed](confirmed.shk) compares both handover decisions with the
 observed sending binding. It takes one presence flag and six 16-byte ID
@@ -123,9 +124,10 @@ The permission program has 46 bytes and 21 instructions.
 The effect program has 114 bytes and 55 instructions.
 As negative controls in a disposable checkout, replace `require cert.upload;`
 with `require cert.download;` in the permission policy, compare `op.listener`
-instead of `op.backend` in `backend_matches`, or shrink both port windows
-from `8` to `7`. In the handover policy, replace `matches(incoming, observed)`
-with `matches(outgoing, observed)`. In the live policy, change
+instead of `op.backend` in `backend_matches`, or replace `p.count` with
+`8` in both port windows. In the handover policy, replace
+`matches(incoming, observed)` with `matches(outgoing, observed)`.
+In the live policy, change
 `lease.elapsed < lease.duration` to `lease.elapsed <= lease.duration`.
 Recompile the corresponding bytecode.
 Both the ordinary and Kani comparisons should reject each change.
