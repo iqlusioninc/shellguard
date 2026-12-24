@@ -17,24 +17,32 @@
 //! showing `30%` and the resulting terminal state. For exact output bytes
 //! use the [pipe path](crate::exec) instead.
 
+#[cfg(unix)]
+use crate::worker::Worker;
 use crate::{
     handshake::Validity,
     reactor::{Descriptor, Interests},
-    worker::{Reaper, Worker},
+    worker::Reaper,
 };
 use std::collections::BTreeSet;
+#[cfg(unix)]
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::num::NonZeroU16;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(unix)]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(unix)]
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
+#[cfg(unix)]
 use nix::unistd::{Uid, User};
+#[cfg(unix)]
 use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
 use shellguard_protocol::{
     MAX_INPUT,
@@ -44,6 +52,10 @@ use shellguard_protocol::{
 use zeroize::Zeroizing;
 
 mod history;
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{FINAL_OUTPUT, configure, shell};
 
 type Parser = vt100::Parser<history::Cursor>;
 
@@ -83,8 +95,11 @@ impl Emulator {
 }
 
 enum ShellWorker {
+    #[cfg(windows)]
+    Local(windows::Shell),
+    #[cfg(unix)]
     Local(Worker),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Split(crate::slot::Slot),
 }
 
@@ -99,14 +114,12 @@ struct ResumeSession {
 }
 
 impl ResumeSession {
-    fn provision(cmd: &mut Command, programs: &ResumePrograms) -> Result<Option<Self>> {
+    fn provision(programs: &ResumePrograms) -> Result<Option<Self>> {
         if programs.is_empty() {
-            cmd.env_remove("OSC7577_TOKEN");
             return Ok(None);
         }
         let bytes = Zeroizing::new(shellguard_protocol::keys::random::<32>()?);
         let token = Zeroizing::new(base16ct::lower::encode_string(&*bytes));
-        cmd.env("OSC7577_TOKEN", token.as_str());
         Ok(Some(Self {
             programs: programs.clone(),
             token,
@@ -132,6 +145,7 @@ pub struct Terminal {
 
 /// Both PTYs and pipe commands run as the same local account, in its
 /// home directory, with an explicit environment.
+#[cfg(unix)]
 pub(crate) fn configure(cmd: &mut Command) -> Result<()> {
     let uid = Uid::effective();
     ensure!(
@@ -163,8 +177,9 @@ pub(crate) fn configure(cmd: &mut Command) -> Result<()> {
 }
 
 impl Terminal {
-    /// Prepare a master and an emulator with the same dimensions, then
-    /// obtain launch confirmation from a local or preassigned worker.
+    /// Start the shell on a console with the emulator's dimensions. An
+    /// error means that no shell is running.
+    #[cfg(windows)]
     pub fn spawn(
         cols: u16,
         rows: u16,
@@ -173,7 +188,31 @@ impl Terminal {
         programs: &ResumePrograms,
         lines: u16,
     ) -> Result<Self> {
-        #[cfg(target_os = "linux")]
+        let (c, r) = dimensions(cols, rows)?;
+        let emulator = Emulator::new(r, c, lines)?;
+        let resume = ResumeSession::provision(programs)?;
+        let token = resume.as_ref().map(|session| session.token.as_str());
+        let (shell, pipes) = windows::Shell::start(cols, rows, reaper, grant, token)?;
+        Ok(Self::new(
+            pipes,
+            ShellWorker::Local(shell),
+            emulator,
+            resume,
+        ))
+    }
+
+    /// Prepare a master and an emulator with the same dimensions, then
+    /// obtain launch confirmation from a local or preassigned worker.
+    #[cfg(unix)]
+    pub fn spawn(
+        cols: u16,
+        rows: u16,
+        reaper: &Reaper,
+        grant: &Validity,
+        programs: &ResumePrograms,
+        lines: u16,
+    ) -> Result<Self> {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if reaper.split() {
             ensure!(programs.is_empty(), "resume hints unavailable in privsep");
             let (cols, rows) = dimensions(cols, rows)?;
@@ -194,6 +233,7 @@ impl Terminal {
         Self::start(cols, rows, cmd, reaper, grant, programs, lines)
     }
 
+    #[cfg(unix)]
     fn start(
         cols: u16,
         rows: u16,
@@ -211,7 +251,11 @@ impl Terminal {
         }
         let master = Self::prepare(pair.master.into(), cols, rows)?;
 
-        let resume = ResumeSession::provision(&mut cmd, programs)?;
+        let resume = ResumeSession::provision(programs)?;
+        match &resume {
+            Some(session) => cmd.env("OSC7577_TOKEN", session.token.as_str()),
+            None => cmd.env_remove("OSC7577_TOKEN"),
+        };
 
         // PTY setup and account lookup can block. The worker rechecks
         // after re-exec, immediately before launching the shell.
@@ -226,6 +270,7 @@ impl Terminal {
 
     /// Publish the initial size before the shell can query it. Only the
     /// listener's end needs nonblocking I/O to service several PTYs.
+    #[cfg(unix)]
     fn prepare(master: File, cols: NonZeroU16, rows: NonZeroU16) -> Result<Descriptor> {
         tcsetwinsize(&master, size(cols, rows))?;
         let flags = OFlag::from_bits_retain(fcntl(master.as_raw_fd(), FcntlArg::F_GETFL)?);
@@ -277,19 +322,32 @@ impl Terminal {
     /// emulator's grid for its next repaint. The parser takes rows first.
     pub fn resize(&mut self, cols: u16, rows: u16) -> Result<()> {
         let (cols, rows) = dimensions(cols, rows)?;
+        #[cfg(windows)]
+        let ShellWorker::Local(shell) = &self.worker;
+        #[cfg(windows)]
+        shell.resize(cols.get(), rows.get())?;
+        #[cfg(unix)]
         tcsetwinsize(self.reader.get_ref(), size(cols, rows))?;
         self.emulator
             .with(|parser| history::resize(parser, rows, cols))
     }
 
+    /// Decide whether an idle prompt may expire.
+    #[cfg(windows)]
+    pub fn shell_in_foreground(&self) -> Option<bool> {
+        let ShellWorker::Local(shell) = &self.worker;
+        shell.alone()
+    }
+
     /// With job control, a foreground pipeline gets the terminal until
     /// the shell takes it back. Background jobs and builtins are invisible.
+    #[cfg(unix)]
     pub fn shell_in_foreground(&self) -> Option<bool> {
         let group = tcgetpgrp(self.reader.get_ref()).ok()?.as_raw_pid();
         let group = group.try_into().ok()?;
         Some(match &self.worker {
             ShellWorker::Local(worker) => worker.owns_group(group),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             ShellWorker::Split(slot) => slot.owns_group(group),
         })
     }
@@ -311,7 +369,7 @@ impl Terminal {
             .with(move |parser| history::reply(parser, pull, out))?
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn fail_parser(&mut self) -> Result<()> {
         self.emulator.with(|_| panic!("synthetic terminal failure"))
     }
@@ -328,18 +386,23 @@ impl Terminal {
 
         // A split worker reports status on a separate channel. Even if
         // the PTY slave closed first, we still need that notification.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let ShellWorker::Split(slot) = &self.worker {
             wait.slot(slot)?;
         }
+
+        #[cfg(windows)]
+        let ShellWorker::Local(shell) = &self.worker;
+        #[cfg(windows)]
+        shell.interests(wait)?;
 
         // HUP can remain readable until the worker reports exit. The
         // next maintenance or child wake also checks a reopened slave.
         if self.output == Drain::Waiting {
             let master = self.reader.get_ref();
-            wait.readable(master);
+            wait.readable(master)?;
             if write_pending {
-                wait.writable(master);
+                wait.writable(master)?;
             }
         }
         Ok(())
@@ -352,7 +415,7 @@ impl Terminal {
         // one more turn will collect its last output before we report exit.
         let exited = match &mut self.worker {
             ShellWorker::Local(worker) => worker.exited()?,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             ShellWorker::Split(slot) => slot.try_wait()?.is_some(),
         };
 
@@ -370,6 +433,10 @@ impl Terminal {
                 start.elapsed() >= DRAIN_BUDGET
             })
         })??;
+        #[cfg(windows)]
+        let ShellWorker::Local(shell) = &self.worker;
+        #[cfg(windows)]
+        let exited = exited && shell.drained(self.output == Drain::HungUp);
         Ok(exited && self.output != Drain::Yielded)
     }
 }
@@ -406,6 +473,7 @@ fn drain(
             Ok([]) => return Ok(Drain::HungUp),
             Ok(bytes) => bytes,
             // Linux reports a closed slave as EIO on the master.
+            #[cfg(unix)]
             Err(e) if e.raw_os_error() == Some(nix::libc::EIO) => return Ok(Drain::HungUp),
             Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Drain::Waiting),
             Err(e) if e.kind() == ErrorKind::Interrupted => return Ok(Drain::Yielded),
@@ -437,6 +505,7 @@ fn dimensions(cols: u16, rows: u16) -> Result<(NonZeroU16, NonZeroU16)> {
     Ok((cols.try_into()?, rows.try_into()?))
 }
 
+#[cfg(unix)]
 fn size(cols: NonZeroU16, rows: NonZeroU16) -> Winsize {
     Winsize {
         ws_col: cols.get(),
@@ -473,12 +542,12 @@ fn render(screen: &vt100::Screen) -> Vec<u8> {
     frame.into_bytes()
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn test_terminal(program: &str, args: &[&str]) -> Result<Terminal> {
     test_terminal_with_programs(program, args, &ResumePrograms::default())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn test_terminal_with_programs(
     program: &str,
     args: &[&str],
@@ -506,7 +575,7 @@ fn test_terminal_with_programs(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use shellguard_protocol::signals::osc7577_mac_hex;
@@ -760,9 +829,8 @@ mod tests {
 
     #[test]
     fn resume_hints_require_the_same_pty_and_exact_id_at_drain_time() -> Result<()> {
-        let mut cmd = Worker::command()?;
-        let session = ResumeSession::provision(&mut cmd, &demo_programs())?.unwrap();
-        let other = ResumeSession::provision(&mut cmd, &demo_programs())?.unwrap();
+        let session = ResumeSession::provision(&demo_programs())?.unwrap();
+        let other = ResumeSession::provision(&demo_programs())?.unwrap();
         let mut parser = vt100::Parser::default();
         let mut signals = SignalParser::new();
         let mut report = |body: &str, signer: &ResumeSession, now| -> Result<u64> {

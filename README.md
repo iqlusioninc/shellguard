@@ -40,9 +40,12 @@ disk reads and writes are pending.
 
 ## Before you try it
 
-ShellGuard pairs one WireGuard peer with one unprivileged Unix account.
+Run `sgd` from an ordinary terminal on Linux, macOS or Windows. No
+administrator setup is needed for the default mode. ShellGuard pairs one
+WireGuard peer with the account that starts the daemon.
+
 **Only use disposable keys, a dedicated test CA, and an isolated test account.**
-By default the shell shares the daemon's UID and can read its keys. Certificate
+By default the shell shares the daemon's account and can read its keys. Certificate
 expiry ends live access. The job can survive for a fresh login. The default
 mode has no revocation service or process-tree supervisor.
 
@@ -53,13 +56,19 @@ that already set it makes this opt-out fail at startup. With `sgd privsep` set
 the same job policy on the listener and worker. The listener and timer
 remain restricted. The client cannot choose this policy. An elevated process
 can survive detach and accept input on resume. Use a separate account
-for administrative access.
+for administrative access. macOS has no equivalent restriction. Do not
+run `sgd` there from an account that may use `sudo`.
 
 On Linux, [`sgd privsep`](docs/PRIVSEP.md#linux-privsep) opts into privilege
 separation. A service manager provisions a listener, deadline monitor
 and single-use worker under three distinct UIDs per account. The listener
 still controls the job. The [disposable VM test](sgd/tests/privsep.md)
 shows the required service wiring. There is no fallback to ordinary mode.
+On macOS and Windows, opt into separate accounts with
+[`sgd supervise`](docs/PRIVSEP.md#macos-and-windows-privsep). Only the
+supervisor runs as root on macOS or SYSTEM on Windows. The listener,
+monitor and worker each run under an unprivileged account. This mode
+has not run with separate accounts on either system yet.
 
 **Run matching builds at both ends.** The client and daemon implement
 [ShellGuard Protocol V0.1](docs/PROTOCOL.md) with a per-attachment MAC for
@@ -89,6 +98,7 @@ a MAC over delegated signatures.
 | [cap-async](cap-async/README.md) | Rust library | Directory-relative file transfers with owner-controlled publication | Experimental |
 | [shellguard-client](shellguard-client/README.md) | [Rust library](https://docs.rs/shellguard-client) | Client login, handover, terminal input, and command streams | [![shellguard-client](https://img.shields.io/crates/v/shellguard-client.svg)](https://crates.io/crates/shellguard-client) |
 | [shellguard-server](shellguard-server/README.md) | [Rust library](https://docs.rs/shellguard-server) | Server admission, handover, session state, and command jobs | [![shellguard-server](https://img.shields.io/crates/v/shellguard-server.svg)](https://crates.io/crates/shellguard-server) |
+| [shellguard-winpal](shellguard-winpal/README.md) | Rust library | Safe wrappers for the Windows calls that both programs need | Experimental |
 | [shellguard-protocol](shellguard-protocol/README.md) | [Rust library](https://docs.rs/shellguard-protocol) | WireGuard transport, SSH proofs, packet format, screens, and streams | [![shellguard-protocol](https://img.shields.io/crates/v/shellguard-protocol.svg)](https://crates.io/crates/shellguard-protocol) |
 
 ### Embedding ShellGuard
@@ -113,6 +123,38 @@ Use `shellguard-server` for the other end. The
 [in-memory test](shellguard-server/tests/streams.rs) drives both ends
 through packet loss and short writes. The Unix daemon uses `iq-vt100` for
 interactive shells. Neither portable endpoint depends on a PTY or emulator.
+
+## Windows
+
+`sg` and `sgd` build for 64-bit Windows 10 1809 or later. **This port is
+experimental.** [Privilege separation](docs/PRIVSEP.md#macos-and-windows-privsep)
+needs a small supervisor that runs as SYSTEM.
+
+- Keys and pins live in `%LOCALAPPDATA%\shellguard`. In place of mode bits,
+  both programs check the owner and access list of each file they open.
+  Only you, SYSTEM and Administrators may read a private key or replace a pin.
+  Junctions, symlinks and network shares are refused for these files.
+- `sg` needs a real console such as Windows Terminal for an interactive login.
+  Some Unix-style terminals present a pipe, which has no raw mode.
+- Start `sgd` from an ordinary prompt. It refuses SYSTEM and elevated
+  administrators. Shells and commands run as the same account.
+- The shell is `%COMSPEC%`, usually `cmd.exe`. Set `SHELL` to the absolute
+  path of another `.exe` before starting `sgd` to change it. Every job gets
+  the account's login environment and none of the daemon's own variables.
+- `sg HOST -- program` runs native `.exe` and `.com` programs only. Batch files
+  and other scripts are refused, because Windows would hand them to a shell
+  that parses the arguments again. Name the shell yourself, for example
+  `sg HOST -- cmd /c build.bat`. Note that `cmd.exe` does not follow the usual
+  quoting rules for its arguments.
+- Arguments must be valid Unicode and are sent as UTF-8.
+- An exit code that does not fit in one byte keeps its low byte, or becomes 1
+  if that byte is zero. A failure never looks like success.
+- Logging out, a timeout, or the end of `sgd` kills every program that the
+  job started, including background programs.
+- The optional [network commands](docs/NETWORK.md#windows) forward ports and
+  copy files as on Unix.
+- Use `sgd revoke --pid PID` in place of `SIGUSR1` to revoke a status reader or
+  output observer. Run it under the same account.
 
 ## Installation
 
@@ -354,7 +396,7 @@ Use `sg alice@host -- sh -c 'cd project && cargo test'` for shell syntax.
   independently of interactive shells. Ctrl-C or a broken local output
   pipe requests cancellation. A disconnect can prevent delivery. On Linux
   the direct command normally receives `SIGKILL` if its worker dies. A
-  program can clear this setting. Other Unix hosts lack this fallback.
+  program can clear this setting. macOS hosts lack this fallback.
   Descendants can survive, and a timeout cannot undo side effects or
   establish that a retry is safe.
 
@@ -503,7 +545,7 @@ operations, see the ready token, read output, attach or change a job.
 
 The grant lasts 1 to 86,400 seconds from the first successful shell claim
 or command reservation. Queries and certificate renewal never reset it.
-Each query also requires a valid certificate. Send `SIGUSR1` **only to a
+Each query also requires a valid certificate. On Unix send `SIGUSR1` **only to a
 listener configured with a status reader or an output observer**. It
 revokes both grants, including access to cached replies, for the rest
 of that process. The owner keeps the job.
@@ -970,7 +1012,9 @@ typos
 The integration tests run real `sg` and `sgd` processes on loopback with
 disposable keys. By default Cargo builds the server from the workspace.
 Set `SHELLGUARD_TEST_SGD` to an absolute executable path to test a prebuilt
-server. CI runs the per-crate tests and checks the Rust 1.91 MSRV on Linux.
+server. To test another machine, cross-build a bundle with
+`scripts/cross-tests.sh aarch64-apple-darwin DIR`, copy it over and run
+its `run.sh`. This needs `cargo-zigbuild`, Zig and jq. CI runs the per-crate tests and checks the Rust 1.91 MSRV on Linux.
 The [Kani proofs](docs/KANI.md) check authorization decisions across retries,
 expiry, revocation, and worker handoff. They also check that partial PTY
 writes leave the ACK unchanged and that only a matching reply can confirm

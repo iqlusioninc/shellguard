@@ -92,6 +92,45 @@ jobs:
           components: clippy
       - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 
+  # Keep every native macOS check in this one job.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: clippy
+      - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+      - run: cargo build --workspace --all-features --bins --locked
+      - run: cargo test --workspace --all-features --locked
+        env:
+          SHELLGUARD_TEST_SGD: ${{ github.workspace }}/target/debug/sgd
+      - run: bash sgd/tests/authority.sh
+
+  # Privilege separation runs here under one account only. See
+  # sgd/tests/privsep-platforms.md for the test with separate accounts.
+  windows:
+    runs-on: windows-latest
+    env:
+      PORTED: --workspace --all-features --locked
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: clippy
+      - shell: bash
+        run: cargo clippy $PORTED --all-targets -- -D warnings
+      - shell: bash
+        run: |
+          cargo build $PORTED --bins
+          SHELLGUARD_TEST_SGD="$PWD/target/debug/sgd.exe" cargo test $PORTED
+
   rustfmt:
     runs-on: ubuntu-latest
     steps:

@@ -5,15 +5,17 @@ use crate::service::{
     tests::{pair, pump_until, rotate},
 };
 use anyhow::Result;
+use std::{fs, sync::mpsc, time::Duration};
+#[cfg(unix)]
 use std::{
-    fs,
     os::unix::fs::{PermissionsExt, symlink},
-    sync::{Arc, Mutex, mpsc},
-    time::Duration,
+    sync::{Arc, Mutex},
 };
 use tempfile::tempdir;
 use tokio::{runtime::Builder, sync::oneshot, time::timeout};
 
+// Windows refuses these replacements. See shellguard_winpal::dir.
+#[cfg(unix)]
 #[test]
 fn open_handles_survive_replacement_of_their_names() -> Result<()> {
     let temp = tempdir()?;
@@ -84,6 +86,7 @@ fn partial_abandoned_and_contended_copies_never_replace_a_name() -> Result<()> {
     })
 }
 
+#[cfg(unix)]
 #[test]
 fn selection_rejects_symlinks_and_shared_destinations_and_checks_eof() -> Result<()> {
     let temp = tempdir()?;
@@ -116,6 +119,50 @@ fn selection_rejects_symlinks_and_shared_destinations_and_checks_eof() -> Result
             .finish()
             .await?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o770))?;
+        assert!(selected.stage().await.is_err());
+        assert!(
+            ready
+                .commit(|| panic!("invalid parent reached authorization"))
+                .is_err()
+        );
+        assert!(select::target(&pool, &dir.join("out"), 0).await.is_err());
+        Ok(())
+    })
+}
+
+#[cfg(windows)]
+#[test]
+fn selection_checks_length_traversal_and_shared_directories() -> Result<()> {
+    let temp = tempdir()?;
+    let dir = temp.path().canonicalize()?;
+    let src = dir.join("in");
+    fs::write(&src, b"a")?;
+    Builder::new_current_thread().build()?.block_on(async {
+        let pool = Pool::new(|| Ok(()))?;
+        assert!(select::source(&pool, &src, 2).await.is_err());
+        let source = select::source(&pool, &src, 1).await?;
+        // The open source blocks writers, so it cannot change underneath us.
+        assert!(fs::write(&src, b"ab").is_err());
+        assert_eq!(source.read().await?.bytes(), b"a");
+        for name in ["x\\..\\out", "out:stream", "NUL", "out."] {
+            let mut path = dir.as_os_str().to_owned();
+            path.push("\\");
+            path.push(name);
+            let result = select::target(&pool, path.as_ref(), 0).await;
+            assert!(result.is_err(), "{name}");
+        }
+        let selected = select::target(&pool, &dir.join("out"), 0).await?;
+        let ready = select::target(&pool, &dir.join("out"), 0)
+            .await?
+            .stage()
+            .await?
+            .finish()
+            .await?;
+        let shared = std::process::Command::new("icacls")
+            .arg(&dir)
+            .args(["/grant", "*S-1-1-0:(OI)(CI)M"])
+            .output()?;
+        assert!(shared.status.success(), "{shared:?}");
         assert!(selected.stage().await.is_err());
         assert!(
             ready
@@ -166,6 +213,7 @@ async fn an_early_receipt_stops_the_sender_before_the_first_block() -> Result<()
     Ok(())
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn cancellation_unlinks_the_file_even_when_the_write_finishes_later() -> Result<()> {
     let temp = tempdir()?;

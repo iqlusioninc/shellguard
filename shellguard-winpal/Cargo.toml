@@ -1,0 +1,40 @@
+[package]
+name = "shellguard-winpal"
+version = "0.1.0-pre"
+edition.workspace = true
+rust-version.workspace = true
+description = "Safe wrappers for the few Win32 calls ShellGuard needs"
+readme = "README.md"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/iqlusioninc/shellguard"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+] }
+zeroize = { workspace = true }
+
+# Every other crate forbids unsafe code. Keep the exception in this one.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

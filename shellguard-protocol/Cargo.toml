@@ -15,7 +15,7 @@ repository = "https://github.com/iqlusioninc/shellguard"
 default = ["std", "terminal"]
 ml-kem = ["sanstun/ml-kem"]
 network = []
-std = ["anyhow/std", "dep:base64ct", "dep:ctutils", "dep:nix", "dep:rand", "sanstun/std", "dep:ssh-key"]
+std = ["anyhow/std", "dep:base64ct", "dep:ctutils", "dep:nix", "dep:rand", "sanstun/std", "dep:shellguard-winpal", "dep:ssh-key"]
 terminal = ["dep:base16ct", "dep:base64ct", "dep:sha2"]
 # Enabled by the client's dev-dependency for live loopback fault injection.
 test-driver = ["std"]
@@ -27,7 +27,6 @@ base64ct = { workspace = true, optional = true }
 blake2.workspace = true
 ctutils = { workspace = true, optional = true }
 hmac.workspace = true
-nix = { workspace = true, features = ["fs"], optional = true }
 postcard.workspace = true
 rand = { workspace = true, optional = true }
 sanstun.workspace = true
@@ -36,6 +35,12 @@ sha2 = { workspace = true, optional = true }
 ssh-encoding.workspace = true
 ssh-key = { workspace = true, optional = true }
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+shellguard-winpal = { workspace = true, optional = true }
 
 [target.'cfg(kani)'.dependencies]
 shikaku = "0.1.0"

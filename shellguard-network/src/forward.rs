@@ -1,14 +1,13 @@
 //! Mirror a fixed loopback forward by swapping the two host roles.
 use super::{Clock, Run, State, stack::LIMIT};
 use anyhow::{Context, Result, ensure};
-use rustix::net::{self, AddressFamily, SocketType};
 use shellguard_protocol::network::{Dials, Endpoint};
 use smoltcp::{iface::SocketHandle, socket::tcp::Socket};
+use socket2::{Domain, SockRef, Type};
 use std::{
     future::poll_fn,
     io::{self, ErrorKind},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener},
-    os::fd::OwnedFd,
+    net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener},
     sync::Arc,
     task::{Context as TaskContext, Poll, Wake, Waker},
     time::{Duration, Instant},
@@ -40,32 +39,36 @@ pub(super) fn ports(spec: &str) -> Result<Ports> {
     })
 }
 
-fn socket() -> io::Result<OwnedFd> {
-    #[cfg(target_os = "linux")]
-    let fd = net::socket_with(
-        AddressFamily::INET,
-        SocketType::STREAM,
-        net::SocketFlags::CLOEXEC,
-        None,
-    )?;
-    #[cfg(not(target_os = "linux"))]
-    let fd = {
-        // Platforms including macOS lack SOCK_CLOEXEC. This worker never spawns.
-        let fd = net::socket(AddressFamily::INET, SocketType::STREAM, None)?;
-        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
-        fd
-    };
-    Ok(fd)
+// Neither the listener nor a dial may leak into a child process. This
+// constructor sets the flag for that on every platform.
+fn socket() -> io::Result<socket2::Socket> {
+    let socket = socket2::Socket::new(Domain::IPV4, Type::STREAM, None)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
 }
 
 // bind alone reserves the port. TcpListener::bind would also let the
 // kernel complete connections and queue requests before peer readiness.
 fn reserve(port: u16) -> io::Result<TcpListener> {
-    let fd = socket()?;
-    net::bind(&fd, &SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
-    let listener = TcpListener::from(fd);
-    listener.set_nonblocking(true)?;
-    Ok(listener)
+    let socket = socket()?;
+    // Otherwise a later socket could ask Windows to share this port.
+    #[cfg(windows)]
+    shellguard_winpal::net::exclusive_address(&socket)?;
+    socket.bind(&SocketAddrV4::new(Ipv4Addr::LOCALHOST, port).into())?;
+    Ok(socket.into())
+}
+
+fn listen(socket: &TcpListener) -> io::Result<()> {
+    SockRef::from(socket).listen(i32::from(LIMIT))
+}
+
+// A nonblocking connect reports its outcome later.
+fn started(e: &io::Error) -> bool {
+    #[cfg(unix)]
+    let code = Some(rustix::io::Errno::INPROGRESS.raw_os_error());
+    #[cfg(windows)]
+    let code = None;
+    e.kind() == ErrorKind::WouldBlock || (code.is_some() && e.raw_os_error() == code)
 }
 
 struct Relay {
@@ -102,7 +105,7 @@ impl Relay {
         if let Some(stream) = self.host.take()
             && !self.write_closed
         {
-            let _ = net::sockopt::set_socket_linger(&stream, Some(Duration::ZERO));
+            let _ = SockRef::from(&stream).set_linger(Some(Duration::ZERO));
         }
         self.retired = true;
     }
@@ -134,17 +137,16 @@ impl Relay {
             let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, target);
             // Start the dial under the grant check. The relay owns the
             // in-flight socket across wakeups, timeouts, and handover.
-            let stream = std::net::TcpStream::from(socket()?);
-            stream.set_nonblocking(true)?;
+            let dial = socket()?;
             clock.check()?;
-            match net::connect(&stream, &addr) {
+            match dial.connect(&addr.into()) {
                 Ok(()) => {}
-                Err(rustix::io::Errno::INPROGRESS) => {
+                Err(e) if started(&e) => {
                     self.pending = Some(Instant::now() + Duration::from_secs(5));
                 }
                 Err(e) => return Err(e.into()),
             }
-            self.host = Some(TcpStream::from_std(stream)?);
+            self.host = Some(TcpStream::from_std(dial.into())?);
         }
         let stream = self.host.as_ref().context("missing host stream")?;
         if let Some(deadline) = self.pending {
@@ -156,11 +158,7 @@ impl Relay {
                     return Err(err);
                 }
                 match stream.peer_addr() {
-                    Err(e)
-                        if e.kind() == ErrorKind::NotConnected
-                            || e.raw_os_error()
-                                == Some(rustix::io::Errno::INPROGRESS.raw_os_error()) =>
-                    {
+                    Err(e) if e.kind() == ErrorKind::NotConnected || started(&e) => {
                         Err(ErrorKind::WouldBlock.into())
                     }
                     result => result,
@@ -186,7 +184,7 @@ impl Relay {
         }
         if !sock.may_recv() && !self.write_closed {
             clock.check()?;
-            net::shutdown(stream, net::Shutdown::Write)?;
+            SockRef::from(stream).shutdown(Shutdown::Write)?;
             self.write_closed = true;
         }
         if !self.read_closed && sock.can_send() {
@@ -287,7 +285,7 @@ pub(super) async fn serve(
     run.stack.listener = Some(host.is_some());
     let mut host = if let Some(socket) = host {
         live(run)?;
-        net::listen(&socket, i32::from(LIMIT))?;
+        listen(&socket)?;
         let socket = Listener::from_std(socket)?;
         let addr = socket.local_addr()?;
         live(run)?;
@@ -372,7 +370,7 @@ pub(super) async fn serve(
 #[tokio::test]
 async fn readiness_does_not_accept_a_connection() -> Result<()> {
     let socket = reserve(0)?;
-    net::listen(&socket, 1)?;
+    listen(&socket)?;
     let listener = Listener::from_std(socket)?;
     let accept = Arc::new(AcceptReady::default());
     let waker = Waker::from(accept.clone());
@@ -395,11 +393,16 @@ fn reserved_port_is_not_listening() -> Result<()> {
     use std::net::TcpStream;
     let socket = reserve(0)?;
     let addr = socket.local_addr()?;
+    // A bound non-listening socket rejects accept immediately. On macOS
+    // the corresponding connect may time out instead of getting a reset.
+    assert_eq!(socket.accept().unwrap_err().kind(), ErrorKind::InvalidInput);
+    #[cfg(not(target_os = "macos"))]
     assert_eq!(
         TcpStream::connect(addr).unwrap_err().kind(),
         ErrorKind::ConnectionRefused
     );
-    net::listen(&socket, 1)?;
-    let _client = TcpStream::connect(addr)?;
+    listen(&socket)?;
+    assert_eq!(socket.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    let _client = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
     Ok(())
 }

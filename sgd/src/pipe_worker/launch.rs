@@ -1,4 +1,4 @@
-//! Linux command handoff. Run setup in a fresh single-threaded copy of sgd.
+//! Command handoff. Run setup in a fresh single-threaded copy of sgd.
 //! Its PID becomes the command PID. The private socket never reaches user code.
 //!
 //! [`start`] runs in the supervising worker. [`exec`] runs in its child.
@@ -18,7 +18,6 @@ use anyhow::{Context, Result, ensure};
 use nix::{errno::Errno, unistd::execv};
 use rustix::{
     io::{read, retry_on_intr},
-    net::sockopt::socket_peercred,
     process, stdio,
 };
 use std::{
@@ -88,11 +87,25 @@ pub(super) fn start(
 
 pub fn exec() -> Result<()> {
     let mut launch = UnixStream::from(worker::control()?.as_fd().try_clone_to_owned()?);
-    // A socketpair records its creator before spawn. Check after arming
-    // so a worker lost before prctl cannot leave an unguarded command.
-    let parent = socket_peercred(&launch)?.pid;
-    process::set_parent_process_death_signal(Some(process::Signal::KILL))?;
-    ensure!(process::getppid() == Some(parent), "command worker lost");
+    // A socketpair records its creator before spawn. On Linux check after
+    // arming so a worker lost before prctl cannot leave an unguarded command.
+    // macOS has no parent-death signal. A worker lost before EXEC closes the
+    // launch socket. After exec, only a live worker can stop the command.
+    #[cfg(target_os = "linux")]
+    let parent = {
+        process::set_parent_process_death_signal(Some(process::Signal::KILL))?;
+        Some(rustix::net::sockopt::socket_peercred(&launch)?.pid)
+    };
+    #[cfg(target_os = "macos")]
+    let parent = {
+        use nix::sys::socket::{getsockopt, sockopt::LocalPeerPid};
+        process::Pid::from_raw(getsockopt(&launch, LocalPeerPid)?)
+    };
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    ensure!(
+        parent.is_some() && process::getppid() == parent,
+        "command worker lost"
+    );
     worker::close_on_exec()?;
 
     let mut header = [0; HEADER];

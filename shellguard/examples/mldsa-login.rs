@@ -2,18 +2,16 @@
 
 use std::{
     fs::DirBuilder,
-    os::unix::fs::DirBuilderExt,
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Parser;
-use nix::unistd::{Uid, User};
-use shellguard_protocol::auth;
+use shellguard_protocol::{account, auth};
 use ssh_key::{Algorithm, LineEnding, PrivateKey, certificate::Builder};
 
-/// Create disposable login files for the current Unix user.
+/// Create disposable login files for the current user.
 #[derive(Parser)]
 struct Args {
     /// A new directory inside the private demo directory.
@@ -36,7 +34,6 @@ fn parse_algorithm(name: &str) -> Result<Algorithm> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    let user = User::from_uid(Uid::effective())?.context("no local account")?;
     let issuer = args.ca_algorithm.unwrap_or_else(|| args.algorithm.clone());
     let mut rng = rand::rng();
     let key = PrivateKey::random(&mut rng, args.algorithm)?;
@@ -45,13 +42,17 @@ fn main() -> Result<()> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     let mut grant = Builder::new_with_random_nonce(&mut rng, key.public_key(), now, now + 600)?;
     grant
-        .valid_principal(&user.name)?
+        .valid_principal(account()?)?
         .extension("permit-pty", "")?;
     let cert = grant.sign(&ca)?;
 
     // Require a fresh directory so a rerun cannot replace an identity or CA pin.
     // Only the CA's public key is needed after issuing the certificate.
-    DirBuilder::new().mode(0o700).create(&args.dir)?;
+    // On Windows the directory inherits the private demo directory's access list.
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut DirBuilder::new(), 0o700).create(&args.dir)?;
+    #[cfg(not(unix))]
+    DirBuilder::new().create(&args.dir)?;
     key.write_openssh_file(args.dir.join("id_mldsa"), LineEnding::LF)?;
     cert.write_file(&args.dir.join("id_mldsa-cert.pub"))?;
     ca.public_key()

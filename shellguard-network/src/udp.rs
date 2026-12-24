@@ -13,6 +13,16 @@ use std::{
 };
 use tokio::net::UdpSocket;
 
+#[cfg(unix)]
+use libc::ENOBUFS;
+#[cfg(unix)]
+pub(crate) const EMSGSIZE: i32 = libc::EMSGSIZE;
+// WSAEMSGSIZE and WSAENOBUFS. Winsock reports its own numbers here.
+#[cfg(windows)]
+pub(crate) const EMSGSIZE: i32 = 10040;
+#[cfg(windows)]
+const ENOBUFS: i32 = 10055;
+
 /// One nonblocking source and sink for opaque WireGuard datagrams. A host
 /// can provide a kernel socket or a userspace transport. The source address
 /// selects a return route. Only [Peer] can authenticate the packet and
@@ -50,8 +60,8 @@ impl Datagram for UdpSocket {
 
 /// Route changes and a full send queue behave like packet loss.
 pub fn transient(error: &io::Error) -> bool {
-    #[cfg(unix)]
-    if matches!(error.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS)) {
+    #[cfg(any(unix, windows))]
+    if matches!(error.raw_os_error(), Some(EMSGSIZE | ENOBUFS)) {
         return true;
     }
     matches!(
@@ -81,13 +91,12 @@ pub fn initiate(udp: &dyn Datagram, packet: &[u8], dst: SocketAddr) -> Result<bo
 
 fn submit(udp: &dyn Datagram, packet: &[u8], dst: SocketAddr, _initial: bool) -> Result<bool> {
     match udp.try_send_to(packet, dst) {
-        #[cfg(unix)]
-        Err(e) if _initial && e.raw_os_error() == Some(libc::EMSGSIZE) => {
-            Err(anyhow::Error::new(e).context(format!(
+        #[cfg(any(unix, windows))]
+        Err(e) if _initial && e.raw_os_error() == Some(EMSGSIZE) => Err(anyhow::Error::new(e)
+            .context(format!(
                 "cannot send {}-byte handshake packet, check the path MTU",
                 packet.len()
-            )))
-        }
+            ))),
         Ok(n) => Ok(n == packet.len()),
         Err(e) if transient(&e) => Ok(false),
         Err(e) => Err(e.into()),

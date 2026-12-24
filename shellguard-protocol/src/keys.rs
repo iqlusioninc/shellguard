@@ -28,29 +28,30 @@
 //! sticky directory such as `/tmp` may be an ancestor. The immediate key
 //! directory still needs the stricter permissions.
 //!
+//! On Windows the owner and access list of each open handle take the place of
+//! mode bits. Only the current user, SYSTEM and Administrators may be able to
+//! replace a pin, and only they may read a private key. Junctions, network
+//! shares and alternate data streams are refused along with symlinks.
+//!
 //! [wg]: https://www.wireguard.com/quickstart/#key-generation
 
 use std::{
-    fs::{self, DirBuilder, OpenOptions},
+    fs,
     io::{self, IsTerminal, Read, Write},
-    os::{
-        fd::{AsRawFd, RawFd},
-        unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-    },
-    path::{Component, Path},
+    path::Path,
 };
 
 use anyhow::{Context, Result, ensure};
 use base64ct::{Base64, Encoding};
 use ctutils::CtEq;
-use nix::{
-    fcntl::{OFlag, openat},
-    sys::stat::{Mode, SFlag, fstat},
-    unistd::{self, Uid},
-};
 use rand::{TryRng, rngs::SysRng};
 use sanstun::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
+
+#[cfg_attr(unix, path = "keys/unix.rs")]
+#[cfg_attr(windows, path = "keys/windows.rs")]
+mod os;
+use os::Handle;
 
 /// A decoded WireGuard key whose owned storage is wiped on drop. Keep
 /// plaintext out of diagnostics and avoid making unprotected copies.
@@ -94,81 +95,6 @@ fn decode(input: impl Read) -> Result<Secret> {
     Ok(key)
 }
 
-// nix 0.28 returns a raw descriptor from openat. Give it a single owner
-// immediately so every return path, including a failed check, closes it.
-struct Handle(RawFd);
-
-impl Drop for Handle {
-    fn drop(&mut self) {
-        let _ = unistd::close(self.0);
-    }
-}
-
-impl Read for Handle {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        unistd::read(self.0, buf).map_err(Into::into)
-    }
-}
-
-fn trusted_owner(uid: u32) -> bool {
-    uid == 0 || uid == Uid::effective().as_raw()
-}
-
-impl Handle {
-    fn check_directory(&self, intermediate: bool) -> Result<()> {
-        let stat = fstat(self.0)?;
-        // A root-owned sticky directory such as /tmp may contain a private
-        // subtree. Never accept shared write access to the pin directory.
-        let sticky = intermediate && stat.st_uid == 0 && stat.st_mode & 0o1000 != 0;
-        ensure!(
-            trusted_owner(stat.st_uid) && (stat.st_mode & 0o022 == 0 || sticky),
-            "untrusted owner or permissions on key directory"
-        );
-        Ok(())
-    }
-
-    fn open(path: &Path) -> Result<Self> {
-        // Anchor relative paths at the actual working directory. Open one
-        // component at a time from its checked parent, rejecting symlinks
-        // throughout. A rename cannot redirect a descriptor already held.
-        let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
-        let directory = flags | OFlag::O_DIRECTORY;
-        let anchor = if path.is_absolute() { "/" } else { "." };
-        let mut dir = Self(openat(None, anchor, directory, Mode::empty())?);
-        for component in path.parent().context("missing key directory")?.components() {
-            match component {
-                Component::RootDir | Component::CurDir => continue,
-                Component::Normal(name) => {
-                    dir.check_directory(true)?;
-                    dir = Self(openat(Some(dir.0), name, directory, Mode::empty())?);
-                }
-                _ => anyhow::bail!("parent traversal is not allowed in key paths"),
-            }
-        }
-        dir.check_directory(false)?;
-
-        // O_NONBLOCK keeps an unexpected FIFO from blocking startup before
-        // fstat. Read from exactly the descriptor whose metadata we checked.
-        let name = path.file_name().context("missing key filename")?;
-        let file = Self(openat(
-            Some(dir.0),
-            name,
-            flags | OFlag::O_NONBLOCK | OFlag::O_NOCTTY,
-            Mode::empty(),
-        )?);
-        let stat = fstat(file.0)?;
-        ensure!(
-            stat.st_mode & SFlag::S_IFMT.bits() == SFlag::S_IFREG.bits(),
-            "key must be a regular file"
-        );
-        ensure!(
-            trusted_owner(stat.st_uid) && stat.st_mode & 0o022 == 0,
-            "untrusted owner or permissions on key file"
-        );
-        Ok(file)
-    }
-}
-
 /// Read one OpenSSH public key or certificate, including its optional comment.
 pub(crate) fn read_pin(path: &Path) -> Result<String> {
     // Read one byte past the maximum to distinguish an exactly full file
@@ -186,21 +112,33 @@ pub(crate) fn read_pin(path: &Path) -> Result<String> {
     Ok(text)
 }
 
+fn open_key(dir: &Path, name: &str) -> Result<Handle> {
+    // Joining a filename to a verbatim Windows path normalizes away `..`.
+    // Reject parent traversal while the caller's original path is intact.
+    #[cfg(windows)]
+    ensure!(
+        !dir.components()
+            .any(|c| c == std::path::Component::ParentDir),
+        "parent traversal is not allowed in key paths"
+    );
+    Handle::open(&dir.join(name))
+}
+
 /// Load `private.key` from the given configuration directory.
 ///
 /// In addition to the path checks, require zero group and other permissions
 /// on the file itself. The usual mode is `0600`.
 pub fn secret(dir: &Path) -> Result<Secret> {
-    let file = Handle::open(&dir.join("private.key")).context("open private.key (run sg init)")?;
+    let file = open_key(dir, "private.key").context("open private.key (run sg init)")?;
     ensure!(
-        fstat(file.0)?.st_mode & 0o077 == 0,
+        file.owner_only()?,
         "private.key must have owner-only permissions"
     );
     decode(file)
 }
 
 fn read_peer(dir: &Path) -> Result<Secret> {
-    decode(Handle::open(&dir.join("peer.pub")).context("open peer.pub")?)
+    decode(open_key(dir, "peer.pub").context("open peer.pub")?)
 }
 
 /// Load the remote device's pinned public key from `peer.pub`.
@@ -226,22 +164,15 @@ pub fn genkey(output: Option<&Path>) -> Result<()> {
     if let Some(path) = output {
         // Create exclusively with restrictive permissions from the start.
         // The caller's umask can only remove permissions.
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(path)
-            .context("create private key without overwriting")?;
+        let mut file =
+            os::create_new(path, true).context("create private key without overwriting")?;
         writeln!(file, "{}", key.as_str())?;
     } else {
         // Redirection can open a file before this process starts. Inspect
         // the actual stdout descriptor before sending a secret to it.
         let out = io::stdout();
-        let stat = fstat(out.as_raw_fd())?;
         ensure!(
-            !out.is_terminal()
-                && (stat.st_mode & SFlag::S_IFMT.bits() != SFlag::S_IFREG.bits()
-                    || (stat.st_uid == Uid::effective().as_raw() && stat.st_mode & 0o077 == 0)),
+            !out.is_terminal() && os::keeps_secret(&out)?,
             "use sg init or sg genkey --output PATH for private key files"
         );
         writeln!(out.lock(), "{}", key.as_str())?;
@@ -264,11 +195,7 @@ pub fn pubkey() -> Result<()> {
 pub fn init(dir: &Path) -> Result<()> {
     // Prepare a private directory and check for an existing public half
     // before starting the two-file update.
-    DirBuilder::new().mode(0o700).recursive(true).create(dir)?;
-    ensure!(
-        fs::metadata(dir)?.permissions().mode() & 0o022 == 0,
-        "config directory must not be writable by group or others"
-    );
+    os::create_dir(dir)?;
     ensure!(
         !dir.join("public.key").try_exists()?,
         "public.key already exists"
@@ -282,19 +209,10 @@ pub fn init(dir: &Path) -> Result<()> {
 
     // Publish the public half only after the corresponding private file
     // has been created and written successfully.
-    let mut private = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(dir.join("private.key"))
+    let mut private = os::create_new(&dir.join("private.key"), true)
         .context("create private.key without overwriting")?;
     writeln!(private, "{}", encoded.as_str())?;
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o644)
-        .open(dir.join("public.key"))
-        .context("create public.key")?;
+    let mut file = os::create_new(&dir.join("public.key"), false).context("create public.key")?;
     writeln!(file, "{public}")?;
     println!("{public}");
     Ok(())
@@ -342,10 +260,7 @@ pub fn show(dir: &Path) -> Result<()> {
 pub fn service_identity(path: &Path) -> Result<ssh_key::PrivateKey> {
     const LIMIT: usize = 64 * 1024;
     let file = Handle::open(path)?;
-    ensure!(
-        fstat(file.0)?.st_mode & 0o077 == 0,
-        "expected owner-only service key"
-    );
+    ensure!(file.owner_only()?, "expected owner-only service key");
     let mut bytes = Zeroizing::new(Vec::with_capacity(LIMIT + 1));
     file.take((LIMIT + 1) as u64).read_to_end(&mut bytes)?;
     ensure!(bytes.len() <= LIMIT, "oversized service key");
@@ -355,7 +270,16 @@ pub fn service_identity(path: &Path) -> Result<ssh_key::PrivateKey> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use std::{os::unix::fs::symlink, path::PathBuf};
+    use std::path::PathBuf;
+    #[cfg(unix)]
+    use {
+        nix::{
+            sys::stat::Mode,
+            unistd::{self, Uid},
+        },
+        os::trusted_owner,
+        std::os::unix::fs::{PermissionsExt, symlink},
+    };
 
     pub(crate) struct Scratch(pub(crate) PathBuf);
 
@@ -365,7 +289,7 @@ pub(crate) mod tests {
             let dir = std::env::temp_dir()
                 .canonicalize()?
                 .join(format!("sg-keys-{nonce:x}"));
-            DirBuilder::new().mode(0o700).create(&dir)?;
+            os::create_dir(&dir)?;
             Ok(Self(dir))
         }
     }
@@ -382,12 +306,14 @@ pub(crate) mod tests {
         let path = tmp.0.join("private.key");
         genkey(Some(&path))?;
         let original = secret(&tmp.0)?;
+        #[cfg(unix)]
         assert_eq!(path.metadata()?.permissions().mode() & 0o077, 0);
         assert!(genkey(Some(&path)).is_err());
         assert_eq!(original.as_slice(), secret(&tmp.0)?.as_slice());
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn pin_reads_use_the_checked_file() -> Result<()> {
         let tmp = Scratch::new()?;
@@ -407,6 +333,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn trusted_paths_reject_links_and_special_files() -> Result<()> {
         let tmp = Scratch::new()?;
@@ -424,6 +351,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     #[test]
     fn trusted_paths_check_file_and_directory_permissions() -> Result<()> {
         assert!(trusted_owner(0));
@@ -450,6 +378,33 @@ pub(crate) mod tests {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         fs::set_permissions(&tmp.0, fs::Permissions::from_mode(0o777))?;
         assert!(peer(&dir).is_err());
+        Ok(())
+    }
+
+    // The access list rules themselves are tested in shellguard-winpal.
+    #[cfg(windows)]
+    #[test]
+    fn device_files_load_and_a_shared_private_key_is_refused() -> Result<()> {
+        let tmp = Scratch::new()?;
+        let dir = tmp.0.join("keys");
+        init(&dir)?;
+        assert!(init(&dir).is_err());
+        fs::copy(dir.join("public.key"), dir.join("peer.pub"))?;
+        secret(&dir)?;
+        peer(&dir)?;
+        show(&dir)?;
+        // Preserve the literal parent component even with a verbatim prefix.
+        let mut traversal = dir.as_os_str().to_owned();
+        traversal.push(r"\..\keys");
+        let traversal = Path::new(&traversal);
+        assert!(secret(traversal).is_err());
+        assert!(peer(traversal).is_err());
+        let result = std::process::Command::new("icacls")
+            .arg(dir.join("private.key"))
+            .args(["/grant", "*S-1-1-0:R"])
+            .output()?;
+        ensure!(result.status.success(), "{result:?}");
+        assert!(secret(&dir).is_err());
         Ok(())
     }
 }

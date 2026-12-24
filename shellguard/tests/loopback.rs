@@ -29,9 +29,8 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use support::{Process, run};
+use support::{Process, run, sg};
 
-const SG: &str = env!("CARGO_BIN_EXE_sg");
 const LOCAL: &str = "127.0.0.1:0";
 
 fn listener_command(no_new_privs: bool) -> Command {
@@ -56,7 +55,7 @@ fn check_no_new_privs(role: &str, status: &str, enabled: bool) -> Result<()> {
 
 #[test]
 fn help_and_wireguard_key_pipeline() -> Result<()> {
-    let help = Command::new(SG).env_clear().arg("--help").output()?;
+    let help = Command::new(sg()).env_clear().arg("--help").output()?;
     let usage = String::from_utf8(help.stdout)?;
     assert!(help.status.success());
     for command in [
@@ -66,12 +65,12 @@ fn help_and_wireguard_key_pipeline() -> Result<()> {
     }
 
     // Exercise sg genkey | sg pubkey without writing the private key to disk.
-    let mut generator = Command::new(SG)
+    let mut generator = Command::new(sg())
         .env_clear()
         .arg("genkey")
         .stdout(Stdio::piped())
         .spawn()?;
-    let public = Command::new(SG)
+    let public = Command::new(sg())
         .env_clear()
         .arg("pubkey")
         .stdin(generator.stdout.take().unwrap())
@@ -84,10 +83,10 @@ fn help_and_wireguard_key_pipeline() -> Result<()> {
 
 #[test]
 fn genkey_protects_files_and_rejects_shared_redirection() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = support::tempdir()?;
     let path = dir.path().join("new.key");
     let generate = || {
-        Command::new(SG)
+        Command::new(sg())
             .env_clear()
             .args(["genkey", "--output"])
             .arg(&path)
@@ -102,7 +101,7 @@ fn genkey_protects_files_and_rejects_shared_redirection() -> Result<()> {
     // Confirm a refusal leaves it empty and suggests the protected option.
     let shared = fs::File::create(dir.path().join("shared"))?;
     shared.set_permissions(fs::Permissions::from_mode(0o644))?;
-    let result = Command::new(SG)
+    let result = Command::new(sg())
         .env_clear()
         .arg("genkey")
         .stdout(shared.try_clone()?)
@@ -183,7 +182,7 @@ fn openssh_signs_the_login_transcript() -> Result<()> {
         buf.extend_from_slice(&(value.len() as u32).to_be_bytes());
         buf.extend_from_slice(value);
     }
-    let temp = tempfile::tempdir()?;
+    let temp = support::tempdir()?;
     let client = temp.path().join("client");
     let server = temp.path().canonicalize()?.join("server");
     for dir in [&client, &server] {
@@ -311,19 +310,19 @@ fn login_with_policy(identity: Identity, no_new_privs: bool) -> Result<()> {
         return Ok(());
     }
     let user = User::from_uid(Uid::effective())?.context("local account")?;
-    let temp = tempfile::tempdir()?;
+    let temp = support::tempdir()?;
     let client = temp.path().join("client");
     let server = temp.path().join("server");
     for dir in [&client, &server] {
         fs::DirBuilder::new().mode(0o700).create(dir)?;
     }
-    run(&client, SG, &["--config-dir", ".", "init"])?;
+    run(&client, sg(), &["--config-dir", ".", "init"])?;
     let daemon = support::server().to_str().context("path to sgd")?;
     run(&server, daemon, &["--config-dir", ".", "init"])?;
     fs::copy(client.join("public.key"), server.join("peer.pub"))?;
     fs::copy(server.join("public.key"), client.join("peer.pub"))?;
-    let status = run(&client, SG, &["--config-dir", ".", "status"])?;
-    assert_eq!(status, run(&client, SG, &["--config-dir", ".", "show"])?);
+    let status = run(&client, sg(), &["--config-dir", ".", "status"])?;
+    assert_eq!(status, run(&client, sg(), &["--config-dir", ".", "show"])?);
     for file in ["public.key", "peer.pub"] {
         assert!(status.contains(fs::read_to_string(client.join(file))?.trim()));
     }
@@ -344,13 +343,13 @@ fn login_with_policy(identity: Identity, no_new_privs: bool) -> Result<()> {
     ));
     let pong = run(
         &client,
-        SG,
+        sg(),
         &["--config-dir", ".", "ping", &target.to_string()],
     )?;
     assert!(pong.contains(&format!("pong from {target}")));
 
     let pair = native_pty_system().openpty(PtySize::default())?;
-    let mut cmd = CommandBuilder::new(SG);
+    let mut cmd = CommandBuilder::new(sg());
     cmd.env_clear();
     cmd.env("HOME", &client);
     cmd.env("SHELL", "/bin/sh");

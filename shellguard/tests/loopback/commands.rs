@@ -20,12 +20,12 @@ impl Pair {
     }
 
     fn with_identity(identity: &Identity) -> Result<Self> {
-        let root = tempfile::tempdir()?;
+        let root = support::tempdir()?;
         let client = root.path().join("client");
         let server = root.path().join("server");
         for dir in [&client, &server] {
             fs::DirBuilder::new().mode(0o700).create(dir)?;
-            run(dir, SG, &["--config-dir", ".", "init"])?;
+            run(dir, sg(), &["--config-dir", ".", "init"])?;
         }
         fs::copy(client.join("public.key"), server.join("peer.pub"))?;
         fs::copy(server.join("public.key"), client.join("peer.pub"))?;
@@ -53,6 +53,7 @@ impl Pair {
             .env("HOME", &self.server)
             .env("PRIVATE", "hidden")
             .env("SHELL", "/bin/sh")
+            .env("TERM", "xterm")
             .current_dir(&self.server)
             .stderr(Stdio::piped())
             .spawn()?;
@@ -72,7 +73,7 @@ impl Pair {
     }
 
     fn client(&self, addr: &str) -> Command {
-        let mut cmd = Command::new(SG);
+        let mut cmd = Command::new(sg());
         cmd.env_clear()
             .env("HOME", &self.client)
             .current_dir(&self.client)
@@ -102,7 +103,7 @@ fn hybrid_ping_and_signed_command() -> Result<()> {
     let (_listener, addr) = pair.start_with(daemon)?;
     let pong = run(
         &pair.client,
-        SG,
+        sg(),
         &["--config-dir", ".", "ping", "--ml-kem", &addr],
     )?;
     assert!(pong.contains(&format!("pong from {addr}")));
@@ -193,7 +194,7 @@ fn independent_listeners_keep_named_jobs_separate() -> Result<()> {
 
     // The correct device pairing alone cannot authorize the other CA's
     // certificate, even though both name the same local account.
-    let denied = Command::new(SG)
+    let denied = Command::new(sg())
         .env_clear()
         .arg("--config-dir")
         .arg(&first.client)
@@ -358,13 +359,18 @@ fn binary_tar_in_both_directions() -> Result<()> {
         .args(["--timeout", "15", "--", "tar", "-cf", "-", "payload"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()?;
+    // Read through the archive padding to EOF. Otherwise tar can close the
+    // pipe as soon as it sees the end marker, cancelling a successful transfer.
     let extract = Command::new("tar")
         .current_dir(&pair.client)
-        .args(["-xf", "-"])
+        .args(["--ignore-zeros", "-xf", "-"])
         .stdin(export.stdout.take().unwrap())
         .status()?;
-    assert!(export.wait()?.success() && extract.success());
+    let export = export.wait_with_output()?;
+    assert!(export.status.success(), "{export:?}");
+    assert!(extract.success(), "local tar exited {extract}");
     assert_eq!(fs::read(pair.client.join("payload"))?, payload);
 
     fs::remove_file(pair.server.join("payload"))?;
@@ -376,7 +382,7 @@ fn binary_tar_in_both_directions() -> Result<()> {
         .spawn()?;
     let import = pair
         .client(&addr)
-        .args(["--timeout", "15", "--", "tar", "-xf", "-"])
+        .args(["--timeout", "15", "--", "tar", "--ignore-zeros", "-xf", "-"])
         .stdin(archive.stdout.take().unwrap())
         .output()?;
     assert!(
@@ -400,12 +406,22 @@ fn argv_output_and_exit_are_independent() -> Result<()> {
     assert_eq!(result.stdout, format!("<{arg}><><--help>").as_bytes());
     assert!(result.stderr.is_empty());
 
+    // Some shells set an unexported TERM even when the process starts without it.
+    let result = pair.run(&["--", "/usr/bin/env"])?;
+    assert!(result.status.success(), "{result:?}");
+    let environment = String::from_utf8(result.stdout)?;
+    assert!(
+        !environment
+            .lines()
+            .any(|line| line.starts_with("PRIVATE=") || line.starts_with("TERM=")),
+        "{environment}"
+    );
+
     let result = pair.run(&[
         "--",
         "sh",
         "-c",
-        r#"test -z "$PRIVATE$TERM" || exit 1
-printf 'a\000b\033\377'
+        r#"printf 'a\000b\033\377'
 printf 'err\000\376' >&2
 exit 42"#,
     ])?;

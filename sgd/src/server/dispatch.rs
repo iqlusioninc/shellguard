@@ -16,7 +16,7 @@ impl<'a> Record<'a> {
         (self.0, self.1, self.2, self.3)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn fixture(
         table: &terminals::Table,
         path: ReplyPath,
@@ -28,7 +28,7 @@ impl<'a> Record<'a> {
 }
 
 impl Sessions {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn receive(
         &mut self,
         link: &mut ServerLink,

@@ -16,9 +16,8 @@ use std::{
     path::Path,
     process::Command,
 };
-use support::{Process, run};
+use support::{Process, run, sg};
 
-const SG: &str = env!("CARGO_BIN_EXE_sg");
 const DETACH: &str = "\x1d";
 const EXIT: &str = "exit\r";
 
@@ -29,12 +28,12 @@ fn detach_resume_and_select_shells() -> Result<()> {
         return Ok(());
     }
     let user = User::from_uid(Uid::effective())?.context("local account")?;
-    let temp = tempfile::tempdir()?;
+    let temp = support::tempdir()?;
     let client = temp.path().join("client");
     let server = temp.path().join("server");
     for dir in [&client, &server] {
         fs::DirBuilder::new().mode(0o700).create(dir)?;
-        run(dir, SG, &["--config-dir", ".", "init"])?;
+        run(dir, sg(), &["--config-dir", ".", "init"])?;
     }
     fs::copy(client.join("public.key"), server.join("peer.pub"))?;
     fs::copy(server.join("public.key"), client.join("peer.pub"))?;
@@ -74,7 +73,7 @@ fn detach_resume_and_select_shells() -> Result<()> {
     fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
 
     let addr = UdpSocket::bind("127.0.0.1:0")?.local_addr()?.to_string();
-    let listener = Process(Box::new(
+    let mut listener = Process(Box::new(
         Command::new(support::server())
             .args(["--config-dir", ".", "--listen", &addr])
             .env_clear()
@@ -97,7 +96,7 @@ fn detach_resume_and_select_shells() -> Result<()> {
 
     // No Welcome, no reserved name, and no need to restart the listener.
     reject(&["-S", "build"], "session unavailable")?;
-    let list = run(&client, SG, &["--config-dir", ".", "sessions", &target])?;
+    let list = run(&client, sg(), &["--config-dir", ".", "sessions", &target])?;
     assert_eq!(list.trim(), "No sessions");
     fs::remove_file(&program)?;
     symlink("/bin/sh", &program)?;
@@ -115,7 +114,7 @@ fn detach_resume_and_select_shells() -> Result<()> {
     reject(&["-r", "-S", "missing"], "unavailable")?;
 
     // Listing is noninteractive and requires the same subject as reattachment.
-    let denied = Command::new(SG)
+    let denied = Command::new(sg())
         .args(["--config-dir", ".", "sessions", "-i", "other", &target])
         .env_clear()
         .env("HOME", &client)
@@ -148,7 +147,7 @@ fn detach_resume_and_select_shells() -> Result<()> {
     shell(&[], "tag=four; echo created-$tag\r", "created-four", DETACH)?;
     reject(&[], "session limit reached")?;
     reject(&["-r"], "multiple detached sessions")?;
-    let list = run(&client, SG, &["--config-dir", ".", "sessions", &target])?;
+    let list = run(&client, sg(), &["--config-dir", ".", "sessions", &target])?;
     assert_eq!(list.matches("detached").count(), 4, "{list}");
     for name in ["build", "logs"] {
         assert!(list.contains(name), "{list}");
@@ -173,6 +172,6 @@ fn detach_resume_and_select_shells() -> Result<()> {
     )?;
     assert!(resumed.success(), "failed to return to the foreground job");
     shell(&["-r"], "echo last-$tag\r", "last-two", EXIT)?;
-    assert!(wait(listener)?.success());
+    assert!(wait(&mut listener, std::io::empty())?.success());
     Ok(())
 }

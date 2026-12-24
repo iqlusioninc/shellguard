@@ -1,4 +1,4 @@
-//! Start and reap local workers, or consume a preassigned Linux worker.
+//! Start and reap local workers, or consume a preassigned worker.
 //!
 //! The PTY worker needs a fresh session and a controlling terminal before the
 //! shell starts. Do that in an ordinary process, outside any post-fork hook.
@@ -19,9 +19,9 @@
 //! turns. Waiting synchronously in every destructor could stall unrelated
 //! shells. Reaping the worker alone says nothing about its descendants.
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod launch;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use launch::Launch;
 
 use std::{
@@ -159,14 +159,14 @@ const SLOTS: usize = shellguard_protocol::MAX_SHELLS + 1;
 const GRACE: Duration = Duration::from_millis(500);
 
 /// Shared by all local jobs on the listener thread. Cloning this handle
-/// shares the cleanup budget and, on Linux, any one-use launch slot.
+/// shares the cleanup budget and any one-use launch slot.
 #[derive(Clone, Default)]
 pub struct Reaper(Rc<RefCell<Retired>>);
 
 #[derive(Default)]
 struct Retired {
     children: Vec<(Child, Instant)>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     launch: Launch<crate::slot::Slot>,
 }
 
@@ -231,7 +231,7 @@ impl Drop for Retired {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl Reaper {
     pub fn with_slot(slot: crate::slot::Slot) -> Self {
         let reaper = Self::default();
@@ -266,7 +266,7 @@ impl Reaper {
 }
 
 impl Reaper {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     pub fn spent(&self) -> bool {
         false
     }
@@ -282,7 +282,7 @@ impl Reaper {
     /// Start a local helper. Bound the number of unfinished cleanups
     /// before admitting another job that might itself need cleanup.
     pub fn start(&self, mut cmd: Command) -> Result<Process> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         ensure!(!self.split(), "local launch forbidden for privsep listener");
         self.poll();
         ensure!(
@@ -551,6 +551,7 @@ pub fn executable() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::File;
 
     #[test]
     fn a_child_hint_neither_consumes_status_nor_cancels_a_live_child() -> Result<()> {
@@ -569,6 +570,19 @@ mod tests {
         let child = process.child.as_mut().unwrap();
         assert!(events.shell(&control, child)?.is_none());
         assert!(still_running(child)?);
+        Ok(())
+    }
+
+    #[test]
+    fn inherited_descriptors_above_the_usual_range_close_on_exec() -> Result<()> {
+        use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_getfd, fcntl_setfd};
+        // Some /dev/fd implementations only list a fixed low range.
+        for min in [3, 65, 200] {
+            let fd = fcntl_dupfd_cloexec(File::open("/dev/null")?, min)?;
+            fcntl_setfd(&fd, FdFlags::empty())?;
+            close_on_exec()?;
+            assert!(fcntl_getfd(&fd)?.contains(FdFlags::CLOEXEC));
+        }
         Ok(())
     }
 

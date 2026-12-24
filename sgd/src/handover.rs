@@ -71,7 +71,7 @@ impl Move {
         true
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn fixture(
         key: &Arc<HandoverKey>,
         predecessor: Scope,

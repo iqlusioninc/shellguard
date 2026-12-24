@@ -22,7 +22,11 @@
 //!
 //! [recover]: https://github.com/iqlusioninc/shellguard#collect-a-command-after-a-disconnect
 
-use crate::client::{self, Shutdown, input::Input};
+use crate::client::{
+    Shutdown, Tty,
+    input::Input,
+    os::{self, Stream},
+};
 use anyhow::{Context, Result, bail};
 use shellguard::tokio::{
     Decision, Link,
@@ -37,7 +41,6 @@ use shellguard_protocol::{
 use std::{
     fs::File,
     io::{self, IsTerminal, Write},
-    os::fd::AsFd,
     sync::{
         Arc,
         mpsc::{self, SyncSender, TrySendError},
@@ -58,8 +61,8 @@ struct Sink {
 }
 
 impl Sink {
-    fn new(fd: impl AsFd, stdio: bool, wake: Arc<Notify>) -> Result<Self> {
-        let mut file = File::from(fd.as_fd().try_clone_to_owned()?);
+    fn new(fd: impl Stream, stdio: bool, wake: Arc<Notify>) -> Result<Self> {
+        let mut file = os::duplicate(fd)?;
         let terminal = file.is_terminal();
         let (queue, data) = mpsc::sync_channel::<Bytes>(WINDOW);
         let (done, writes) = mpsc::channel();
@@ -91,7 +94,7 @@ impl Sink {
         })
     }
 
-    fn for_observer(stderr: impl AsFd, wake: &Arc<Notify>) -> Result<[Self; 2]> {
+    fn for_observer(stderr: impl Stream, wake: &Arc<Notify>) -> Result<[Self; 2]> {
         // Local diagnostics must still work after observed stderr EOF.
         Ok([
             Self::new(io::stdout(), true, wake.clone())?,
@@ -187,11 +190,7 @@ impl OutputHost for Pipes {
         if sink.release_stdio {
             // Release each descriptor independently so a downstream reader
             // can observe EOF while the command still waits for stdin.
-            let null = File::create("/dev/null")?;
-            match stream {
-                Output::Stdout => rustix::stdio::dup2_stdout(null)?,
-                Output::Stderr => rustix::stdio::dup2_stderr(null)?,
-            }
+            os::release_output(stream)?;
         }
         Ok(())
     }
@@ -212,7 +211,7 @@ impl Host for Pipes {
     fn input_closed(&mut self) -> Result<()> {
         self.input = Input::default();
         if !io::stdin().is_terminal() {
-            rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
+            os::release_input()?;
         }
         Ok(())
     }
@@ -240,10 +239,9 @@ pub async fn run(
         request,
         SessionRequest::Recover(..)
             | SessionRequest::Jobs(shellguard_protocol::jobs::Request::Recover(..))
-    ) && nix::unistd::tcgetpgrp(&stdin)
-        .is_ok_and(|pg| pg != nix::unistd::getpgrp());
+    ) && os::in_background(&stdin);
     let _tty = (stdin.is_terminal() && !background_recovery)
-        .then(|| client::Tty::enter(stdin.as_fd()))
+        .then(|| Tty::stdin(&stdin))
         .transpose()?;
 
     let command = match link
@@ -303,9 +301,9 @@ pub async fn observe(
 ) -> Result<i32> {
     let shutdown = Shutdown::listen()?;
     let stdin = io::stdin();
-    let background = nix::unistd::tcgetpgrp(&stdin).is_ok_and(|pg| pg != nix::unistd::getpgrp());
+    let background = os::in_background(&stdin);
     let _tty = (stdin.is_terminal() && !background)
-        .then(|| client::Tty::enter(stdin.as_fd()))
+        .then(|| Tty::stdin(&stdin))
         .transpose()?;
     let observer = match link
         .observe(
@@ -348,7 +346,7 @@ pub async fn observe(
 mod tests {
     #[test]
     fn observer_keeps_redirected_stderr_for_diagnostics() -> anyhow::Result<()> {
-        let (_, writer) = nix::unistd::pipe()?;
+        let (_, writer) = std::io::pipe()?;
         let [_, stderr] = super::Sink::for_observer(writer, &Default::default())?;
         assert!(!stderr.release_stdio);
         Ok(())

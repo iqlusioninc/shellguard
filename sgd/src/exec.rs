@@ -123,14 +123,16 @@ impl Job {
         let Some(pipes) = self.state.process_mut() else {
             return Ok(());
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         pipes.watch_slot(wait)?;
+        #[cfg(windows)]
+        pipes.watch_exit(wait)?;
         if input && let Some(stdin) = &pipes.stdin {
-            wait.writable(stdin);
+            wait.writable(stdin)?;
         }
         for (watch, pipe) in outputs.into_iter().zip([&pipes.stdout, &pipes.stderr]) {
             if watch && let Some(pipe) = pipe {
-                wait.readable(pipe);
+                wait.readable(pipe)?;
             }
         }
         Ok(())
@@ -166,7 +168,7 @@ impl Job {
 
     // Use the same absolute deadline for admission and dispatch. Arming
     // still requires a live grant, the complete argv and a fresh monitor ACK.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn fits_slot(&self) -> bool {
         self.reaper.allows_deadline(self.state.deadline())
     }
@@ -336,7 +338,7 @@ impl Process for Pipes {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use std::{fs::File, os::fd::AsFd};

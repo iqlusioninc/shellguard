@@ -22,7 +22,7 @@ impl OwnerGrant {
         self.0
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn fixture(request: OwnerRequest) -> Self {
         Self(request)
     }
@@ -85,7 +85,7 @@ impl ObserverGrant {
         slot.admit(self.0).map(ObserverAnswer)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn fixture(subject: Owner, job: JobRef, binding: ReplyPath) -> Self {
         Self(ObserverRequest {
             subject,
@@ -226,7 +226,8 @@ mod tests {
         let job = JobRef([4; 16]);
         let start = UNIX_EPOCH + Duration::from_secs(10);
         let end = UNIX_EPOCH + Duration::from_secs(20);
-        let tick = Duration::from_nanos(1);
+        // The smallest step of a Windows SystemTime. Unix is finer.
+        let tick = Duration::from_nanos(100);
 
         for (now, live) in [
             (UNIX_EPOCH - tick, false),

@@ -1,0 +1,173 @@
+# Exercise `sgd supervise` with three real accounts on Windows.
+#   powershell -ExecutionPolicy Bypass -File privsep-windows.ps1 -Programs DIR
+# Run from an elevated prompt. DIR holds sg.exe and sgd.exe. This creates the
+# local accounts sglab-guard, sglab-timer and sglab-job, a scheduled task
+# named sglab and two directories, and removes them again at the end.
+# Prefer a disposable VM. See privsep-platforms.md.
+param([Parameter(Mandatory)][string]$Programs)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$names = 'sglab-guard', 'sglab-timer', 'sglab-job'
+$bin = "$env:ProgramFiles\ShellGuardLab"
+$data = "$env:ProgramData\ShellGuardLab"
+$client = "$env:TEMP\ShellGuardLab"
+$log = "$data\log.txt"
+$address = '127.0.0.1:51711'
+
+$me = [Security.Principal.WindowsIdentity]::GetCurrent()
+$admin = [Security.Principal.WindowsBuiltInRole]::Administrator
+if (-not ([Security.Principal.WindowsPrincipal]$me).IsInRole($admin)) { throw 'run this elevated' }
+foreach ($name in $names) {
+    if (Get-LocalUser $name -ErrorAction SilentlyContinue) { throw "$name already exists" }
+}
+foreach ($dir in $bin, $data, $client) { if (Test-Path $dir) { throw "$dir already exists" } }
+if (Get-ScheduledTask sglab -ErrorAction SilentlyContinue) { throw 'task sglab already exists' }
+
+function Run([string]$program, [string[]]$arguments) {
+    # Windows PowerShell turns native stderr into errors. Let cmd merge it.
+    $ErrorActionPreference = 'Continue'
+    $output = & $program @arguments 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE -ne 0) { throw "$program failed: $output" }
+    $output
+}
+function Listeners { @(Select-String -Path $log -Pattern '^Listening' -ErrorAction SilentlyContinue).Count }
+function Until([string]$what, [int]$seconds, [scriptblock]$done) {
+    $end = (Get-Date).AddSeconds($seconds)
+    while (-not (& $done)) {
+        if ((Get-Date) -gt $end) { throw $what }
+        Start-Sleep -Milliseconds 200
+    }
+}
+function JobProcesses {
+    @(Get-CimInstance Win32_Process | Where-Object {
+        (Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue).User -eq 'sglab-job'
+    })
+}
+$script:slots = 0
+# The supervisor provisions a fresh slot after each one. Wait for the next.
+function NextSlot {
+    $script:slots++
+    Until 'no fresh slot' 60 { (Listeners) -ge $script:slots }
+}
+function Client([string]$command) {
+    $info = New-Object Diagnostics.ProcessStartInfo "$bin\sg.exe"
+    $info.Arguments = "--config-dir `"$client`" -i `"$client\id`" $address -- $command"
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
+    $process = [Diagnostics.Process]::Start($info)
+    $process.StandardInput.Close()
+    $process
+}
+function Finish($process) {
+    $output = $process.StandardOutput.ReadToEndAsync()
+    $errors = $process.StandardError.ReadToEndAsync()
+    if (-not $process.WaitForExit(40000)) { $process.Kill(); throw 'client timed out' }
+    [pscustomobject]@{ Code = $process.ExitCode; Output = $output.Result.Trim(); Errors = $errors.Result }
+}
+
+$created = @()
+$task = $false
+$passed = $false
+try {
+    foreach ($name in $names) {
+        $bytes = New-Object byte[] 24
+        $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+        $random.GetBytes($bytes)
+        # Nobody needs this password. The supervisor logs on without one.
+        $password = ConvertTo-SecureString ([Convert]::ToBase64String($bytes) + 'aA1!') -AsPlainText -Force
+        New-LocalUser $name -Password $password -PasswordNeverExpires -Description 'ShellGuard test' | Out-Null
+        $created += $name
+    }
+    New-Item -ItemType Directory $bin, $data | Out-Null
+    Copy-Item "$Programs\sg.exe", "$Programs\sgd.exe" $bin
+    Run "$bin\sg.exe" '--config-dir', $client, 'init' | Out-Null
+    Run "$bin\sg.exe" '--config-dir', "$data\server", 'init' | Out-Null
+    Copy-Item "$client\public.key" "$data\server\peer.pub"
+    Copy-Item "$data\server\public.key" "$client\peer.pub"
+    # Windows PowerShell drops empty arguments. Pass the empty passphrase via cmd.
+    foreach ($key in "$client\ca", "$client\id") {
+        cmd /d /c "ssh-keygen -q -t ed25519 -N `"`" -f `"$key`""
+        if ($LASTEXITCODE -ne 0) { throw 'ssh-keygen failed' }
+    }
+    Run 'ssh-keygen' '-q', '-s', "$client\ca", '-I', 'lab', '-n', 'sglab-job', '-V', '-1m:+30m', "$client\id.pub" | Out-Null
+    Copy-Item "$client\ca.pub" "$data\server\user_ca.pub"
+    $subject = ((Run 'ssh-keygen' '-lf', "$client\id.pub") -split ' ')[1]
+
+    # Only the listener, SYSTEM and administrators may read the server's files.
+    $full = [Security.AccessControl.FileSystemRights]::FullControl
+    $read = [Security.AccessControl.FileSystemRights]::ReadAndExecute
+    foreach ($item in @(Get-Item "$data\server") + @(Get-ChildItem "$data\server")) {
+        $acl = if ($item.PSIsContainer) { New-Object Security.AccessControl.DirectorySecurity }
+               else { New-Object Security.AccessControl.FileSecurity }
+        $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier 'S-1-5-32-544'))
+        $acl.SetAccessRuleProtection($true, $false)
+        foreach ($rule in @('S-1-5-18', $full), @('S-1-5-32-544', $full), @((Get-LocalUser sglab-guard).SID.Value, $read)) {
+            $sid = New-Object Security.Principal.SecurityIdentifier $rule[0]
+            $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule $sid, $rule[1], 'Allow'))
+        }
+        Set-Acl -LiteralPath $item.FullName -AclObject $acl
+    }
+
+    $command = "`"$bin\sgd.exe`" supervise --listener sglab-guard --monitor sglab-timer --login sglab-job " +
+        "--subject $subject --max-seconds 120 --repeat -- --config-dir `"$data\server`" --listen $address"
+    $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/d /c `"$command 2>> `"$log`"`""
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask sglab -Action $action -Settings $settings -User 'S-1-5-18' -RunLevel Highest | Out-Null
+    $task = $true
+    Start-ScheduledTask sglab
+
+    NextSlot
+    $result = Finish (Client 'whoami')
+    if ($result.Code -ne 0 -or $result.Output -notmatch '\\sglab-job$') { throw "wrong account: $($result | Out-String)" }
+    'ok - a command runs under the login account'
+
+    NextSlot
+    $result = Finish (Client "cmd /d /c type $data\server\private.key")
+    if ($result.Code -eq 0 -or $result.Output) { throw 'the job read the listener key' }
+    'ok - the job cannot read the listener key'
+
+    NextSlot
+    $result = Finish (Client 'cmd /d /c "start /b ping -n 600 127.0.0.1 >nul & exit 3"')
+    if ($result.Code -ne 3) { throw "expected exit code 3: $($result | Out-String)" }
+    Until 'background processes outlived the slot' 15 { (JobProcesses).Count -eq 0 -or (Listeners) -gt $script:slots }
+    if (JobProcesses | Where-Object Name -eq 'PING.EXE') { throw 'background processes outlived the slot' }
+    'ok - background processes end with the slot'
+
+    foreach ($role in 'slot-monitor', 'privsep') {
+        NextSlot
+        $running = Client 'ping -n 600 127.0.0.1'
+        Until 'the job did not start' 20 { JobProcesses | Where-Object Name -eq 'PING.EXE' }
+        # Match the exact path. Leave every other process alone.
+        $target = @(Get-CimInstance Win32_Process | Where-Object {
+            $_.ExecutablePath -eq "$bin\sgd.exe" -and $_.CommandLine -match " $role " -and $_.CommandLine -notmatch ' supervise '
+        })
+        if ($target.Count -ne 1) { throw "cannot identify the $role process" }
+        Stop-Process -Id $target[0].ProcessId -Force
+        Until "the job survived the loss of its $role" 15 { -not (JobProcesses | Where-Object Name -eq 'PING.EXE') }
+        if (-not $running.HasExited) { $running.Kill() }
+        "ok - the job ends with its $role"
+    }
+
+    Stop-ScheduledTask sglab
+    Until 'a role survived the supervisor' 15 {
+        -not (Get-CimInstance Win32_Process | Where-Object ExecutablePath -eq "$bin\sgd.exe")
+    }
+    'ok - every role ends with the supervisor'
+    $passed = $true
+} finally {
+    if (-not $passed -and (Test-Path $log)) { Get-Content $log }
+    if ($task) {
+        Stop-ScheduledTask sglab -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask sglab -Confirm:$false
+    }
+    Get-CimInstance Win32_Process | Where-Object ExecutablePath -like "$bin\*" |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+    Start-Sleep 1
+    foreach ($name in $created) {
+        $sid = (Get-LocalUser $name).SID.Value
+        Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid | Remove-CimInstance -ErrorAction Continue
+        Remove-LocalUser $name
+    }
+    foreach ($dir in $bin, $data, $client) { if (Test-Path $dir) { Remove-Item -Recurse -Force $dir } }
+}
+'PASSED: Windows privilege separation'
