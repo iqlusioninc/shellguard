@@ -164,6 +164,35 @@ enum Role {
     Observe(JobRef),
 }
 
+impl Role {
+    /// List every operation. A new one must choose its role here before
+    /// it compiles, and can never become an owner request by default.
+    fn of(request: SessionRequest) -> Self {
+        match request {
+            SessionRequest::New(_)
+            | SessionRequest::Resume(_)
+            | SessionRequest::List
+            | SessionRequest::Exec(_)
+            | SessionRequest::Recover(..) => Self::Owner,
+            SessionRequest::Jobs(request) => match request {
+                Request::Status(job) => Self::Status(job),
+                Request::Observe(job, _) => Self::Observe(job),
+                Request::Window
+                | Request::Shell(..)
+                | Request::Reserve(..)
+                | Request::Lookup(_)
+                | Request::Inspect(_)
+                | Request::Stage(..)
+                | Request::Start(..)
+                | Request::Attach(_)
+                | Request::Recover(..)
+                | Request::Stop(_)
+                | Request::Discard(_) => Self::Owner,
+            },
+        }
+    }
+}
+
 /// The exact completing packet, retained across deferred verification.
 pub struct Decision<B> {
     exchange: Exchange<B>,
@@ -391,11 +420,7 @@ impl<B: Copy + Eq> Login<B> {
             Decision {
                 exchange,
                 packet: packet.to_vec(),
-                role: match c.offer.request {
-                    SessionRequest::Jobs(Request::Status(job)) => Role::Status(job),
-                    SessionRequest::Jobs(Request::Observe(job, _)) => Role::Observe(job),
-                    _ => Role::Owner,
-                },
+                role: Role::of(c.offer.request),
             },
         ));
         Some(Action::Verify(Proof {
