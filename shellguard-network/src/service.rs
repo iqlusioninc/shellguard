@@ -9,6 +9,7 @@ mod stack;
 mod tests;
 mod transfer;
 mod unix_forward;
+pub use unix_forward::ShellAgentSocket;
 
 use crate::udp::{send, transient};
 use anyhow::{Context, Result, ensure};

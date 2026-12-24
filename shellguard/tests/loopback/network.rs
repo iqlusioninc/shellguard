@@ -420,6 +420,7 @@ fn service_mode_rejects_login_policy() -> Result<()> {
     for (flag, expected) in [
         ("--jobs", "jobs"),
         ("--resume-allow=test", "ordinary listener"),
+        ("--shell-agent-socket=/private/agent", "ordinary listener"),
     ] {
         let result = Command::new(support::server())
             .env_clear()

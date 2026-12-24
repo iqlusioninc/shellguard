@@ -164,7 +164,15 @@ impl Table {
             .instances
             .allocate()
             .ok_or_else(|| anyhow::anyhow!("terminal identities exhausted"))?;
-        let terminal = Terminal::spawn(cols, rows, reaper, &grant.validity, programs)?;
+        let terminal = Terminal::spawn(
+            cols,
+            rows,
+            reaper,
+            &grant.validity,
+            programs,
+            #[cfg(feature = "network")]
+            None,
+        )?;
         self.entries.push(Shell::new(
             instance,
             Some(job),
@@ -306,6 +314,8 @@ impl Sessions {
                         &self.reaper,
                         &channel.validity,
                         &self.resume_programs,
+                        #[cfg(feature = "network")]
+                        self.shell_agent.as_ref(),
                     ) {
                         Ok(terminal) => terminal,
                         Err(error) => {

@@ -7,4 +7,4 @@ pub mod udp;
 #[path = "service.rs"]
 mod service;
 #[cfg(feature = "services")]
-pub use service::Service;
+pub use service::{Service, ShellAgentSocket};

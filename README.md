@@ -269,6 +269,7 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg jobs -i KEY HOST observe JOB` | [Follow stdout and stderr](#grant-output-observation) using a read-only observer key. |
 | `sg network --connect IP:PORT --user USER [-i KEY] ...` | Initiate one [network operation](docs/NETWORK.md) with an SSH user certificate. Requires the `network` feature. |
 | `sgd --user-ca CA --listen IP:PORT network --user USER ...` | Authorize one matching operation on a dedicated listener. Requires the `network` feature. |
+| `sgd --shell-agent-socket PATH` | Set `SSH_AUTH_SOCK` for new ordinary interactive shells. [Select a stable server path](docs/NETWORK.md#select-an-agent-socket-for-interactive-shells) before or after the independent agent forward starts. Requires the `network` feature. |
 | `sgd --jobs` | Opt in to the one-operation experiment. Place `--jobs` before `privsep` when using a managed slot. |
 | `sgd init` | Create server keys and print the public key. |
 | `sgd [--listen IP:PORT]` | Listen as the current account until the last job closes. The default is `127.0.0.1:51821`. |

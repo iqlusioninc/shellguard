@@ -186,6 +186,18 @@ the default WireGuard private key, and can affect sibling processes. The child
 environment allowlist reduces accidental inheritance. Session ownership rules
 control remote protocol operations. Unix credentials enforce host isolation.
 
+With [explicit local agent selection](NETWORK.md#select-an-agent-socket-for-interactive-shells),
+the ordinary listener puts one operator-selected socket path in new PTY
+environments. It keeps a descriptor for the private parent directory and
+rechecks the path at launch. This detects replacement before a new launch.
+A running shell resolves the name each time it connects. A same-UID process
+can replace the socket and impersonate the agent. Trust every process under
+that UID and keep unrelated workspaces in separate accounts. A PTY grant
+cannot start a network service. Its independent forwarding grant and lease
+govern the relay, even if the initiating shell detaches or exits. Shell
+access to a live socket follows Unix permissions, including after another
+login under that account. The privsep worker receives no agent setting.
+
 By default, Linux `sgd` sets and verifies [`no_new_privs`](PRIVSEP.md#privileges-of-retained-jobs)
 before handling any requests. The local `--no-new-privs=false` option
 leaves the bit unset in the job lineage. It cannot clear an inherited bit.

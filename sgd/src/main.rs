@@ -104,6 +104,11 @@ struct Cli {
     /// allow more IDs. Ordinary PTYs only. This never launches a program.
     #[arg(long, value_name = "ID", value_parser = resume_id)]
     resume_allow: Vec<String>,
+    /// Set SSH_AUTH_SOCK for new ordinary interactive shells. Use an absolute
+    /// path in a private directory shared with a separate network --agent listener.
+    #[cfg(feature = "network")]
+    #[arg(long, value_name = "PATH", conflicts_with = "jobs")]
+    shell_agent_socket: Option<PathBuf>,
     /// UDP endpoint on this host. Bind the internal address for subnet routing.
     #[arg(long, default_value = "127.0.0.1:51821")]
     listen: SocketAddr,
@@ -134,10 +139,15 @@ fn resume_id(id: &str) -> Result<String, &'static str> {
 }
 
 impl Cli {
-    fn validate_resume_allow(&self) -> Result<()> {
+    fn validate_pty_options(&self) -> Result<()> {
         ensure!(
             self.resume_allow.is_empty() || self.command.is_none(),
             "--resume-allow requires an ordinary listener"
+        );
+        #[cfg(feature = "network")]
+        ensure!(
+            self.shell_agent_socket.is_none() || (self.command.is_none() && !self.jobs),
+            "--shell-agent-socket requires an ordinary listener"
         );
         Ok(())
     }
@@ -341,7 +351,7 @@ impl Cli {
 /// bind a UDP socket and admit remote operations.
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    cli.validate_resume_allow()?;
+    cli.validate_pty_options()?;
     let policy = cli.job_policy()?;
 
     // Apply the local execution policy even when a helper was invoked
@@ -432,7 +442,16 @@ fn main() -> Result<()> {
             let slot = slot::Slot::connect(&login, tty_gid, cli.no_new_privs, &monitor)?;
             (login, server::Sessions::split(subject, slot))
         }
-        None => (account()?, server::Sessions::ordinary(cli.resume_allow)),
+        None => (
+            account()?,
+            server::Sessions::ordinary(
+                cli.resume_allow,
+                #[cfg(feature = "network")]
+                cli.shell_agent_socket
+                    .map(shellguard_network::ShellAgentSocket::select)
+                    .transpose()?,
+            ),
+        ),
         _ => anyhow::bail!("invalid listener mode"),
     };
 
@@ -496,6 +515,22 @@ fn main() -> Result<()> {
 }
 
 #[test]
+fn shell_agent_socket_requires_network_and_an_ordinary_listener() {
+    let args = ["sgd", "--shell-agent-socket", "/private/agent.sock"];
+    #[cfg(not(feature = "network"))]
+    assert!(Cli::try_parse_from(args).is_err());
+    #[cfg(feature = "network")]
+    {
+        let plain = Cli::try_parse_from(["sgd"]).unwrap();
+        assert!(plain.shell_agent_socket.is_none());
+        let cli = Cli::try_parse_from(args).unwrap();
+        assert!(cli.validate_pty_options().is_ok());
+        assert_eq!(cli.shell_agent_socket, Some(args[2].into()));
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--jobs"])).is_err());
+    }
+}
+
+#[test]
 fn handshake_selection() {
     use shellguard_protocol::HandshakeProtocol;
 
@@ -516,7 +551,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resume_hints_require_explicit_local_ids_and_an_ordinary_listener() {
+    fn pty_options_require_an_ordinary_listener_and_explicit_resume_ids() {
         assert!(
             Cli::try_parse_from(["sgd"])
                 .unwrap()
@@ -526,7 +561,7 @@ mod tests {
         let args = ["sgd", "--resume-allow", "demo", "--resume-allow", "second"];
         let cli = Cli::try_parse_from(args).unwrap();
         assert_eq!(cli.resume_allow, ["demo", "second"]);
-        assert!(cli.validate_resume_allow().is_ok());
+        assert!(cli.validate_pty_options().is_ok());
         for id in [
             "",
             "/tmp/untrusted/demo",
@@ -559,7 +594,14 @@ mod tests {
         ];
         for command in commands {
             let cli = Cli::try_parse_from(args.into_iter().chain(command.iter().copied())).unwrap();
-            assert!(cli.validate_resume_allow().is_err());
+            assert!(cli.validate_pty_options().is_err());
+            #[cfg(feature = "network")]
+            {
+                let args = ["sgd", "--shell-agent-socket", "/private/agent.sock"];
+                let cli =
+                    Cli::try_parse_from(args.into_iter().chain(command.iter().copied())).unwrap();
+                assert!(cli.validate_pty_options().is_err());
+            }
         }
     }
 
