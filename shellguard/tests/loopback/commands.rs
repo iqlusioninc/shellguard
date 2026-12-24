@@ -20,7 +20,9 @@ impl Pair {
     }
 
     fn with_identity(identity: &Identity) -> Result<Self> {
-        let root = tempfile::tempdir()?;
+        let root = tempfile::Builder::new()
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let client = root.path().join("client");
         let server = root.path().join("server");
         for dir in [&client, &server] {
@@ -30,6 +32,10 @@ impl Pair {
         fs::copy(client.join("public.key"), server.join("peer.pub"))?;
         fs::copy(server.join("public.key"), client.join("peer.pub"))?;
         let key = issue_certificate(&client, &server, &shellguard_protocol::account()?, identity)?;
+        fs::set_permissions(
+            server.join("user_ca.pub"),
+            fs::Permissions::from_mode(0o644),
+        )?;
         Ok(Self {
             _root: root,
             key,
@@ -52,6 +58,7 @@ impl Pair {
             .env_clear()
             .env("HOME", &self.server)
             .env("PRIVATE", "hidden")
+            .env("SSH_AUTH_SOCK", "/listener/only")
             .env("SHELL", "/bin/sh")
             .current_dir(&self.server)
             .stderr(Stdio::piped())
@@ -84,6 +91,82 @@ impl Pair {
         let (_guard, addr) = self.start()?;
         Ok(self.client(&addr).args(args).output()?)
     }
+}
+
+#[cfg(feature = "network")]
+#[test]
+fn shell_agent_socket_reaches_new_and_resumed_ptys_but_never_pipe_commands() -> Result<()> {
+    use std::os::unix::{fs::symlink, net::UnixListener};
+
+    if Uid::effective().is_root() {
+        return Ok(());
+    }
+    let pair = Pair::new()?;
+    let socket = pair.server.canonicalize()?.join("git.sock");
+    let mut daemon = Command::new(support::server());
+    daemon.arg("--shell-agent-socket").arg(&socket);
+    let (_listener, addr) = pair.start_with(daemon)?;
+    let shell = |options: &[&str], line: &str, marker: &str, end: &str| -> Result<()> {
+        let args = [&["-i", pair.key][..], options].concat();
+        let status =
+            interactive::connect(&pair.client, &addr, &args, &[("$", line), (marker, end)])?;
+        ensure!(status.success(), "shell failed");
+        Ok(())
+    };
+    // Establish the environment before the network service creates a socket.
+    shell(
+        &["-S", "first"],
+        "tag=one; test \"$SSH_AUTH_SOCK\" = \"$HOME/git.sock\" && echo ready-$tag\r",
+        "ready-one",
+        "\x1d",
+    )?;
+    assert!(!socket.exists());
+    let output = pair.client(&addr).args(["--", "env"]).output()?;
+    assert!(output.status.success());
+    assert!(!String::from_utf8(output.stdout)?.contains("SSH_AUTH_SOCK="));
+
+    // A bad leaf must fail a fresh launch without reserving its name.
+    symlink("another.sock", &socket)?;
+    let denied = interactive::connect(
+        &pair.client,
+        &addr,
+        &["-i", pair.key, "-S", "second"],
+        &[("session unavailable", "")],
+    )?;
+    assert!(!denied.success());
+    fs::remove_file(&socket)?;
+    let _agent = UnixListener::bind(&socket)?;
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600))?;
+    shell(
+        &["-S", "second"],
+        "tag=two; test -S \"$SSH_AUTH_SOCK\" && echo new-$tag\r",
+        "new-two",
+        "exit\r",
+    )?;
+    shell(
+        &["-r", "-S", "first"],
+        "test -S \"$SSH_AUTH_SOCK\" && echo resumed-$tag\r",
+        "resumed-one",
+        "exit\r",
+    )?;
+
+    // A second listener under the same UID has no opt-in. The daemon's
+    // inherited SSH_AUTH_SOCK must also stay out of this shell.
+    let (_other, other_addr) = pair.start()?;
+    let status = interactive::connect(
+        &pair.client,
+        &other_addr,
+        &["-i", pair.key],
+        &[
+            (
+                "$",
+                "tag=unset; test -z \"$SSH_AUTH_SOCK\" && echo local-$tag\r",
+            ),
+            ("local-unset", "exit\r"),
+        ],
+    )?;
+    ensure!(status.success(), "unconfigured shell failed");
+    Ok(())
 }
 
 #[cfg(feature = "ml-kem")]

@@ -156,10 +156,13 @@ impl Terminal {
         reaper: &Reaper,
         grant: &Validity,
         programs: &ResumePrograms,
+        #[cfg(feature = "network")] agent: Option<&shellguard_network::ShellAgentSocket>,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if reaper.split() {
             ensure!(programs.is_empty(), "resume hints unavailable in privsep");
+            #[cfg(feature = "network")]
+            ensure!(agent.is_none(), "agent socket unavailable in privsep");
             let (cols, rows) = dimensions(cols, rows)?;
             let emulator = Emulator::new(rows, cols)?;
             let slot = reaper.take_slot()?;
@@ -175,6 +178,10 @@ impl Terminal {
         let mut cmd = Worker::command()?;
         configure(&mut cmd)?;
         cmd.arg("--interactive").env("TERM", "xterm-256color");
+        #[cfg(feature = "network")]
+        if let Some(agent) = agent {
+            cmd.env("SSH_AUTH_SOCK", agent.path()?);
+        }
         Self::start(cols, rows, cmd, reaper, grant, programs)
     }
 

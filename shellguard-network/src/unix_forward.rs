@@ -39,6 +39,54 @@ pub(super) enum UnixEndpoint {
     },
 }
 
+/// A host-selected rendezvous for ordinary interactive shells. The network
+/// listener can come and go while the shell keeps the same environment.
+/// Retain the directory to detect replacement even if its name is reused.
+pub struct ShellAgentSocket {
+    path: PathBuf,
+    parent: cap_std::fs::Dir,
+}
+
+impl ShellAgentSocket {
+    /// Select a local path without creating or connecting to the socket.
+    pub fn select(path: PathBuf) -> Result<Self> {
+        ensure!(path.is_absolute(), "expected an absolute agent socket path");
+        SocketAddrUnix::new(&path).context("invalid agent socket path")?;
+        let parent = Self::checked_parent(&path)?;
+        Ok(Self { path, parent })
+    }
+
+    /// Recheck the full path immediately before setting a new PTY's environment.
+    pub fn path(&self) -> Result<&Path> {
+        let current = Self::checked_parent(&self.path)?.dir_metadata()?;
+        let pinned = self.parent.dir_metadata()?;
+        ensure!(
+            (current.dev(), current.ino()) == (pinned.dev(), pinned.ino()),
+            "agent socket directory was replaced"
+        );
+        Ok(&self.path)
+    }
+
+    fn checked_parent(path: &Path) -> Result<cap_std::fs::Dir> {
+        let (dir, leaf) = transfer::select::open_parent(path)?;
+        let meta = dir.dir_metadata()?;
+        let uid = Uid::effective().as_raw();
+        ensure!(
+            meta.uid() == uid && meta.mode() & 0o777 == 0o700,
+            "expected a private agent directory owned by the current user (0700)"
+        );
+        match dir.symlink_metadata(leaf) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+            Ok(m) => ensure!(
+                m.uid() == uid && m.mode() & 0o170777 == 0o140600,
+                "expected a private agent socket owned by the current user (0600)"
+            ),
+        }
+        Ok(dir)
+    }
+}
+
 struct SocketGuard(PathBuf);
 
 impl Drop for SocketGuard {
@@ -409,11 +457,55 @@ pub(super) async fn serve(
 mod tests {
     use super::*;
     use std::os::unix::fs::DirBuilderExt;
-    use tempfile::tempdir;
+    fn private_root() -> io::Result<tempfile::TempDir> {
+        tempfile::Builder::new()
+            .permissions(Permissions::from_mode(0o700))
+            .tempdir()
+    }
+
+    #[test]
+    fn shell_agent_socket_allows_late_bind_but_pins_a_private_directory() -> Result<()> {
+        use std::os::unix::{fs::symlink, net::UnixListener};
+
+        let root = private_root()?;
+        let base = root.path().canonicalize()?;
+        let dir = base.join("private");
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let path = dir.join("agent");
+        let selected = ShellAgentSocket::select(path.clone())?;
+        assert_eq!(selected.path()?, path);
+        assert!(!path.exists());
+        assert!(ShellAgentSocket::select("agent".into()).is_err());
+        assert!(ShellAgentSocket::select(dir.join("../private/agent")).is_err());
+        assert!(ShellAgentSocket::select(dir.join("x".repeat(150))).is_err());
+        symlink(&dir, base.join("alias"))?;
+        assert!(ShellAgentSocket::select(base.join("alias/agent")).is_err());
+        symlink(dir.join("missing"), &path)?;
+        assert!(selected.path().is_err());
+        fs::remove_file(&path)?;
+        fs::write(&path, b"")?;
+        assert!(selected.path().is_err());
+        fs::remove_file(&path)?;
+
+        let _listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+        assert_eq!(selected.path()?, path);
+        fs::set_permissions(&path, Permissions::from_mode(0o660))?;
+        assert!(selected.path().is_err());
+        fs::remove_file(&path)?;
+        fs::set_permissions(&dir, Permissions::from_mode(0o755))?;
+        assert!(selected.path().is_err());
+        fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+        assert_eq!(selected.path()?, path);
+        fs::rename(&dir, base.join("old"))?;
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        assert!(selected.path().is_err());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn bind_and_dial_enforce_directory_mode_socket_type_and_cleanup() -> Result<()> {
-        let root = tempdir()?;
+        let root = private_root()?;
         let base = root.path().canonicalize()?;
         let open_dir = base.join("open");
         let priv_dir = base.join("priv");

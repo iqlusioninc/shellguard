@@ -156,6 +156,8 @@ pub(crate) struct Sessions {
     closed: Option<CloseReceipt>,
     reaper: Reaper,
     resume_programs: ResumePrograms,
+    #[cfg(feature = "network")]
+    shell_agent: Option<shellguard_network::ShellAgentSocket>,
     // Pre-enrollment applies before the first job, including a signed List.
     subject: Option<Owner>,
 }
@@ -189,9 +191,14 @@ struct DetachReceipt {
 }
 
 impl Sessions {
-    pub(crate) fn ordinary(programs: Vec<String>) -> Self {
+    pub(crate) fn ordinary(
+        programs: Vec<String>,
+        #[cfg(feature = "network")] shell_agent: Option<shellguard_network::ShellAgentSocket>,
+    ) -> Self {
         Self {
             resume_programs: Arc::new(programs.into_iter().collect()),
+            #[cfg(feature = "network")]
+            shell_agent,
             ..Self::default()
         }
     }

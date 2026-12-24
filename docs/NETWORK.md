@@ -50,6 +50,56 @@ For an hour-long test spanning rekeys, issue a certificate that covers
 the full test and pass `--lease-seconds 3600` on both sides. The first
 expiry ends that side. A silent peer may take longer to notice.
 
+### Select an agent socket for interactive shells
+
+An ordinary `sgd` can set `SSH_AUTH_SOCK` when it starts a shell. The
+socket can appear later. For example, prepare a private directory and
+start the login listener on the server with a `network` build.
+
+```sh
+mkdir -m 700 "$HOME/.sg-agent"
+sgd --shell-agent-socket "$HOME/.sg-agent/git.sock"
+```
+
+In a second terminal on the server, use a separate configuration, device
+pair and UDP port for the agent service. In this loopback example the
+service account is `alice`.
+
+```sh
+sgd --config-dir "$HOME/.config/sg-agent-server" \
+    --user-ca "$HOME/.config/sg-agent-server/ca.pub" --listen 127.0.0.1:51822 \
+    network --user alice --name git --agent "$HOME/.sg-agent/git.sock"
+```
+
+On the client, use the corresponding configuration and a certificate
+with `permit-agent-forwarding`. Keep the client running while using the agent.
+
+```sh
+sg --config-dir "$HOME/.config/sg-agent-client" network \
+    --connect 127.0.0.1:51822 --user alice --name git --agent "$SSH_AUTH_SOCK"
+```
+
+Once both ends authorize the forward, `ssh-add -l` in an interactive
+shell can query the agent. Shells started by the opted-in listener before
+activation, including detached shells, already have the path. Resume keeps
+the shell's current environment. No command gets typed into a running PTY.
+For shells launched without this option, select the socket explicitly.
+
+The path must be absolute, with no symlinks or parent traversal. Its
+existing directory must be owned by the login UID with mode `0700`. The
+leaf may be absent or an owned `0600` socket. Use a dedicated path. Each
+new shell checks that the original directory is still in place. Only the
+network service binds the socket and controls its lease. After a forward
+ends the path remains in the shell environment, and a subsequent forward
+on that path becomes available to those shells again.
+
+**Every process with access to the socket can request signatures.** This
+includes other programs sharing the UID, even if their own environments
+omit `SSH_AUTH_SOCK`. Use an isolated account and a dedicated agent with
+only the intended keys. The login daemon ignores its own inherited
+`SSH_AUTH_SOCK`. Pipe commands never receive this setting, and the option
+is incompatible with `--jobs`, `privsep` and all subcommands.
+
 ### Service-only certificates
 
 For an upload-only credential, issue a certificate with the single
