@@ -351,6 +351,7 @@ fn stale_records_cannot_confirm_or_change_the_current_attachment() -> Result<()>
             Msg::Input(scope, 1, b"x"),
             Msg::Pull(scope, Default::default()),
             Msg::SignalsAck(scope, 1),
+            Msg::ScrollPull(scope, 0, 0),
             Msg::Detach(scope),
             Msg::Close(scope),
         ] {
@@ -364,11 +365,71 @@ fn stale_records_cannot_confirm_or_change_the_current_attachment() -> Result<()>
             assert_eq!(sessions.active().unwrap().binding, original);
         }
     }
+    assert!(
+        sessions.terminals.entries[1]
+            .terminal
+            .scrollback(1)
+            .is_none()
+    );
+    sessions.receive(&mut link, original, Msg::ScrollPull(INITIAL, 0, 0))?;
+    assert!(
+        sessions.terminals.entries[1]
+            .terminal
+            .scrollback(1)
+            .is_some()
+    );
     sessions.receive(&mut link, original, Msg::Pull(INITIAL, Default::default()))?;
     assert!(sessions.unconfirmed().is_none());
     sessions.receive(&mut link, original, Msg::Detach(INITIAL))?;
     assert!(sessions.active().is_none());
     assert_eq!(sessions.detached.as_ref().unwrap().binding, original);
+    sessions.receive(&mut link, original, Msg::ScrollPull(INITIAL, 0, 0))?;
+    assert!(
+        sessions.terminals.entries[1]
+            .terminal
+            .scrollback(1)
+            .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn scrollback_survives_handover_and_only_the_current_reader_can_finish_exit() -> Result<()> {
+    let mut sessions = test_sessions()?;
+    let mut link = test_link()?;
+    let (original, target) = (ReplyPath::fixture(3), ReplyPath::fixture(4));
+    sessions.receive(&mut link, original, Msg::ScrollPull(INITIAL, 0, 0))?;
+    let terminal = &mut sessions.terminals.entries[1].terminal;
+    terminal.scrollback(0).unwrap().push("hello");
+    assert_eq!(terminal.scroll_end(), 6);
+    assert!(sessions.try_move(INITIAL.id, original, 0, target));
+    let moved = Scope {
+        epoch: 1,
+        ..INITIAL
+    };
+    let shell = &mut sessions.terminals.entries[1];
+    assert_eq!(shell.terminal.scroll_end(), 6);
+    assert!(!shell.session.poll_exit(shell.started.elapsed(), true));
+    sessions.receive(&mut link, target, Msg::Pull(moved, Default::default()))?;
+    let screen = shellguard_protocol::Request {
+        seen: 1,
+        ..Default::default()
+    };
+    for (path, scope, offset) in [
+        (original, INITIAL, 6),
+        (target, INITIAL, 6),
+        (original, moved, 6),
+        (target, moved, 7),
+        (target, moved, 0),
+    ] {
+        sessions.receive(&mut link, path, Msg::ScrollPull(scope, 0, offset))?;
+        sessions.receive(&mut link, target, Msg::Pull(moved, screen))?;
+        assert!(sessions.active().is_some());
+    }
+    sessions.receive(&mut link, target, Msg::ScrollPull(moved, 0, 6))?;
+    sessions.receive(&mut link, target, Msg::Pull(moved, screen))?;
+    assert!(sessions.active().is_none());
+    assert_eq!(sessions.terminals.entries.len(), 1);
     Ok(())
 }
 

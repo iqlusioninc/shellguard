@@ -56,6 +56,7 @@ struct Driver {
     channel: Attachment,
     screens: Screens,
     acked_signals: u64,
+    acked_scroll: u64,
     next_signals: Instant,
 }
 
@@ -254,6 +255,7 @@ impl Shell {
             channel,
             screens: Screens::default(),
             acked_signals: 0,
+            acked_scroll: 0,
             next_signals: Instant::now(),
         });
         Ok(())
@@ -262,6 +264,7 @@ impl Shell {
     fn retire(&mut self) -> Option<Attachment> {
         let driver = self.driver.take()?;
         self.instance.retire();
+        self.terminal.forget_scrollback();
         // The PTY may already have acted on a prefix. In jobs mode the
         // owner may still inspect and stop it, but cannot attach again.
         self.input_blocked |= self.job.is_some() && self.session.partial_input();
@@ -532,7 +535,9 @@ impl Sessions {
                     }
                 };
                 if current && live() {
-                    if shell.session.ended() {
+                    // Share the existing final screen deadline. A slow
+                    // subscriber cannot extend the lifetime of this job.
+                    if shell.session.ended() && shell.terminal.scroll_end() == driver.acked_scroll {
                         return self.finish_terminal(index, link);
                     }
                     channel.binding.send(link, Msg::Current(channel.scope))?;
@@ -548,6 +553,24 @@ impl Sessions {
                         .binding
                         .send(link, Msg::Signals(channel.scope, sigs.clone()))?;
                     driver.next_signals = now + Duration::from_millis(180);
+                }
+            }
+            Msg::ScrollPull(_, generation, requested) => {
+                if driver.live(&shell.instance)
+                    && let Some(history) = shell.terminal.scrollback(requested)
+                {
+                    if requested == history.end() {
+                        driver.acked_scroll = requested;
+                    }
+                    history.reply(requested, |chunk| {
+                        if driver.live(&shell.instance) {
+                            let channel = &driver.channel;
+                            channel
+                                .binding
+                                .send(link, Msg::Scroll(channel.scope, generation, chunk))?;
+                        }
+                        Ok::<_, anyhow::Error>(())
+                    })?;
                 }
             }
             Msg::SignalsAck(_, rev) => {

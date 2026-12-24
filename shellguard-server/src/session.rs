@@ -44,6 +44,8 @@
 //! executed a command, or saved anything to disk.
 
 pub mod authority;
+mod scrollback;
+pub use scrollback::Scrollback;
 
 use alloc::vec::Vec;
 use anyhow::{Result, ensure};

@@ -155,10 +155,12 @@ In the message tables, C denotes the client and S the server.
 | 24 | Both | `Pipe(scope: Scope, message: PipeMessage)` |
 | 28 | S | `Signals(scope: Scope, signals: TerminalSignals)` |
 | 29 | C | `SignalsAck(scope: Scope, rev: u64)` |
+| 30 | C | `ScrollPull(scope: Scope, generation: u64, offset: u64)` |
+| 31 | S | `Scroll(scope: Scope, generation: u64, base: u64, offset: u64, more: bool, text: Bytes)` |
 
 Tags 25, 26, and 27 use the [experimental jobs envelope](#experimental-job-operations).
 [Terminal signals](#terminal-signals) use tags 28 and 29 with the ordinary
-V0.1 marker.
+V0.1 marker. [Scrollback](#primary-screen-scrollback) uses tags 30 and 31 with that same marker.
 
 The server echoes a `Ping` identifier in `Pong`. This exchange grants no
 access to jobs or inventory. Generate each new `Id`, challenge nonce, and
@@ -373,7 +375,7 @@ Unknown and mismatched scopes receive the same `Unavailable(scope)` reply,
 subject to the bounded detach and close receipts below.
 
 The only scoped client request for a command is `Pipe`. Shells accept
-`Input`, `Resize`, `Pull`, `SignalsAck`, `Detach`, and `Close`. A request for
+`Input`, `Resize`, `Pull`, `ScrollPull`, `SignalsAck`, `Detach`, and `Close`. A request for
 the wrong kind of job MUST NOT confirm the attachment or refresh its
 contact timer.
 
@@ -520,6 +522,51 @@ copying. The prefix and suffix together MUST fit the base, and the complete
 image MUST fit 2,097,152 bytes. A chunk can split a UTF-8 character or
 terminal operation. Render only a complete, validated image. After 800 ms
 without progress, `sg` abandons that ID and pulls again with `seen` intact.
+
+### Primary-screen scrollback
+
+After login an authorized PTY viewer can send `ScrollPull` with offset
+zero to begin receiving rows that leave the top of the primary screen.
+No capture starts until this request. Normal pulls, input and signals do
+not subscribe. The daemon uses the emulator's row callback, including on
+resize. It excludes the alternate screen. This stream cannot reconstruct
+rows overwritten in place, rows already gone before subscription, raw PTY
+bytes or output for a detached shell.
+
+The stream is plain UTF-8. Each physical row ends with one LF, including
+blank and wrapped rows. Keep duplicates. Strip formatting and exclude
+all other control characters. The maximum row length including LF is
+8,192 bytes. The reference server substitutes the line `[row omitted]`
+for invalid or oversized rows. It retains the newest complete rows within
+both 4,096 rows and 262,144 bytes in memory. Evict whole rows first.
+The absolute byte offset starts at zero and MUST NOT wrap.
+
+- `generation` starts at zero. To require a fresh response before a
+  user-directed export, increment it and pull from the same offset.
+  The server echoes it without changing attachment state. The client
+  accepts only its current generation. This field grants no authority.
+- Reply with up to eight contiguous chunks of up to 960 bytes each,
+  starting at the greater of the requested offset and the oldest
+  retained offset (`base`). Ignore requests beyond the end or inside
+  a Unicode scalar. Each chunk must itself be valid UTF-8. Set `more`
+  if bytes follow the chunk. An empty response is valid only at the
+  end. A nonempty last chunk MUST end with LF.
+- Check the live attachment, scope, binding and actual outgoing channel
+  as for `Frame`, separately for every chunk. Check the receiving and
+  sending bindings, scope and generation before accepting any text.
+  Require exactly the next offset, or `base` if later. On that gap,
+  discard any partial row and report truncation before delivering more
+  text. Reject controls, oversized rows, overflow and inconsistent
+  offsets. Deliver only complete rows, never as live screen operations.
+- Pull at the first missing byte. Ignore duplicates and out-of-order
+  chunks. The reference client retries after 180 ms, pulls after 10 ms
+  while catching up and after 75 ms at the end. A pull at the current
+  end acknowledges all available bytes. Scroll replies cannot acknowledge
+  input, release a screen base or keep a silent screen connection alive.
+- A verified handover preserves offsets, retained rows and partial rows.
+  Retire the server buffer with the attachment, including upon expiry,
+  detach and replacement. A fresh resume has no access to that buffer.
+  Clients may retain already delivered text under local policy.
 
 ### Terminal signals
 
@@ -677,8 +724,10 @@ valid. A lost receipt leaves the outcome uncertain. Check with `List`.
 
 `Close` requests shell removal. The server can also close the shell on
 exit or failure. On normal exit, `sgd` allows an attached viewer up to
-five seconds to acknowledge the final image. A pull confirming that
-image receives `Closed` in place of `Current`.
+five seconds to acknowledge the final image and any subscribed
+scrollback. A screen pull confirming that image receives `Closed` in
+place of `Current` once both are acknowledged. A slow reader does not
+extend this deadline. Close or timeout can overtake outstanding rows.
 
 `Closed` carries the final accepted sequence so the client can resolve
 a lost input ACK. If the sequence falls short, report unconfirmed input.
@@ -890,6 +939,17 @@ are, in order, the claim without an alternate and the claim including `B`.
 f63e743cfa171ea3985f1060f9315e0978e3526020fc34be8601c3e0afbbc733
 701581c06f8bd90aed116dcca0692da21fb8451f2e29427b4e910c91628f3f85
 ```
+
+### Scrollback vectors
+
+For an attachment ID of sixteen `04` bytes, epoch zero and generation
+three, let `A` denote the 16-byte ID. The [wire tests](../shellguard-protocol/src/protocol.rs)
+check both vectors including the fixed ShellGuard Protocol V0.1 header.
+
+| Operation | Bytes |
+| --- | --- |
+| Pull at byte offset 128 | `53 47 05 1e A 00 03 80 01` |
+| Base 2, offset 128, final row x followed by LF | `53 47 05 1f A 00 03 02 80 01 00 02 78 0a` |
 
 ### Terminal signal vectors
 

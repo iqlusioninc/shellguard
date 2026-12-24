@@ -171,6 +171,29 @@ pub enum Msg<'a> {
     Signals(Scope, crate::signals::TerminalSignals),
     /// Acknowledge the most recent terminal signal revision.
     SignalsAck(Scope, u64),
+    /// Subscribe to scrolled rows for this attachment and pull from a byte offset.
+    /// Fields after the scope are a client sync generation and byte offset.
+    ScrollPull(Scope, u64, u64),
+    /// A contiguous part of the attachment's primary-screen scrollback.
+    /// Echo the pull generation before the chunk.
+    Scroll(Scope, u64, #[serde(borrow)] ScrollChunk<'a>),
+}
+
+/// Maximum encoded row including the terminating newline.
+pub const MAX_SCROLL_ROW: usize = 8192;
+
+/// Plain UTF-8 with one newline per physical row. Offsets count bytes from
+/// subscription, independently of screen images and input acknowledgments.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct ScrollChunk<'a> {
+    /// Start of the oldest complete row still available.
+    pub base: u64,
+    /// First byte in this packet. Never precedes the base.
+    pub offset: u64,
+    /// More bytes were available at the server when it sent this chunk.
+    pub more: bool,
+    /// At most 960 bytes. A row may span packets, a Unicode scalar may not.
+    pub text: &'a str,
 }
 
 /// A viewer's progress on a screen transfer. Start with [`Request::default`]
@@ -526,4 +549,55 @@ mod tests {
             assert!(parse(&wire[..len]).is_none());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn scrollback_wire_vectors() {
+    let scope = Scope {
+        id: [4; 16],
+        epoch: 0,
+    };
+    let mut wire = [0; MAX_PAYLOAD];
+    let pull = Msg::ScrollPull(scope, 3, 128).encode(&mut wire).unwrap();
+    assert_eq!(
+        pull,
+        [b"SG\x05\x1e".as_slice(), &[4; 16], &[0, 3, 0x80, 1]].concat()
+    );
+    assert!(matches!(parse(pull), Some(Msg::ScrollPull(s,3,128)) if s == scope));
+    let part = ScrollChunk {
+        base: 2,
+        offset: 128,
+        more: false,
+        text: "x\n",
+    };
+    let reply = Msg::Scroll(scope, 3, part).encode(&mut wire).unwrap();
+    assert_eq!(
+        reply,
+        [
+            b"SG\x05\x1f".as_slice(),
+            &[4; 16],
+            &[0, 3, 2, 0x80, 1, 0, 2, 120, 10]
+        ]
+        .concat()
+    );
+    assert!(
+        matches!(parse(reply), Some(Msg::Scroll(s, 3, chunk)) if s == scope && chunk.text == "x\n" && chunk.offset == 128 && chunk.base == 2 && !chunk.more)
+    );
+    let max = ScrollChunk {
+        base: u64::MAX,
+        offset: u64::MAX,
+        more: true,
+        text: &"a".repeat(MAX_INPUT),
+    };
+    Msg::Scroll(
+        Scope {
+            epoch: u64::MAX,
+            ..scope
+        },
+        u64::MAX,
+        max,
+    )
+    .encode(&mut wire)
+    .unwrap();
 }

@@ -677,6 +677,15 @@ remain outside this guarantee.
   registry builds use `iq-vt100` with [the upstream wrapping fix](https://github.com/doy/vt100-rust/pull/56)
   for width changes at the bottom row. Process aborts, hangs, and memory
   exhaustion require stronger isolation.
+- Only a live PTY grant may start [scrollback](PROTOCOL.md#primary-screen-scrollback)
+  or receive its rows. A subscriber can read primary-screen text that
+  disappears between repaints, including output that the application
+  later clears. Treat it as sensitive terminal content. Limit the
+  daemon buffer to 4,096 rows and 256 KiB, preserve it on verified
+  handover and wipe it on attachment retirement. Retries and final
+  delivery use the same grant checks as live frames. A detached job
+  cannot pass the previous viewer's buffer to the next login. The
+  listener cannot recall copies already delivered to a local client.
 - The client reconstructs each frame in memory, validates UTF-8 and the
   restricted repaint grammar, and emits locally encoded terminal operations.
   Unknown controls, including clipboard commands, reject the whole frame.

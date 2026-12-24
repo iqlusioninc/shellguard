@@ -51,10 +51,12 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
+mod scrollback;
 use crate::RETRY;
 use alloc::{boxed::Box, vec::Vec};
 use anyhow::{Context, Result, bail, ensure};
 use core::time::Duration;
+use scrollback::Reader;
 use shellguard_protocol::{
     Delivery, Hash, Id, MAX_INPUT, Msg, Scope, display::Viewer, handover::Point,
     signals::TerminalSignals, valid_size,
@@ -120,6 +122,7 @@ pub struct Terminal {
     id: Id,
     approved: Point,
     viewer: Viewer,
+    scrollback: Option<Reader>,
     seq: u64,
     pending: Option<Record>,
     signal_rev: u64,
@@ -136,6 +139,7 @@ impl Terminal {
             id: session,
             approved: Point { binding, epoch: 0 },
             viewer: Viewer::default(),
+            scrollback: None,
             seq: 1,
             pending: None,
             signal_rev: 0,
@@ -162,6 +166,49 @@ impl Terminal {
         local: Option<Hash>,
         message: Msg<'_>,
     ) -> Result<Event<'_>> {
+        self.accept_with_scrollback(now, received, local, message, |_, _| {})
+    }
+
+    /// Subscribe to plain primary-screen rows from the first authorized pull.
+    /// This is disabled by default. Use [Self::accept_with_scrollback] to
+    /// receive complete rows, independently of live screen events.
+    pub fn enable_scrollback(&mut self) {
+        self.scrollback.get_or_insert_with(Reader::default);
+    }
+
+    /// Request a fresh scrollback high-water mark before an explicit export.
+    /// Poll [Self::scrollback_current] while continuing normal I/O. A host
+    /// must bound its wait and must not detach to recover a missing reply.
+    pub fn sync_scrollback(&mut self) -> Result<()> {
+        let reader = self.scrollback.as_mut().context("scrollback disabled")?;
+        reader.generation = reader
+            .generation
+            .checked_add(1)
+            .context("scrollback sync exhausted")?;
+        reader.current = false;
+        reader.next = Duration::ZERO;
+        Ok(())
+    }
+
+    /// The latest accepted chunk in this sync generation reached the end
+    /// of the rows available at the server when it answered that pull.
+    pub fn scrollback_current(&self) -> bool {
+        self.scrollback
+            .as_ref()
+            .is_some_and(|reader| reader.current)
+    }
+
+    /// Like [Self::accept], also delivering newline-terminated rows. The
+    /// first callback argument flags a gap *before* the text. Never interpret
+    /// the text as terminal input, a live prompt or evidence of execution.
+    pub fn accept_with_scrollback(
+        &mut self,
+        now: Duration,
+        received: Hash,
+        local: Option<Hash>,
+        message: Msg<'_>,
+        rows: impl FnOnce(bool, &str),
+    ) -> Result<Event<'_>> {
         // During a rekey, a late ACK can still authenticate on the old
         // channel. Require that channel to be current for sending too,
         // then compare the attachment ID and epoch inside the message.
@@ -184,6 +231,15 @@ impl Terminal {
                     10
                 };
                 self.next_pull = now.saturating_add(Duration::from_millis(delay));
+            }
+            Msg::Scroll(s, generation, part) if s == scope => {
+                if let Some(reader) = &mut self.scrollback
+                    && reader.generation == generation
+                {
+                    reader.accept(now, part, rows);
+                }
+                // Scroll traffic alone cannot keep the live session alive.
+                return Ok(Event::None);
             }
             Msg::Current(s) if s == scope => {
                 // The server still has our image. Poll less often while
@@ -241,6 +297,11 @@ impl Terminal {
     /// for a binding, an overdue key must not keep the host awake.
     pub fn deadline(&self, ready: bool) -> Duration {
         let next = self.next_pull.min(self.last_reply.saturating_add(IDLE));
+        let next = if ready && let Some(reader) = &self.scrollback {
+            next.min(reader.next)
+        } else {
+            next
+        };
         if ready && self.pending() {
             next.min(self.next_input)
         } else {
@@ -277,6 +338,10 @@ impl Terminal {
         // so the server can finish its pending write or repeat its ACK.
         self.approved = confirmed;
         self.viewer = Viewer::default();
+        if let Some(reader) = &mut self.scrollback {
+            reader.next = now;
+            reader.current = false;
+        }
         // The same PTY survives. A repeated snapshot on the new epoch
         // merits another ACK, but must not replay a notification.
         self.pending_signal_ack = None;
@@ -316,6 +381,18 @@ impl Terminal {
     ) -> Result<()> {
         let scope = self.scope();
         let binding = self.approved.binding;
+        if let Some(reader) = &mut self.scrollback
+            && now >= reader.next
+        {
+            if send(
+                binding,
+                Msg::ScrollPull(scope, reader.generation, reader.offset),
+            )? == Delivery::BindingChanged
+            {
+                return Ok(());
+            }
+            reader.next = now.saturating_add(RETRY);
+        }
         if let Some(record) = &self.pending
             && now >= self.next_input
         {
