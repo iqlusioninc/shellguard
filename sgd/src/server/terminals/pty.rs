@@ -36,8 +36,22 @@ use anyhow::{Context, Result, bail, ensure};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::unistd::{Uid, User};
 use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
+use shellguard_protocol::effects::EffectsParser;
 use shellguard_protocol::signals::{ResumeContext, SignalParser, TerminalSignals};
 use zeroize::Zeroizing;
+
+/// Local operator policy for opt-in terminal effects (`SGE`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct LocalEffectsPolicy {
+    pub allow_clipboard: bool,
+    pub allow_open_url: bool,
+}
+
+impl LocalEffectsPolicy {
+    pub(crate) fn enabled(self) -> bool {
+        self.allow_clipboard || self.allow_open_url
+    }
+}
 
 const DRAIN_BUDGET: Duration = Duration::from_millis(2);
 
@@ -112,6 +126,7 @@ pub struct Terminal {
     output: Drain,
     emulator: Emulator,
     signals: SignalParser,
+    effects: EffectsParser,
     resume: Option<ResumeSession>,
 }
 
@@ -156,17 +171,19 @@ impl Terminal {
         reaper: &Reaper,
         grant: &Validity,
         programs: &ResumePrograms,
+        effects: LocalEffectsPolicy,
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         if reaper.split() {
             ensure!(programs.is_empty(), "resume hints unavailable in privsep");
+            ensure!(!effects.enabled(), "local effects unavailable in privsep");
             let (cols, rows) = dimensions(cols, rows)?;
             let emulator = Emulator::new(rows, cols)?;
             let slot = reaper.take_slot()?;
             let (master, slave) = slot.open_pty()?;
             let master = Self::prepare(master, cols, rows)?;
             let worker = ShellWorker::Split(slot.shell(slave, grant)?);
-            return Ok(Self::new(master, worker, emulator, None));
+            return Ok(Self::new(master, worker, emulator, None, effects));
         }
 
         // In ordinary mode the local PTY worker inherits the account's
@@ -175,7 +192,7 @@ impl Terminal {
         let mut cmd = Worker::command()?;
         configure(&mut cmd)?;
         cmd.arg("--interactive").env("TERM", "xterm-256color");
-        Self::start(cols, rows, cmd, reaper, grant, programs)
+        Self::start(cols, rows, cmd, reaper, grant, programs, effects)
     }
 
     fn start(
@@ -185,6 +202,7 @@ impl Terminal {
         reaper: &Reaper,
         grant: &Validity,
         programs: &ResumePrograms,
+        effects: LocalEffectsPolicy,
     ) -> Result<Self> {
         let (cols, rows) = dimensions(cols, rows)?;
         let emulator = Emulator::new(rows, cols)?;
@@ -204,7 +222,7 @@ impl Terminal {
             .arg(grant.0.end.to_string());
         ensure!(grant.live(), "expired shell grant");
         let worker = ShellWorker::Local(Worker::start(cmd, pair.slave, reaper)?);
-        Ok(Self::new(master, worker, emulator, resume))
+        Ok(Self::new(master, worker, emulator, resume, effects))
     }
 
     /// Publish the initial size before the shell can query it. Only the
@@ -225,6 +243,7 @@ impl Terminal {
         worker: ShellWorker,
         emulator: Emulator,
         resume: Option<ResumeSession>,
+        effects: LocalEffectsPolicy,
     ) -> Self {
         Self {
             worker,
@@ -234,12 +253,21 @@ impl Terminal {
             output: Drain::Yielded,
             emulator,
             signals: SignalParser::new(),
+            effects: EffectsParser::new(effects.allow_clipboard, effects.allow_open_url),
             resume,
         }
     }
 
     pub fn signals(&self) -> &TerminalSignals {
         self.signals.signals()
+    }
+
+    pub fn clipboard(&self) -> Option<(u64, &str)> {
+        self.effects.clipboard()
+    }
+
+    pub fn open_url(&self) -> Option<(u64, &str)> {
+        self.effects.open_url()
     }
 
     /// Make one nonblocking write. The session retains the unwritten suffix.
@@ -337,9 +365,14 @@ impl Terminal {
             Some((session, now.as_secs()))
         });
         self.output = self.emulator.with(|parser| {
-            drain(parser, &mut self.signals, resume, &mut self.reader, || {
-                start.elapsed() >= DRAIN_BUDGET
-            })
+            drain(
+                parser,
+                &mut self.signals,
+                &mut self.effects,
+                resume,
+                &mut self.reader,
+                || start.elapsed() >= DRAIN_BUDGET,
+            )
         })??;
         Ok(exited && self.output != Drain::Yielded)
     }
@@ -358,6 +391,7 @@ enum Drain {
 fn drain(
     parser: &mut vt100::Parser,
     signals: &mut SignalParser,
+    effects: &mut EffectsParser,
     resume: Option<(&ResumeSession, u64)>,
     reader: &mut impl BufRead,
     mut should_yield: impl FnMut() -> bool,
@@ -390,6 +424,7 @@ fn drain(
             } else {
                 signals.feed_byte(*byte);
             }
+            effects.feed_byte(*byte);
             if should_yield() {
                 // Leave the exact unread suffix buffered for the next turn.
                 reader.consume(index + 1);
@@ -446,7 +481,21 @@ fn render(screen: &vt100::Screen) -> Vec<u8> {
 
 #[cfg(test)]
 pub(crate) fn test_terminal(program: &str, args: &[&str]) -> Result<Terminal> {
-    test_terminal_with_programs(program, args, &ResumePrograms::default())
+    test_terminal_with_policies(
+        program,
+        args,
+        &ResumePrograms::default(),
+        LocalEffectsPolicy::default(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn test_terminal_with_effects(
+    program: &str,
+    args: &[&str],
+    effects: LocalEffectsPolicy,
+) -> Result<Terminal> {
+    test_terminal_with_policies(program, args, &ResumePrograms::default(), effects)
 }
 
 #[cfg(test)]
@@ -454,6 +503,16 @@ fn test_terminal_with_programs(
     program: &str,
     args: &[&str],
     programs: &ResumePrograms,
+) -> Result<Terminal> {
+    test_terminal_with_policies(program, args, programs, LocalEffectsPolicy::default())
+}
+
+#[cfg(test)]
+fn test_terminal_with_policies(
+    program: &str,
+    args: &[&str],
+    programs: &ResumePrograms,
+    effects: LocalEffectsPolicy,
 ) -> Result<Terminal> {
     let mut cmd = Worker::command()?;
     match args {
@@ -473,6 +532,7 @@ fn test_terminal_with_programs(
         &Reaper::default(),
         &Validity(0..u64::MAX),
         programs,
+        effects,
     )
 }
 
@@ -495,6 +555,7 @@ mod tests {
             &Reaper::default(),
             &Validity(0..1),
             &demo_programs(),
+            LocalEffectsPolicy::default(),
         );
         assert!(matches!(result, Err(e) if e.to_string() == "expired shell grant"));
         Ok(())
@@ -541,7 +602,17 @@ mod tests {
             let data = format!("{}{}\r\nz", "\r\n".repeat(usize::from(rows.get())), line);
             let mut reader = BufReader::with_capacity(3, data.as_bytes());
             let mut signals = SignalParser::new();
-            emulator.with(|parser| drain(parser, &mut signals, None, &mut reader, || false))??;
+            let mut effects = EffectsParser::new(false, false);
+            emulator.with(|parser| {
+                drain(
+                    parser,
+                    &mut signals,
+                    &mut effects,
+                    None,
+                    &mut reader,
+                    || false,
+                )
+            })??;
 
             // Replaying a misplaced glyph can wrap it again. Check both
             // grids so a correct-looking repaint cannot hide a lost cell.
@@ -578,9 +649,17 @@ mod tests {
         let mut actual = vt100::Parser::default();
         let mut reader = BufReader::with_capacity(7, data);
         let mut signals = SignalParser::new();
+        let mut effects = EffectsParser::new(false, false);
         for _ in data {
             assert_eq!(
-                drain(&mut actual, &mut signals, None, &mut reader, || true)?,
+                drain(
+                    &mut actual,
+                    &mut signals,
+                    &mut effects,
+                    None,
+                    &mut reader,
+                    || true
+                )?,
                 Drain::Yielded
             );
         }
@@ -588,6 +667,7 @@ mod tests {
             drain(
                 &mut actual,
                 &mut signals,
+                &mut effects,
                 None,
                 &mut reader,
                 || unreachable!()
@@ -734,6 +814,7 @@ mod tests {
         let other = ResumeSession::provision(&mut cmd, &demo_programs())?.unwrap();
         let mut parser = vt100::Parser::default();
         let mut signals = SignalParser::new();
+        let mut effects = EffectsParser::new(false, false);
         let mut report = |body: &str, signer: &ResumeSession, now| -> Result<u64> {
             let mac = osc7577_mac_hex(body, &signer.token);
             let bytes = format!("\x1b]7577;{body}:mac={mac}\x07");
@@ -741,6 +822,7 @@ mod tests {
             while drain(
                 &mut parser,
                 &mut signals,
+                &mut effects,
                 Some((&session, now)),
                 &mut reader,
                 || true,
@@ -824,6 +906,57 @@ mod tests {
         assert_eq!(st.kind, Some(BlockedKind::Permission));
         assert_eq!(st.app.as_deref(), Some("demo"));
         assert_eq!(st.msg.as_deref(), Some("Approve?"));
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_open_url_leaves_both_ptys_usable() -> Result<()> {
+        let mut term = test_terminal("/bin/sh", &[])?;
+        let mut sibling = test_terminal("/bin/sh", &[])?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for (pty, script) in [
+            (
+                &mut term,
+                "printf '\\033]7578;open;https:/é\\007\\033]133;A\\007'\r",
+            ),
+            (&mut sibling, "printf '\\033]133;A\\007'\r"),
+        ] {
+            assert_eq!(pty.input(script.as_bytes())?, script.len());
+            while pty.signals().rev == 0 {
+                let _ = pty.exited()?;
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            pty.resize(96, 32)?;
+            assert!(pty.open_url().is_none());
+            assert!(pty.clipboard().is_none());
+        }
+
+        // Enabled parser also survives malformed UTF-8 at scheme boundaries
+        // and still captures a subsequent valid URL.
+        let mut enabled = test_terminal_with_effects(
+            "/bin/sh",
+            &[],
+            LocalEffectsPolicy {
+                allow_clipboard: true,
+                allow_open_url: true,
+            },
+        )?;
+        let script = "printf '\\033]7578;open;https:/é\\007\\033]52;c;?\\007\\033]7578;open;file:///etc/passwd\\007\\033]52;c;aGVsbG8=\\007\\033]7578;open;https://example.com/ok\\007'\r";
+        assert_eq!(enabled.input(script.as_bytes())?, script.len());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while enabled.open_url().is_none() || enabled.clipboard().is_none() {
+            ensure!(
+                Instant::now() < deadline && !enabled.exited()?,
+                "missing validated effects from PTY"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(enabled.clipboard(), Some((1, "hello")));
+        assert_eq!(enabled.open_url(), Some((1, "https://example.com/ok")));
+        enabled.resize(96, 32)?;
         Ok(())
     }
 }

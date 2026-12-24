@@ -77,7 +77,7 @@ impl Host for Pane {
                 ensure!(self.requested && !self.resized && size == (100, 30));
                 self.resized = true;
             }
-            Event::Activity(_) => {}
+            Event::Activity(_) | Event::Clipboard(_) | Event::OpenUrl(_) => {}
         }
         Ok(())
     }

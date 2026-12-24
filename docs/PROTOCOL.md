@@ -1426,3 +1426,43 @@ Observer login results can reveal
 occupancy or whether a requested offset was available. Recheck the window,
 live grant and revocation before releasing `ObserveGap`, `Busy` or
 `Unavailable`, including on an identical retry.
+
+## Opt-in local terminal effects (`SGE`)
+
+Local terminal effects are disabled by default on both endpoints and travel
+under a separate three-byte marker `SGE` (`53 47 45`), preserving the V0.1
+(`SG\x05`) and jobs (`SGK`) envelopes byte-for-byte. `Msg::LocalEffect` is
+variant `30` (`0x1e`) and carries `(Scope, EffectMsg)`.
+
+| Tag | Sender | `EffectMsg` variant and fields |
+| ---: | :---: | --- |
+| 0 | S | `Clipboard { seq: u64, offset: u16, total: u16, bytes: Bytes }` |
+| 1 | C | `ClipboardAck(seq: u64)` |
+| 2 | S | `OpenUrl { seq: u64, url: String }` |
+| 3 | C | `OpenUrlAck(seq: u64)` |
+
+Validation rules (enforced at both parser and wire decode boundaries):
+
+- `seq` MUST be nonzero (`>= 1`).
+- **Write-only `OSC 52` clipboard:** `OSC 52;<sel>;<base64>` accepts only
+  empty or `[cps0-7]+` selectors and rejects `?` read queries. Decoded UTF-8
+  text MUST be `1..=4096` bytes with no control characters other than `\n`,
+  `\r`, and `\t`. Each chunk carries `1..=900` bytes with
+  `offset + len <= total <= 4096`.
+- **`OSC 7578;open;<url>`:** Only `http://` or `https://` URLs of `1..=512`
+  bytes with a non-empty host before `/`, `?`, or `#` are accepted. All bytes
+  MUST be printable ASCII excluding quotes, backticks, `$`, `\`, `<`, `>`,
+  `|`, `;`, `&`, `(`, `)`, `{`, `}`, `[`, and `]`. Scheme parsing avoids
+  byte-index slicing so arbitrary UTF-8 boundaries cannot panic.
+
+Example wire vectors (for `Scope { id: [0x11; 16], epoch: 2 }`):
+
+- `Clipboard { seq: 3, offset: 0, total: 5, bytes: b"hello" }`:
+  starts with `53 47 45 1e` (`SGE\x1e`)
+- `ClipboardAck(3)`: starts with `53 47 45 1e`
+- `OpenUrl { seq: 4, url: "https://example.com/ok" }`:
+  starts with `53 47 45 1e`
+- `OpenUrlAck(4)`: starts with `53 47 45 1e`
+
+Both `parse()` and `parse_jobs()` reject `SGE` packets. `parse_effects()`
+rejects `SGK` packets and rejects V0.1 variants carrying the `SGE` marker.

@@ -1122,3 +1122,22 @@ delivery and stable policy. A valid client should recover the result or
 receive a definite failure. Dropping every reply would pass a confidentiality
 check while leaving the application unusable. Turn each counterexample
 into a deterministic regression in the owning crate.
+
+## Opt-in local terminal effects (`SGE`)
+
+- **Dual opt-in:** Both `sgd` (`--allow-clipboard`, `--allow-open-url`) and
+  `sg` (`--allow-clipboard`, `--allow-open-url`) default to off. When either
+  endpoint does not opt in, no clipboard escape is written and no URL opener
+  is spawned.
+- **Authority binding:** `Msg::LocalEffect` travels through the same
+  `terminals::Table` owner and `dispatch::Record` tenure check as ordinary
+  terminal traffic. Fresh and resumed drivers initialize `acked_clipboard` and
+  `acked_open_url` to the terminal's current revisions so historical events
+  are never replayed. Every outgoing chunk rechecks the live driver tenure
+  and certificate validity, and retries are bounded per revision.
+- **Untrusted PTY output:** `EffectsParser` runs inside the per-PTY unwind
+  boundary with a fixed 8 KiB OSC buffer, rejects `OSC 52;c;?` read queries,
+  restricts URLs to safe `http://`/`https://` strings without shell
+  metacharacters or whitespace, and avoids byte-index slicing on UTF-8.
+  The client executes the URL opener directly with `argv[1]`, never via a
+  shell.

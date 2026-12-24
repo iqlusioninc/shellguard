@@ -112,6 +112,15 @@ struct Login {
     /// Resume at this absolute stderr byte offset (default first unacknowledged).
     #[arg(long, requires = "recover")]
     stderr_offset: Option<u64>,
+    /// Opt in to applying validated write-only OSC 52 clipboard updates.
+    #[arg(long, conflicts_with_all = ["argv", "recover"])]
+    allow_clipboard: bool,
+    /// Opt in to opening validated http(s):// OSC 7578 URLs locally.
+    #[arg(long, conflicts_with_all = ["argv", "recover"])]
+    allow_open_url: bool,
+    /// Override the local URL opener executable (used with --allow-open-url).
+    #[arg(long, requires = "allow_open_url", hide = true, value_name = "PATH")]
+    url_opener: Option<PathBuf>,
 }
 
 // Where to send packets, which account to request, and how to sign for it.
@@ -184,7 +193,15 @@ impl Login {
                 "--log-file requires a command or --recover"
             );
             let request = self.request()?;
-            return self.destination.run(dir, request).await;
+            let effects = client::ClientEffects {
+                allow_clipboard: self.allow_clipboard,
+                allow_open_url: self.allow_open_url,
+                url_opener: self.url_opener,
+            };
+            return self
+                .destination
+                .run_with_effects(dir, request, effects)
+                .await;
         };
 
         self.destination
@@ -251,6 +268,16 @@ impl Destination {
     async fn run(self, dir: &Path, request: SessionRequest) -> Result<()> {
         let (link, user, identity) = self.open(dir).await?;
         client::login(link, &user, identity, request).await
+    }
+
+    async fn run_with_effects(
+        self,
+        dir: &Path,
+        request: SessionRequest,
+        effects: client::ClientEffects,
+    ) -> Result<()> {
+        let (link, user, identity) = self.open(dir).await?;
+        client::login_with_effects(link, &user, identity, request, effects).await
     }
 
     /// Load the user's SSH signing identity and initiate the device handshake.
@@ -329,6 +356,11 @@ enum Command {
     },
     /// List sessions for the authenticated user without opening a terminal.
     Sessions(Destination),
+    /// Emit a validated OSC 7578 open-url sequence for use as $BROWSER.
+    OpenUrl {
+        /// Safe http:// or https:// URL to request opening on the client.
+        url: String,
+    },
     /// Experimental signed job operations. Requires a jobs-enabled listener.
     Jobs(jobs::Jobs),
     // Keep the first spike's invocation working without advertising a second syntax.
@@ -483,6 +515,17 @@ fn main() -> Result<()> {
         Some(Command::Sessions(destination)) => {
             drive(destination.run(&dir()?, SessionRequest::List))
         }
+        Some(Command::OpenUrl { url }) => {
+            use std::io::Write;
+            ensure!(
+                shellguard_protocol::effects::valid_open_url(&url),
+                "refusing URL (only safe http:// and https:// URLs are allowed)"
+            );
+            let mut out = io::stdout().lock();
+            write!(out, "\x1b]7578;open;{url}\x07")?;
+            out.flush()?;
+            Ok(())
+        }
         Some(Command::Jobs(jobs)) => drive(jobs.run(&dir()?)),
         #[cfg(feature = "network")]
         Some(Command::Network {
@@ -597,6 +640,32 @@ mod tests {
         assert!(matches!(
             Cli::try_parse_from(["sg", "ssh", "host"]).unwrap().command,
             Some(Command::Ssh(_))
+        ));
+        let eff = Cli::try_parse_from([
+            "sg",
+            "--allow-clipboard",
+            "--allow-open-url",
+            "--url-opener",
+            "/bin/true",
+            "host",
+        ])
+        .unwrap();
+        assert!(eff.login.allow_clipboard);
+        assert!(eff.login.allow_open_url);
+        assert_eq!(
+            eff.login.url_opener.as_deref(),
+            Some(Path::new("/bin/true"))
+        );
+        assert!(Cli::try_parse_from(["sg", "--url-opener", "/bin/true", "host"]).is_err());
+        assert!(Cli::try_parse_from(["sg", "--allow-clipboard", "host", "--", "id"]).is_err());
+        assert!(
+            Cli::try_parse_from(["sg", "--allow-open-url", "--recover", "j1", "host"]).is_err()
+        );
+        assert!(matches!(
+            Cli::try_parse_from(["sg", "open-url", "https://example.com"])
+                .unwrap()
+                .command,
+            Some(Command::OpenUrl { .. })
         ));
     }
 

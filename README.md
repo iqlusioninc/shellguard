@@ -256,6 +256,8 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg status` or `sg show` | Show local configuration and the peer pin. This reads files and does not query a running process. |
 | `sg ping HOST[:PORT]` | Measure an authenticated WireGuard round trip including setup. This does not test user authorization. |
 | `sg [USER@]HOST[:PORT]` | Start a new anonymous shell. The username defaults to the current account. |
+| `sg --allow-clipboard --allow-open-url [USER@]HOST[:PORT]` | Opt in to write-only `OSC 52` clipboard updates and validated `http(s)://` `OSC 7578` URL opening (both ends must opt in). |
+| `sg open-url URL` | Emit a validated `OSC 7578;open;URL` sequence on stdout for use as `$BROWSER`. |
 | `sg [USER@]HOST[:PORT] -- PROGRAM [ARG]...` | Run a program with separate stdin, stdout, and stderr pipes. |
 | `sg --recover NAME HOST` | Authenticate again to collect the rest of a retained command. |
 | `sg -S NAME HOST` | Start a named shell. An existing name is an error. |

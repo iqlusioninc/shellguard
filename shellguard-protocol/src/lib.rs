@@ -7,6 +7,7 @@ extern crate alloc;
 pub mod auth;
 #[cfg(feature = "terminal")]
 pub mod display;
+pub mod effects;
 pub mod handover;
 pub mod jobs;
 #[cfg(feature = "std")]

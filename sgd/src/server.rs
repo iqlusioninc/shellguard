@@ -25,8 +25,8 @@ mod jobs;
 mod terminals;
 use admission::Admitted;
 pub(crate) use jobs::{ObserverSlot, ReaderPolicy};
-use terminals::ResumePrograms;
 pub(crate) use terminals::configure;
+use terminals::{LocalEffectsPolicy, ResumePrograms};
 
 use crate::{
     exec::Job,
@@ -156,6 +156,7 @@ pub(crate) struct Sessions {
     closed: Option<CloseReceipt>,
     reaper: Reaper,
     resume_programs: ResumePrograms,
+    local_effects: LocalEffectsPolicy,
     // Pre-enrollment applies before the first job, including a signed List.
     subject: Option<Owner>,
 }
@@ -189,11 +190,23 @@ struct DetachReceipt {
 }
 
 impl Sessions {
-    pub(crate) fn ordinary(programs: Vec<String>) -> Self {
+    pub(crate) fn ordinary_with_effects(
+        programs: Vec<String>,
+        allow_clipboard: bool,
+        allow_open_url: bool,
+    ) -> Self {
         Self {
             resume_programs: Arc::new(programs.into_iter().collect()),
+            local_effects: LocalEffectsPolicy {
+                allow_clipboard,
+                allow_open_url,
+            },
             ..Self::default()
         }
+    }
+
+    fn local_effects_enabled(&self) -> bool {
+        self.local_effects.enabled()
     }
 
     fn empty(&self) -> bool {
@@ -463,7 +476,8 @@ impl Sessions {
         if let Some(a) = self.active() {
             deadlines.certificate(&a.validity);
         }
-        self.terminals.interests(&mut wait, deadlines)?;
+        self.terminals
+            .interests(&mut wait, deadlines, self.local_effects, link)?;
         if let Some(job) = &mut self.job {
             let live = self
                 .collector

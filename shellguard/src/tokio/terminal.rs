@@ -6,7 +6,12 @@ use crate::{
         activity::Activity,
         terminal::{Action, Detach, Event as Update, Record, Terminal},
     },
-    protocol::{Hash, Msg, SessionRequest, jobs::Request, parse},
+    protocol::{
+        Hash, Msg, SessionRequest,
+        effects::{ClipboardAssembler, EffectMsg, valid_open_url},
+        jobs::Request,
+        parse, parse_effects,
+    },
     render,
 };
 use anyhow::{Context, Result, ensure};
@@ -20,6 +25,22 @@ pub enum Input {
     Detach,
 }
 
+/// Opt-in local terminal effects permitted by the client host.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct LocalEffects {
+    /// Deliver validated write-only `OSC 52` clipboard updates.
+    pub allow_clipboard: bool,
+    /// Deliver validated `http(s)://` `OSC 7578` URL-open requests.
+    pub allow_open_url: bool,
+}
+
+impl LocalEffects {
+    /// True when at least one local effect is enabled.
+    pub fn any(self) -> bool {
+        self.allow_clipboard || self.allow_open_url
+    }
+}
+
 /// These events have no authority to launch work or choose a target.
 pub enum Event {
     /// A complete validated repaint, suitable for replacing a pending image.
@@ -28,6 +49,10 @@ pub enum Event {
     Activity(Activity),
     /// Acknowledged geometry, even if the image did not change.
     Resized((u16, u16)),
+    /// A validated write-only clipboard update (only when opted in).
+    Clipboard(String),
+    /// A validated `http://` or `https://` URL (only when opted in).
+    OpenUrl(String),
 }
 
 /// Only a matching receipt can produce either outcome.
@@ -90,10 +115,25 @@ impl Shell {
     /// Drive input, repaint, detach and recovery on one task. A failed
     /// handover consumes the attachment, including any ambiguous input.
     pub async fn run(self, host: &mut impl Host) -> Result<End> {
+        self.run_with_effects(host, LocalEffects::default()).await
+    }
+
+    /// Drive input, repaint, detach, recovery, and opt-in local terminal
+    /// effects on one task. Effects are parsed and accepted only when enabled.
+    pub async fn run_with_effects(
+        self,
+        host: &mut impl Host,
+        effects: LocalEffects,
+    ) -> Result<End> {
         let Self(mut a) = self;
         let start = Instant::now();
         let mut shell = Terminal::new(a.id, a.point.binding, Duration::ZERO);
         let mut resize = None;
+        let mut clip_asm = ClipboardAssembler::default();
+        let mut applied_clipboard = 0u64;
+        let mut applied_open_url = 0u64;
+        let decode: fn(&[u8]) -> Option<Msg<'_>> =
+            if effects.any() { parse_effects } else { parse };
         a.stop.check()?;
         host.event(Event::Activity(Activity::interactive()))?;
         loop {
@@ -103,9 +143,58 @@ impl Shell {
                 let Some((received, packet)) = a.link.try_recv()? else {
                     break;
                 };
-                let Some(msg) = parse(&packet) else { continue };
+                let Some(msg) = decode(&packet) else {
+                    continue;
+                };
                 a.stop.check()?;
                 let local = a.link.sending_binding();
+                if let Msg::LocalEffect(scope, effect) = msg {
+                    if scope == shell.scope()
+                        && received == shell.binding()
+                        && local == Some(received)
+                    {
+                        match effect {
+                            EffectMsg::Clipboard {
+                                seq,
+                                offset,
+                                total,
+                                bytes,
+                            } => {
+                                if !effects.allow_clipboard {
+                                    let _ = a.link.send_on(
+                                        received,
+                                        &Msg::LocalEffect(scope, EffectMsg::ClipboardAck(seq)),
+                                    );
+                                } else if let Some(text) = clip_asm.push(seq, offset, total, bytes)
+                                {
+                                    let _ = a.link.send_on(
+                                        received,
+                                        &Msg::LocalEffect(scope, EffectMsg::ClipboardAck(seq)),
+                                    );
+                                    if seq > applied_clipboard {
+                                        applied_clipboard = seq;
+                                        host.event(Event::Clipboard(text))?;
+                                    }
+                                }
+                            }
+                            EffectMsg::OpenUrl { seq, url } => {
+                                let _ = a.link.send_on(
+                                    received,
+                                    &Msg::LocalEffect(scope, EffectMsg::OpenUrlAck(seq)),
+                                );
+                                if effects.allow_open_url
+                                    && valid_open_url(url)
+                                    && seq > applied_open_url
+                                {
+                                    applied_open_url = seq;
+                                    host.event(Event::OpenUrl(url.to_owned()))?;
+                                }
+                            }
+                            EffectMsg::ClipboardAck(_) | EffectMsg::OpenUrlAck(_) => {}
+                        }
+                    }
+                    continue;
+                }
                 match shell.accept(start.elapsed(), received, local, msg)? {
                     Update::Screen(bytes) => {
                         let image = render::screen(bytes)?;

@@ -20,17 +20,22 @@ use shellguard::{
     },
     tokio::{
         Cancellation, Decision, Link,
-        terminal::{End, Event, Host, Input},
+        terminal::{End, Event, Host, Input, LocalEffects},
     },
 };
 use shellguard_protocol::{
     Delivery, HandshakeProtocol, LoginReply, MAX_COLS, MAX_INPUT, MAX_ROWS, Msg, SessionRequest,
-    auth::Identity, keys::random, parse,
+    auth::Identity,
+    effects::{encode_osc52_clipboard, valid_open_url},
+    keys::random,
+    parse,
 };
 use std::{
     io::{self, IsTerminal, Write},
     net::SocketAddr,
     os::fd::{AsFd, BorrowedFd},
+    path::PathBuf,
+    process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -218,10 +223,19 @@ impl Drop for AlternateScreen {
     }
 }
 
+/// Opt-in local terminal effects for an interactive client session.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct ClientEffects {
+    pub allow_clipboard: bool,
+    pub allow_open_url: bool,
+    pub url_opener: Option<PathBuf>,
+}
+
 struct Console {
     input: input::Input,
     dimensions: (u16, u16),
     sample: Instant,
+    effects: ClientEffects,
 }
 
 impl Host for Console {
@@ -252,10 +266,38 @@ impl Host for Console {
     }
 
     fn event(&mut self, event: Event) -> Result<()> {
-        if let Event::Screen(screen) = event {
-            let mut out = io::stdout().lock();
-            out.write_all(screen.as_bytes())?;
-            out.flush()?;
+        match event {
+            Event::Screen(screen) => {
+                let mut out = io::stdout().lock();
+                out.write_all(screen.as_bytes())?;
+                out.flush()?;
+            }
+            Event::Clipboard(text) => {
+                if self.effects.allow_clipboard
+                    && let Some(seq) = encode_osc52_clipboard(&text)
+                {
+                    let mut out = io::stdout().lock();
+                    out.write_all(seq.as_bytes())?;
+                    out.flush()?;
+                }
+            }
+            Event::OpenUrl(url) => {
+                if self.effects.allow_open_url && valid_open_url(&url) {
+                    let mut cmd = if let Some(ref bin) = self.effects.url_opener {
+                        Command::new(bin)
+                    } else if cfg!(target_os = "macos") {
+                        Command::new("open")
+                    } else {
+                        Command::new("xdg-open")
+                    };
+                    cmd.arg(&url)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null());
+                    let _ = cmd.spawn();
+                }
+            }
+            Event::Activity(_) | Event::Resized(_) => {}
         }
         Ok(())
     }
@@ -274,10 +316,21 @@ impl Host for Console {
 /// screen and taking over the keyboard require both a local terminal
 /// and a confirmed attachment.
 pub async fn login(
+    link: Link,
+    user: &str,
+    identity: Identity,
+    request: SessionRequest,
+) -> Result<()> {
+    login_with_effects(link, user, identity, request, ClientEffects::default()).await
+}
+
+/// Like [`login`], with explicit opt-in local terminal effects.
+pub(crate) async fn login_with_effects(
     mut link: Link,
     user: &str,
     identity: Identity,
     request: SessionRequest,
+    effects: ClientEffects,
 ) -> Result<()> {
     let interactive = request != SessionRequest::List;
     let input = io::stdin();
@@ -360,12 +413,20 @@ pub async fn login(
     out.flush()?;
 
     drop(out);
+    let local_effects = LocalEffects {
+        allow_clipboard: effects.allow_clipboard,
+        allow_open_url: effects.allow_open_url,
+    };
     let end = shell
-        .run(&mut Console {
-            input: input::Input::default(),
-            dimensions,
-            sample: Instant::now(),
-        })
+        .run_with_effects(
+            &mut Console {
+                input: input::Input::default(),
+                dimensions,
+                sample: Instant::now(),
+                effects,
+            },
+            local_effects,
+        )
         .await?;
     if end == End::Detached {
         drop(alternate);
