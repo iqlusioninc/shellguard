@@ -132,13 +132,13 @@ pub enum Action<B> {
     Verify(Proof<B>),
 }
 
-/// One outstanding challenge, one in-flight proof, and up to two recent
-/// committed moves (one per concurrent attachment). A newer offer can arrive
-/// during verification.
+/// One outstanding challenge, one in-flight proof, and up to six recent
+/// committed moves (interactive + concurrent control attachments). A newer
+/// offer can arrive during verification.
 pub struct Handover<B> {
     pending: Option<Offer<B>>,
     verifying: Option<Offer<B>>,
-    last: [Option<(Duration, Commit<B>)>; 2],
+    last: [Option<(Duration, Commit<B>)>; 6],
     next_check: Duration,
 }
 
@@ -147,7 +147,7 @@ impl<B> Default for Handover<B> {
         Self {
             pending: None,
             verifying: None,
-            last: [None, None],
+            last: [const { None }; 6],
             next_check: Duration::ZERO,
         }
     }

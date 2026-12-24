@@ -211,7 +211,7 @@ impl Sessions {
     }
 
     fn handover_states(&self) -> Vec<Active<'_>> {
-        let mut out = Vec::with_capacity(2);
+        let mut out = Vec::with_capacity(6);
         if let Some(active) = self.active().filter(|a| a.validity.live()) {
             out.push(Active {
                 id: active.scope.id,
@@ -223,6 +223,7 @@ impl Sessions {
         if let Some(observer) = self.observer_handover_state() {
             out.push(observer);
         }
+        self.terminals.control_handovers(&mut out);
         out
     }
 
@@ -239,7 +240,13 @@ impl Sessions {
     /// the screen transfer so the new channel can start with a full image.
     fn commit_handover(&mut self, proposed: Move) -> bool {
         if self.active().is_none_or(|a| a.scope.id != proposed.id()) {
-            return self.commit_observer_handover(proposed);
+            if self
+                .observer_handover_state()
+                .is_some_and(|o| o.id == proposed.id())
+            {
+                return self.commit_observer_handover(proposed);
+            }
+            return self.terminals.handover_control(proposed);
         }
         if let Some(reader) = self.collector.as_mut() {
             return reader.advance(proposed);
@@ -290,6 +297,7 @@ impl Sessions {
         self.active()
             .is_some_and(|a| !a.confirmed && a.scope.id == id)
             || self.unconfirmed_observer() == Some(id)
+            || self.terminals.unconfirmed_control(id)
     }
 
     pub(crate) fn welcome_target(&self, binding: ReplyPath, id: Id) -> Option<Tenure> {
@@ -325,6 +333,10 @@ impl Sessions {
             }
             Admission::ObserverWelcome(id) => {
                 return self.observer_welcome_message(binding, attempt, id);
+            }
+            Admission::ControlWelcome(id, slot) => {
+                let channel = self.terminals.control_welcome(binding, id, slot)?;
+                return Some(Msg::Welcome(attempt, id, slot, channel.key.welcome_bytes()));
             }
             Admission::Reply(result) => return Some(Msg::Login(attempt, result)),
             Admission::Welcome(id, number) => (id, number),

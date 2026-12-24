@@ -25,6 +25,7 @@ use anyhow::{Result, ensure};
 use core::time::Duration;
 use shellguard_protocol::{
     Delivery, Hash, Id, LoginReply, Msg, SessionRequest,
+    control::{ControlRequest, is_control_slot},
     handover::HandoverKey,
     jobs::{OBSERVE_SLOT, Reply, Request},
     proof, valid_size,
@@ -106,7 +107,11 @@ impl Login {
         let valid = match request {
             SessionRequest::New(_)
             | SessionRequest::Resume(_)
-            | SessionRequest::Jobs(Request::Attach(_)) => valid_size(size.0, size.1),
+            | SessionRequest::Jobs(Request::Attach(_))
+            | SessionRequest::Control(ControlRequest::StartDetached(_)) => {
+                valid_size(size.0, size.1)
+            }
+            SessionRequest::Control(req) => size == (0, 0) && req.valid(),
             _ => size == (0, 0),
         };
         ensure!(valid, "invalid login dimensions");
@@ -262,6 +267,9 @@ impl Login {
                             | SessionRequest::Jobs(
                                 Request::Attach(_) | Request::Recover(..) | Request::Observe(..)
                             )
+                            | SessionRequest::Control(
+                                ControlRequest::Capture { .. } | ControlRequest::Wait { .. }
+                            )
                     ) =>
             {
                 // A receive can itself change the sending handshake.
@@ -269,10 +277,15 @@ impl Login {
                 // channel and that its slot matches the requested I/O.
                 ensure!(current() == Some(received), self.changed());
                 let is_observe = matches!(self.request, SessionRequest::Jobs(Request::Observe(..)));
+                let is_control = matches!(self.request, SessionRequest::Control(_));
                 let valid_slot = if is_observe {
                     number == OBSERVE_SLOT
+                } else if is_control {
+                    is_control_slot(number)
                 } else {
-                    self.command() == (number == 0) && number != OBSERVE_SLOT
+                    self.command() == (number == 0)
+                        && number != OBSERVE_SLOT
+                        && !is_control_slot(number)
                 };
                 ensure!(valid_slot, "unexpected attachment type");
                 let key = HandoverKey::from_welcome(secret)?;
@@ -315,6 +328,14 @@ impl Login {
                         }));
                     }
                 } else if matches!(reply, LoginReply::Jobs(_)) {
+                    return Ok(None);
+                }
+                if matches!(reply, LoginReply::Control(_))
+                    && !matches!(
+                        self.request,
+                        SessionRequest::Control(ControlRequest::StartDetached(_))
+                    )
+                {
                     return Ok(None);
                 }
                 return Ok(Some(Admission::Reply(reply)));
@@ -662,6 +683,50 @@ mod tests {
             })
         ));
         assert!(receive(START + LOGIN_TIMEOUT, A, A, welcome()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn control_welcomes_enforce_disjoint_slots() -> Result<()> {
+        let target: shellguard_protocol::Selector = "work".parse().unwrap();
+        let req = SessionRequest::Control(ControlRequest::Capture {
+            target,
+            plain: true,
+            scrollback: 0,
+        });
+        assert!(Login::new(ID, (80, 24), req, START).is_err());
+        let mut login = Login::new(ID, (0, 0), req, START)?;
+        login.accept(
+            START,
+            A,
+            Msg::Challenge(ID, B),
+            || Some(A),
+            |_, _, _| Ok(vec![1]),
+        )?;
+        for bad_slot in [0, 1, 4, 135, 140, 255] {
+            assert!(
+                login
+                    .accept(
+                        START,
+                        A,
+                        Msg::Welcome(ID, ID, bad_slot, &A),
+                        || Some(A),
+                        |_, _, _| unreachable!(),
+                    )
+                    .is_err(),
+                "slot {bad_slot} must be rejected for control login"
+            );
+        }
+        assert!(matches!(
+            login.accept(
+                START,
+                A,
+                Msg::Welcome(ID, ID, 136, &A),
+                || Some(A),
+                |_, _, _| unreachable!(),
+            )?,
+            Some(Admission::Attached { number: 136, .. })
+        ));
         Ok(())
     }
 }

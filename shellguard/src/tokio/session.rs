@@ -11,7 +11,7 @@ use crate::{
         Delivery, Hash, Id, LoginReply, Scope, SessionRequest,
         handover::{HandoverKey, Point},
         jobs::Request,
-        parse, parse_jobs,
+        parse, parse_control, parse_jobs,
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -121,6 +121,16 @@ impl Link {
         self.authenticate(request, (0, 0), stop, sign).await
     }
 
+    pub(super) async fn authenticate_control(
+        &mut self,
+        request: SessionRequest,
+        size: (u16, u16),
+        stop: &Cancellation,
+        sign: impl FnMut(&Hash, &Hash, SessionRequest) -> Result<Vec<u8>>,
+    ) -> Result<Admission> {
+        self.authenticate(request, size, stop, sign).await
+    }
+
     async fn authenticate(
         &mut self,
         request: SessionRequest,
@@ -130,6 +140,8 @@ impl Link {
     ) -> Result<Admission> {
         let decode = if matches!(request, SessionRequest::Jobs(_)) {
             parse_jobs
+        } else if matches!(request, SessionRequest::Control(_)) {
+            parse_control
         } else {
             parse
         };

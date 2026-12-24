@@ -335,7 +335,7 @@ pub async fn login(
                 "listener busy. Use `sg sessions HOST` to list shells or `sg -r HOST` to resume a detached shell"
             ),
             LoginReply::Denied => bail!("login refused"),
-            LoginReply::Jobs(_) => bail!("unexpected jobs reply"),
+            LoginReply::Jobs(_) | LoginReply::Control(_) => bail!("unexpected login reply"),
         },
     };
 

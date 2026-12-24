@@ -32,6 +32,7 @@ pub struct SignalParser {
     buf: Vec<u8>,
     signals: TerminalSignals,
     notif_seq: u64,
+    prompt_seq: u64,
     resume_order: resume::Ordering,
     kitty: KittyPending,
 }
@@ -49,6 +50,7 @@ impl SignalParser {
             buf: Vec::with_capacity(256),
             signals: TerminalSignals::default(),
             notif_seq: 0,
+            prompt_seq: 0,
             resume_order: resume::Ordering::default(),
             kitty: KittyPending::default(),
         }
@@ -56,6 +58,11 @@ impl SignalParser {
 
     pub fn signals(&self) -> &TerminalSignals {
         &self.signals
+    }
+
+    /// Monotonic count of `OSC 133;A` prompt markers observed on this PTY.
+    pub fn prompt_seq(&self) -> u64 {
+        self.prompt_seq
     }
 
     /// Feed a slice of bytes. Returns `true` if `self.signals()` changed.
@@ -310,16 +317,18 @@ impl SignalParser {
 
     fn handle_osc133(&mut self, payload: &str) -> bool {
         // Prompt return clears transient Working / Blocked states; Done / Error persist.
-        if (payload == "A" || payload.starts_with("A;"))
-            && self
+        if payload == "A" || payload.starts_with("A;") {
+            self.prompt_seq = self.prompt_seq.saturating_add(1);
+            if self
                 .signals
                 .status
                 .as_ref()
                 .is_some_and(|s| matches!(s.state, ProgramState::Working | ProgramState::Blocked))
-        {
-            self.signals.status = None;
-            self.bump_rev();
-            return true;
+            {
+                self.signals.status = None;
+                self.bump_rev();
+                return true;
+            }
         }
         false
     }

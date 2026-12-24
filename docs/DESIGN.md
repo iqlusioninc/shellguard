@@ -1122,3 +1122,19 @@ delivery and stable policy. A valid client should recover the result or
 receive a definite failure. Dropping every reply would pass a confidentiality
 check while leaving the application unusable. Turn each counterexample
 into a deterministic regression in the owning crate.
+
+## Bounded read-only PTY automation (`SGC`)
+
+- **Object-identity ownership:** `CaptureHandle` and `WaitHandle` live
+  directly inside the resolved `Shell` under `sgd/src/server/terminals.rs`
+  (never by recyclable shell number, name, or vector index).
+- **Retirement revokes disclosure:** Closing a shell immediately drops all
+  attached `CaptureHandle`s, revoking further data pulls, cached
+  `ControlWelcome` retries, and pending `Handover` moves. Live `WaitHandle`s
+  transition to `FinishedWait` with no shell reference and can only report
+  `WaitOutcome::Exited`.
+- **Bounded resources:** Each listener caps concurrent control attachments at
+  4, single captures at 256 KiB, total retained capture bytes at 512 KiB, and
+  scrollback at 500 lines. Abandoned captures and waits are evicted after
+  30 seconds without contact (and arm their deadlines in `Table::interests`),
+  regardless of the signed wait timeout.

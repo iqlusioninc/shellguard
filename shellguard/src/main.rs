@@ -112,6 +112,9 @@ struct Login {
     /// Resume at this absolute stderr byte offset (default first unacknowledged).
     #[arg(long, requires = "recover")]
     stderr_offset: Option<u64>,
+    /// Start a new shell detached without attaching a local terminal.
+    #[arg(short = 'd', long = "detach-start", conflicts_with_all = ["resume", "recover", "argv"])]
+    detach_start: bool,
 }
 
 // Where to send packets, which account to request, and how to sign for it.
@@ -178,6 +181,43 @@ impl Login {
             let (spec, header) =
                 pipe::Command::encode(id, &self.argv, self.timeout.unwrap_or(pipe::MAX_SECONDS))?;
             (id, SessionRequest::Exec(spec), header)
+        } else if self.detach_start {
+            let name = match self.session {
+                None => None,
+                Some(Selector::Name(name)) => Some(name),
+                Some(Selector::Number(_)) => anyhow::bail!(
+                    "numeric slots require -r, choose a nonnumeric name for a new session"
+                ),
+            };
+            let size = crossterm::terminal::size()
+                .ok()
+                .filter(|&(c, r)| shellguard_protocol::valid_size(c, r))
+                .unwrap_or((80, 24));
+            let (link, user, identity) = self.destination.open(dir).await?;
+            let sign = move |binding: &_, nonce: &_, op| identity.sign(binding, nonce, &user, op);
+            return match link
+                .start_detached(name, size, shellguard::tokio::Cancellation::default(), sign)
+                .await?
+            {
+                shellguard::tokio::Decision::Attached(info) => {
+                    if let Some(n) = info.name {
+                        println!("{} {}", info.number, n);
+                    } else {
+                        println!("{}", info.number);
+                    }
+                    Ok(())
+                }
+                shellguard::tokio::Decision::Reply(shellguard_protocol::LoginReply::Exists) => {
+                    anyhow::bail!("session name already exists")
+                }
+                shellguard::tokio::Decision::Reply(shellguard_protocol::LoginReply::Full) => {
+                    anyhow::bail!("maximum shells already running")
+                }
+                shellguard::tokio::Decision::Reply(
+                    shellguard_protocol::LoginReply::Unavailable,
+                ) => anyhow::bail!("server could not start shell"),
+                _ => anyhow::bail!("detached start refused by server"),
+            };
         } else {
             ensure!(
                 self.log_file.is_none(),
@@ -288,6 +328,13 @@ fn identity_paths(
     (key, cert)
 }
 
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum WaitTarget {
+    Exit,
+    Prompt,
+    Attention,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Run one certificate-authorized network service without a shell.
@@ -329,6 +376,34 @@ enum Command {
     },
     /// List sessions for the authenticated user without opening a terminal.
     Sessions(Destination),
+    /// Capture a bounded read-only snapshot of a shell's screen.
+    Capture {
+        #[command(flatten)]
+        destination: Destination,
+        /// Target shell name or slot number.
+        #[arg(short = 'S', long = "session", value_name = "TARGET")]
+        session: Selector,
+        /// Emit a validated VT repaint instead of plain text.
+        #[arg(long)]
+        vt: bool,
+        /// Number of scrollback lines above the visible screen (plain mode only).
+        #[arg(long, default_value_t = 0, conflicts_with = "vt", value_parser = clap::value_parser!(u16).range(0..=500))]
+        scrollback: u16,
+    },
+    /// Wait for a shell condition (exit, prompt, or attention).
+    Wait {
+        #[command(flatten)]
+        destination: Destination,
+        /// Target shell name or slot number.
+        #[arg(short = 'S', long = "session", value_name = "TARGET")]
+        session: Selector,
+        /// Condition to wait for.
+        #[arg(long, value_enum, default_value_t = WaitTarget::Exit)]
+        until: WaitTarget,
+        /// Maximum wait time in seconds (1..=86400).
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=86_400))]
+        timeout: u32,
+    },
     /// Experimental signed job operations. Requires a jobs-enabled listener.
     Jobs(jobs::Jobs),
     // Keep the first spike's invocation working without advertising a second syntax.
@@ -456,7 +531,7 @@ impl Cli {
 
 // One runtime for the foreground client. Keep utilities, exec of sgd
 // and the dedicated Unix service outside it.
-fn drive(task: impl Future<Output = Result<()>>) -> Result<()> {
+fn drive<T>(task: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
         .enable_time()
@@ -482,6 +557,89 @@ fn main() -> Result<()> {
         Some(Command::Ssh(login)) => drive(login.run(&dir()?)),
         Some(Command::Sessions(destination)) => {
             drive(destination.run(&dir()?, SessionRequest::List))
+        }
+        Some(Command::Capture {
+            destination,
+            session,
+            vt,
+            scrollback,
+        }) => {
+            use std::io::Write;
+            let dir = dir()?;
+            drive(async move {
+                let (link, user, identity) = destination.open(&dir).await?;
+                let sign =
+                    move |binding: &_, nonce: &_, op| identity.sign(binding, nonce, &user, op);
+                match link
+                    .capture(
+                        session,
+                        !vt,
+                        scrollback,
+                        shellguard::tokio::Cancellation::default(),
+                        sign,
+                    )
+                    .await?
+                {
+                    shellguard::tokio::Decision::Attached(bytes) => {
+                        let mut out = io::stdout().lock();
+                        out.write_all(&bytes)?;
+                        out.flush()?;
+                        Ok(())
+                    }
+                    shellguard::tokio::Decision::Reply(
+                        shellguard_protocol::LoginReply::Unavailable,
+                    ) => anyhow::bail!("matching session not found"),
+                    shellguard::tokio::Decision::Reply(shellguard_protocol::LoginReply::Full) => {
+                        anyhow::bail!("server control limit reached")
+                    }
+                    _ => anyhow::bail!("capture refused by server"),
+                }
+            })
+        }
+        Some(Command::Wait {
+            destination,
+            session,
+            until,
+            timeout,
+        }) => {
+            use shellguard_protocol::control::{WaitKind, WaitOutcome};
+            let kind = match until {
+                WaitTarget::Exit => WaitKind::Exit,
+                WaitTarget::Prompt => WaitKind::Prompt,
+                WaitTarget::Attention => WaitKind::Attention,
+            };
+            let dir = dir()?;
+            let result = drive(async move {
+                let (link, user, identity) = destination.open(&dir).await?;
+                let sign =
+                    move |binding: &_, nonce: &_, op| identity.sign(binding, nonce, &user, op);
+                match link
+                    .wait_session(
+                        session,
+                        kind,
+                        timeout,
+                        shellguard::tokio::Cancellation::default(),
+                        sign,
+                    )
+                    .await?
+                {
+                    shellguard::tokio::Decision::Attached(WaitOutcome::TimedOut) => Ok(Some(124)),
+                    shellguard::tokio::Decision::Attached(_) => Ok(Some(0)),
+                    shellguard::tokio::Decision::Reply(
+                        shellguard_protocol::LoginReply::Unavailable,
+                    ) => anyhow::bail!("matching session not found"),
+                    shellguard::tokio::Decision::Reply(shellguard_protocol::LoginReply::Full) => {
+                        anyhow::bail!("server control limit reached")
+                    }
+                    _ => anyhow::bail!("wait refused by server"),
+                }
+            });
+            match result {
+                Ok(Some(0)) => Ok(()),
+                Ok(Some(code)) => process::exit(code),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            }
         }
         Some(Command::Jobs(jobs)) => drive(jobs.run(&dir()?)),
         #[cfg(feature = "network")]
@@ -598,6 +756,48 @@ mod tests {
             Cli::try_parse_from(["sg", "ssh", "host"]).unwrap().command,
             Some(Command::Ssh(_))
         ));
+        assert!(
+            Cli::try_parse_from(["sg", "-d", "-S", "work", "host"])
+                .unwrap()
+                .login
+                .detach_start
+        );
+        assert!(Cli::try_parse_from(["sg", "-d", "-r", "host"]).is_err());
+        assert!(Cli::try_parse_from(["sg", "capture", "-S", "work", "host"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "sg",
+                "capture",
+                "-S",
+                "work",
+                "--vt",
+                "--scrollback",
+                "10",
+                "host"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["sg", "capture", "-S", "work", "--scrollback", "501", "host"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "sg",
+                "wait",
+                "-S",
+                "work",
+                "--until",
+                "prompt",
+                "--timeout",
+                "10",
+                "host"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["sg", "wait", "-S", "work", "--timeout", "0", "host"]).is_err()
+        );
     }
 
     #[test]
