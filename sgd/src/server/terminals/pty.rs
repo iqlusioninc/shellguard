@@ -37,22 +37,52 @@ use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::unistd::{Uid, User};
 use rustix::termios::{Winsize, tcgetpgrp, tcsetwinsize};
 use shellguard_protocol::signals::{ResumeContext, SignalParser, TerminalSignals};
+use shellguard_server::session::Scrollback;
 use zeroize::Zeroizing;
+
+#[derive(Default)]
+struct Capture(Option<Scrollback>);
+
+impl vt100::Callbacks for Capture {
+    fn on_scroll(&mut self, row: vt100::capture::RowContents<'_>, alternate: bool) {
+        let Some(history) = self.0.as_mut().filter(|_| !alternate) else {
+            return;
+        };
+        // The emulator caps cell contents and the terminal is at most 200
+        // columns. Format just this row, with no inherited attributes.
+        let mut formatted = Zeroizing::new(String::new());
+        if row
+            .write_formatted_basic(&mut *formatted, &mut Default::default())
+            .is_ok()
+        {
+            let mut plain = Zeroizing::new(String::with_capacity(formatted.len()));
+            plain.extend(vt100::capture::basic_formatted_to_plain(&formatted));
+            history.push(&plain);
+        }
+    }
+}
 
 const DRAIN_BUDGET: Duration = Duration::from_millis(2);
 
 /// Never use a partially updated screen after an unwinding panic. Discard
 /// the parser and let the session owner close the PTY on the resulting error.
 /// This boundary requires unwinding and cannot contain process aborts.
-struct Emulator(Option<vt100::Parser>);
+struct Emulator(Option<vt100::Parser<Capture>>);
 
 impl Emulator {
     fn new(rows: NonZeroU16, cols: NonZeroU16) -> Result<Self> {
-        catch_unwind(|| Self(Some(vt100::Parser::new(rows, cols, 0))))
-            .map_err(|_| anyhow::anyhow!("terminal emulator initialization failed"))
+        catch_unwind(|| {
+            Self(Some(vt100::Parser::new_with_callbacks(
+                rows,
+                cols,
+                0,
+                Capture::default(),
+            )))
+        })
+        .map_err(|_| anyhow::anyhow!("terminal emulator initialization failed"))
     }
 
-    fn with<T>(&mut self, op: impl FnOnce(&mut vt100::Parser) -> T) -> Result<T> {
+    fn with<T>(&mut self, op: impl FnOnce(&mut vt100::Parser<Capture>) -> T) -> Result<T> {
         let parser = self.0.as_mut().context("terminal emulator unavailable")?;
         // The parser and its pending input both belong to this PTY. After
         // an unwind neither will be used again. Keep the payload out of
@@ -245,6 +275,29 @@ impl Terminal {
         }
     }
 
+    /// The buffer belongs to this attachment. A rekey preserves it.
+    pub(super) fn scrollback(&mut self, requested: u64) -> Option<&mut Scrollback> {
+        let capture = &mut self.emulator.0.as_mut()?.callbacks_mut().0;
+        if requested == 0 {
+            capture.get_or_insert_with(Scrollback::default);
+        }
+        capture.as_mut()
+    }
+
+    pub(super) fn scroll_end(&self) -> u64 {
+        self.emulator
+            .0
+            .as_ref()
+            .and_then(|parser| parser.callbacks().0.as_ref())
+            .map_or(0, Scrollback::end)
+    }
+
+    pub(super) fn forget_scrollback(&mut self) {
+        if let Some(parser) = &mut self.emulator.0 {
+            parser.callbacks_mut().0 = None;
+        }
+    }
+
     pub fn signals(&self) -> &TerminalSignals {
         self.signals.signals()
     }
@@ -363,7 +416,7 @@ enum Drain {
 /// time after each byte. One parser operation can still overrun this
 /// cooperative budget.
 fn drain(
-    parser: &mut vt100::Parser,
+    parser: &mut vt100::Parser<impl vt100::Callbacks>,
     signals: &mut SignalParser,
     resume: Option<(&ResumeSession, u64)>,
     reader: &mut impl BufRead,
@@ -530,6 +583,34 @@ mod tests {
         let count = term.input(next.pending().unwrap())?;
         next.written(count, Duration::ZERO)?;
         assert_eq!(next.accepted(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn scrollback_tracks_primary_screen_rows_across_untrusted_output_and_resize() -> Result<()> {
+        let (cols, rows) = dimensions(12, 2)?;
+        let mut em = Emulator::new(rows, cols)?;
+        em.with(|parser| {
+            parser.process(b"before\r\nopt-in\r\n\x1b[2J\x1b[H");
+            parser.callbacks_mut().0 = Some(Scrollback::default());
+            parser.process(b"\x1b[?1049hprivate\r\nprivate\r\nprivate\r\n\x1b[?1049l");
+            parser.process(
+                "\x1b[31m界\x1b[0m\x1b]52;c;secret\x07\r\nsame\r\nsame\r\nlast".as_bytes(),
+            );
+            parser.set_size(1.try_into().unwrap(), cols);
+            let mut rows = String::new();
+            parser
+                .callbacks()
+                .0
+                .as_ref()
+                .unwrap()
+                .reply(0, |c| {
+                    rows.push_str(c.text);
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+            assert_eq!(rows, "界\nsame\nsame\n");
+        })?;
         Ok(())
     }
 

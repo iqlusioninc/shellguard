@@ -58,6 +58,7 @@ impl Sessions {
             | Msg::Resize(scope, ..)
             | Msg::Pull(scope, _)
             | Msg::SignalsAck(scope, _)
+            | Msg::ScrollPull(scope, ..)
             | Msg::Pipe(scope, _)
             | Msg::Close(scope)
             | Msg::Detach(scope) => scope,

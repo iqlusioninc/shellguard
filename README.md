@@ -912,8 +912,14 @@ fixed timers. It has no local echo prediction or Mosh wire compatibility.
   verification, revocation list, PAM integration, or account switching.
   Certificate expiry stops attachment I/O and handovers. A valid new
   certificate for the same subject can resume a surviving shell.
-- Terminal support is limited to 200 columns by 80 rows with no scrollback
-  synchronization. The emulator reproduces cells, cursor, attributes,
+- Terminal support is limited to 200 columns by 80 rows.
+  The interactive `sg` client requests only the live screen. Clients such
+  as the multiplexer can explicitly subscribe to [scrolled rows](docs/PROTOCOL.md#primary-screen-scrollback)
+  with `Terminal::enable_scrollback` and receive them through
+  `accept_with_scrollback`. The daemon keeps at most 4,096 rows and
+  256 KiB per subscribed attachment. A resume starts fresh. This can
+  expose text cleared from the screen while the viewer was connected.
+  The emulator reproduces cells, cursor, attributes,
   application keypad and cursor modes, and bracketed paste. Large pastes
   are limited by stop-and-wait latency and the local TTY's finite buffer.
 - Interactive login suppresses echo while awaiting authentication. Queued
