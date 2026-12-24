@@ -100,6 +100,7 @@ impl Trace {
             && let Msg::Input(scope, ..)
             | Msg::Resize(scope, ..)
             | Msg::Pull(scope, _)
+            | Msg::HistoryPull(scope, _)
             | Msg::Detach(scope)
             | Msg::Close(scope) = msg
         {
@@ -399,6 +400,7 @@ async fn welcome_boundary(target: Target) -> Result<()> {
                 Msg::Input(s, ..)
                 | Msg::Resize(s, ..)
                 | Msg::Pull(s, _)
+                | Msg::HistoryPull(s, _)
                 | Msg::Detach(s)
                 | Msg::Close(s)
                     if outbound =>

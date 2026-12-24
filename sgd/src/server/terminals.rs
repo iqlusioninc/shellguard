@@ -11,8 +11,9 @@ pub(super) use pty::ResumePrograms;
 use pty::Terminal;
 pub(crate) use pty::configure;
 use shellguard_protocol::{
-    MAX_SHELLS, SessionInfo, SessionList, SessionName,
+    MAX_INPUT, MAX_SHELLS, SessionInfo, SessionList, SessionName,
     display::Screens,
+    history::{MAX_LINES, Pull},
     jobs::{JobRef, Request, State},
 };
 use shellguard_server::session::{
@@ -26,6 +27,7 @@ pub(super) struct Table {
     // Keep the allocator even when the last shell is removed.
     instances: Instances,
     entries: Vec<Shell>,
+    scrollback_lines: u16,
 }
 
 struct Shell {
@@ -49,6 +51,8 @@ struct Driver {
     screens: Screens,
     acked_signals: u64,
     next_signals: Instant,
+    history: Option<Pull>,
+    next_history: Instant,
 }
 
 impl Driver {
@@ -103,6 +107,8 @@ impl Table {
         driver.screens = Screens::default();
         driver.acked_signals = 0;
         driver.next_signals = Instant::now();
+        driver.history = None;
+        driver.next_history = Instant::now();
         true
     }
 
@@ -164,7 +170,14 @@ impl Table {
             .instances
             .allocate()
             .ok_or_else(|| anyhow::anyhow!("terminal identities exhausted"))?;
-        let terminal = Terminal::spawn(cols, rows, reaper, &grant.validity, programs)?;
+        let terminal = Terminal::spawn(
+            cols,
+            rows,
+            reaper,
+            &grant.validity,
+            programs,
+            self.scrollback_lines,
+        )?;
         self.entries.push(Shell::new(
             instance,
             Some(job),
@@ -231,6 +244,8 @@ impl Shell {
             screens: Screens::default(),
             acked_signals: 0,
             next_signals: Instant::now(),
+            history: None,
+            next_history: Instant::now(),
         });
         Ok(())
     }
@@ -271,6 +286,11 @@ impl Shell {
 }
 
 impl Sessions {
+    /// Only the listener chooses retention. Viewer requests can narrow it.
+    pub(crate) fn set_scrollback_lines(&mut self, lines: u16) {
+        self.terminals.scrollback_lines = lines.min(MAX_LINES);
+    }
+
     pub(super) fn login_terminal(&mut self, permit: Admitted) -> Result<Admission> {
         let OwnerRequest {
             owner,
@@ -306,6 +326,7 @@ impl Sessions {
                         &self.reaper,
                         &channel.validity,
                         &self.resume_programs,
+                        table.scrollback_lines,
                     ) {
                         Ok(terminal) => terminal,
                         Err(error) => {
@@ -414,6 +435,11 @@ impl Sessions {
         let Some(driver) = &mut shell.driver else {
             return Ok(());
         };
+        if let Msg::HistoryPull(_, pull) = &msg
+            && (!pull.valid() || driver.history.is_some_and(|p| p.lines != pull.lines))
+        {
+            return Ok(());
+        }
         driver.channel.confirmed = true;
         shell.session.contact(shell.started.elapsed());
         match msg {
@@ -479,6 +505,28 @@ impl Sessions {
                         .send(link, Msg::Signals(channel.scope, sigs.clone()))?;
                     driver.next_signals = now + Duration::from_millis(180);
                 }
+                // Reuse screen traffic for change notifications. Only the
+                // explicit history request below can select row contents.
+                if let Some(info) = driver.history
+                    && now >= driver.next_history
+                {
+                    driver.next_history = now + Duration::from_millis(180);
+                    if let Err(error) = shell.history_reply(link, info) {
+                        eprintln!("terminal history: {error}");
+                        return self.finish_terminal(index, link);
+                    }
+                }
+            }
+            Msg::HistoryPull(_, pull) => {
+                driver.history = Some(Pull {
+                    lines: pull.lines,
+                    known: pull.known,
+                    ..Pull::default()
+                });
+                if let Err(error) = shell.history_reply(link, pull) {
+                    eprintln!("terminal history: {error}");
+                    return self.finish_terminal(index, link);
+                }
             }
             Msg::SignalsAck(_, rev) => {
                 if rev > driver.acked_signals && rev <= shell.terminal.signals().rev {
@@ -506,6 +554,25 @@ impl Sessions {
 }
 
 impl Shell {
+    // The original Record selected this shell. Build one bounded packet,
+    // then check the same driver again immediately before disclosure.
+    fn history_reply(&mut self, link: &mut ServerLink, pull: Pull) -> Result<()> {
+        let Some(driver) = &self.driver else {
+            return Ok(());
+        };
+        let mut out = [0; MAX_INPUT];
+        if driver.live(&self.instance)
+            && let Some(frame) = self.terminal.history(pull, &mut out)?
+            && driver.live(&self.instance)
+        {
+            let channel = &driver.channel;
+            channel
+                .binding
+                .send(link, Msg::HistoryFrame(channel.scope, frame))?;
+        }
+        Ok(())
+    }
+
     fn acknowledge(&self, link: &mut ServerLink) -> Result<()> {
         if let Some(driver) = &self.driver
             && driver.live(&self.instance)

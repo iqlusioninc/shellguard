@@ -15,6 +15,16 @@ impl Sessions {
     }
 }
 
+fn subscribe(scope: Scope) -> Msg<'static> {
+    Msg::HistoryPull(
+        scope,
+        Pull {
+            lines: 64,
+            ..Pull::default()
+        },
+    )
+}
+
 fn test_sessions() -> Result<Sessions> {
     let mut sessions = Sessions::default();
     for number in 1..=2 {
@@ -344,6 +354,7 @@ fn stale_records_cannot_confirm_or_change_the_current_attachment() -> Result<()>
             Msg::Resize(scope, 1, 80, 24),
             Msg::Input(scope, 1, b"x"),
             Msg::Pull(scope, Default::default()),
+            subscribe(scope),
             Msg::SignalsAck(scope, 1),
             Msg::Detach(scope),
             Msg::Close(scope),
@@ -561,6 +572,7 @@ fn deferred(target: Target) -> Result<()> {
         INITIAL,
         Msg::Pull(INITIAL, Default::default()),
     );
+    let history = dispatch::Record::fixture(&s.terminals, path, INITIAL, subscribe(INITIAL));
     let proposed = Move::fixture(
         &s.active().unwrap().key,
         INITIAL,
@@ -589,6 +601,8 @@ fn deferred(target: Target) -> Result<()> {
     );
     s.receive_terminal(&mut link, input)?;
     s.receive_terminal(&mut link, pull)?;
+    s.receive_terminal(&mut link, history)?;
+    assert_eq!(link.history_attempts, usize::from(original));
     assert_eq!(
         s.terminals.entries[0].terminal.input_attempts,
         usize::from(original)
@@ -645,11 +659,14 @@ fn rekey_preserves_queued_bytes_but_retires_unsubmitted_records() -> Result<()> 
         INITIAL,
         Msg::Pull(INITIAL, Default::default()),
     );
+    let history = dispatch::Record::fixture(&s.terminals, a, INITIAL, subscribe(INITIAL));
     let session = &mut s.terminals.entries[1].session;
     assert!(session.queue(1, b"xy"));
     session.written(1, Duration::ZERO)?;
     assert!(s.try_move(INITIAL.id, a, 0, b));
     s.receive_terminal(&mut link, pull)?;
+    s.receive_terminal(&mut link, history)?;
+    assert_eq!(link.history_attempts, 0);
     assert_eq!(link.frame_attempts, 0);
     let shell = &mut s.terminals.entries[1];
     assert_eq!(shell.session.pending(), Some(&b"y"[..]));

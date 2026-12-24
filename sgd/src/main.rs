@@ -100,6 +100,9 @@ struct Cli {
     /// Bounded FIFO retention per output stream for the observer (960..=1048576).
     #[arg(long, requires = "output_observer", default_value_t = 65536, value_parser = clap::value_parser!(u32).range(960..=1_048_576))]
     observe_bytes: u32,
+    /// Retain up to this many primary-screen rows per PTY (0 disables, maximum 4096).
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u16).range(0..=4096))]
+    scrollback_lines: u16,
     /// Accept OSC 7577 resume hints for this exact program ID. Repeat to
     /// allow more IDs. Ordinary PTYs only. This never launches a program.
     #[arg(long, value_name = "ID", value_parser = resume_id)]
@@ -436,6 +439,7 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("invalid listener mode"),
     };
 
+    sessions.set_scrollback_lines(cli.scrollback_lines);
     if cli.jobs {
         let reader = policy.reader;
         let observer = policy.observer;
@@ -514,6 +518,13 @@ fn handshake_selection() {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrollback_is_bounded_and_opt_in() {
+        assert_eq!(Cli::try_parse_from(["sgd"]).unwrap().scrollback_lines, 0);
+        assert!(Cli::try_parse_from(["sgd", "--scrollback-lines", "4096"]).is_ok());
+        assert!(Cli::try_parse_from(["sgd", "--scrollback-lines", "4097"]).is_err());
+    }
 
     #[test]
     fn resume_hints_require_explicit_local_ids_and_an_ordinary_listener() {

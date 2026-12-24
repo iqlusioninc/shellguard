@@ -4,7 +4,7 @@ use super::{Cancellation, Decision, Link, random, session::Attachment};
 use crate::{
     client::{
         activity::Activity,
-        terminal::{Action, Detach, Event as Update, Record, Terminal},
+        terminal::{Action, Detach, Event as Update, Record, Scrollback, Terminal},
     },
     protocol::{Hash, Msg, SessionRequest, jobs::Request, parse},
     render,
@@ -48,6 +48,21 @@ pub trait Host {
     fn input(&mut self) -> Result<Option<Input>>;
     /// Consume a complete update or replace an older pending screen.
     fn event(&mut self, event: Event) -> Result<()>;
+    /// Maximum rows to cache. Sampled once at login. Zero sends no requests.
+    fn scrollback_lines(&self) -> u16 {
+        0
+    }
+    /// Desired depth from the live grid. Wake the driver via [Host::ready]
+    /// when it changes. Zero subscribes to bounds without fetching text.
+    fn scrollback_depth(&self) -> u16 {
+        0
+    }
+    /// Borrow the current window after a change. Invalidate local copies
+    /// on generation changes, eviction, and when [Shell::run] returns.
+    /// Treat this as display data, never as terminal commands.
+    fn scrollback(&mut self, _view: &Scrollback) -> Result<()> {
+        Ok(())
+    }
     /// Wake for possible input or a local resize. A host with no
     /// independent input wakes can rely on protocol timers.
     fn ready(&mut self) -> impl Future<Output = Result<()>> + Send {
@@ -92,7 +107,12 @@ impl Shell {
     pub async fn run(self, host: &mut impl Host) -> Result<End> {
         let Self(mut a) = self;
         let start = Instant::now();
-        let mut shell = Terminal::new(a.id, a.point.binding, Duration::ZERO);
+        let mut shell = Terminal::with_scrollback(
+            a.id,
+            a.point.binding,
+            Duration::ZERO,
+            host.scrollback_lines(),
+        );
         let mut resize = None;
         a.stop.check()?;
         host.event(Event::Activity(Activity::interactive()))?;
@@ -141,9 +161,17 @@ impl Shell {
                         moved?;
                     }
                     shell.moved(a.point, start.elapsed());
+                    a.stop.check()?;
+                    if shell.scrollback_changed() {
+                        host.scrollback(shell.scrollback())?;
+                    }
                     continue;
                 }
                 Action::Ready => {
+                    if shell.scrollback_changed() {
+                        host.scrollback(shell.scrollback())?;
+                    }
+                    shell.request_scrollback(host.scrollback_depth());
                     if !shell.pending()
                         && let Some(input) = host.input()?
                     {

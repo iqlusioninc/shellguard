@@ -171,6 +171,10 @@ pub enum Msg<'a> {
     Signals(Scope, crate::signals::TerminalSignals),
     /// Acknowledge the most recent terminal signal revision.
     SignalsAck(Scope, u64),
+    /// Subscribe to scrollback bounds or request a page of physical rows.
+    HistoryPull(Scope, crate::history::Pull),
+    /// Updated scrollback bounds with an optional page of plain text.
+    HistoryFrame(Scope, #[serde(borrow)] crate::history::Frame<'a>),
 }
 
 /// A viewer's progress on a screen transfer. Start with [`Request::default`]

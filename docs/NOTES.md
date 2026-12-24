@@ -34,9 +34,11 @@ command semantics. Never carry an uncertain command to a new attachment.
 The client pulls changes. If the two images share a prefix and suffix, the
 server sends the middle and the lengths needed to splice it into the old
 image. Losing the base just costs one full image. The viewer checks the
-reconstructed image before repainting. Scrollback, speculative local echo,
-and adaptive congestion control remain open. This is a separate protocol
-from Mosh, so there is no need to reuse Mosh's packet cipher or add OCB.
+reconstructed image before repainting. An embedded viewer can separately
+[pull retained rows](PROTOCOL.md#scrollback) from an opted-in listener.
+Speculative local echo and adaptive congestion control remain open.
+This is a separate protocol from Mosh, so there is no need to reuse
+Mosh's packet cipher or add OCB.
 
 ## Replacing ProxyJump
 

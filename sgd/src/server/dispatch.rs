@@ -57,6 +57,7 @@ impl Sessions {
             Msg::Input(scope, ..)
             | Msg::Resize(scope, ..)
             | Msg::Pull(scope, _)
+            | Msg::HistoryPull(scope, _)
             | Msg::SignalsAck(scope, _)
             | Msg::Pipe(scope, _)
             | Msg::Close(scope)
