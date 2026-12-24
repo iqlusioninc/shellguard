@@ -15,7 +15,7 @@ name = "sgd"
 path = "src/main.rs"
 
 [features]
-network = ["shellguard-network/services"]
+network = ["shellguard-network/services", "dep:tempfile"]
 ml-kem = ["shellguard-protocol/ml-kem"]
 
 [dependencies]
@@ -30,8 +30,12 @@ rustix = { workspace = true, features = ["fs", "net", "process", "pty", "stdio",
 shellguard-protocol = { workspace = true, features = ["std", "terminal"] }
 shellguard-server = { workspace = true, features = ["terminal"] }
 signal-hook.workspace = true
+tempfile = { workspace = true, optional = true }
 vt100.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 serde_json.workspace = true

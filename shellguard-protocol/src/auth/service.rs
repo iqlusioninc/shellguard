@@ -5,7 +5,7 @@
 //! the responder by its WireGuard device pin. Neither a port nor an SSH
 //! certificate on its own suffices to open a host socket.
 
-use super::{Authority, CertType, Certificate, Encode, Identity, Owner};
+use super::{Authority, CertType, Certificate, CertificateFlags, Encode, Identity, Owner};
 use crate::{
     Hash, Id, keys,
     network::{Connections, Endpoint, Permission, Permissions},
@@ -82,7 +82,7 @@ impl ServiceRequest<'_> {
             cert.cert_type() == CertType::User && cert.critical_options().is_empty(),
             "expected an SSH user certificate without critical options"
         );
-        let grants = permissions(cert, self.user);
+        let grants = permissions(cert, self.user)?;
         ensure!(
             grants.allows(self.operation.permission()),
             "certificate does not authorize this service"
@@ -91,17 +91,17 @@ impl ServiceRequest<'_> {
     }
 }
 
-fn permissions(cert: &Certificate, user: &str) -> Permissions {
-    let empty = |key: &str| cert.extensions().get(key).is_some_and(String::is_empty);
-    let (account, pty) = super::account_facts(cert, user);
-    Permissions {
+fn permissions(cert: &Certificate, user: &str) -> Result<Permissions> {
+    let flags = CertificateFlags::read(cert)?;
+    let (account, pty) = flags.account_facts(user);
+    Ok(Permissions {
         account,
         dedicated: cert.valid_principals() == [format!("shellguard-network:{user}")],
         pty,
-        forward: empty("permit-port-forwarding"),
-        upload: empty("permit-upload@shellguard.sh"),
-        download: empty("permit-download@shellguard.sh"),
-    }
+        forward: flags.empty.contains("permit-port-forwarding"),
+        upload: flags.empty.contains("permit-upload@shellguard.sh"),
+        download: flags.empty.contains("permit-download@shellguard.sh"),
+    })
 }
 
 /// Context for a single proof. Always supply the locally observed
@@ -452,16 +452,16 @@ impl UnixServiceRequest<'_> {
             cert.cert_type() == CertType::User && cert.critical_options().is_empty(),
             "expected an SSH user certificate without critical options"
         );
-        let (account, _) = super::account_facts(cert, self.user);
+        let flags = CertificateFlags::read(cert)?;
+        let (account, _) = flags.account_facts(self.user);
         let dedicated = cert.valid_principals() == [format!("shellguard-network:{}", self.user)];
-        let empty = |key: &str| cert.extensions().get(key).is_some_and(String::is_empty);
-        let unix = empty("permit-unix-forwarding@shellguard.sh");
+        let unix = flags.empty.contains("permit-unix-forwarding@shellguard.sh");
         let permitted = match self.operation {
             UnixOperation::Local | UnixOperation::Remote => unix,
-            UnixOperation::Agent(_) => empty("permit-agent-forwarding"),
+            UnixOperation::Agent(_) => flags.empty.contains("permit-agent-forwarding"),
             UnixOperation::UnixToTcp { port: 0, .. } => false,
             UnixOperation::TcpToUnix { .. } | UnixOperation::UnixToTcp { .. } => {
-                unix && empty("permit-port-forwarding")
+                unix && flags.empty.contains("permit-port-forwarding")
             }
         };
         ensure!(
@@ -614,7 +614,10 @@ impl UnixKind for AgentForward {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{SessionRequest, auth::Algorithm};
+    use crate::{
+        SessionRequest,
+        auth::{Algorithm, tests::nest_empty_flag},
+    };
     use ssh_key::{HashAlg, PrivateKey, certificate::Builder, private::Ed25519Keypair};
 
     fn challenge(operation: Operation) -> ServiceChallenge<'static> {
@@ -631,8 +634,12 @@ mod tests {
         }
     }
 
+    fn issuer() -> PrivateKey {
+        Ed25519Keypair::from_seed(&[5; 32]).into()
+    }
+
     fn issue(name: &str, extensions: &[(&str, &str)]) -> Result<(Identity, Authority)> {
-        let ca: PrivateKey = Ed25519Keypair::from_seed(&[5; 32]).into();
+        let ca = issuer();
         let user: PrivateKey = Ed25519Keypair::from_seed(&[6; 32]).into();
         let mut cert = Builder::new([9; 32], user.public_key(), 0, u64::MAX)?;
         cert.valid_principal(name)?;
@@ -895,6 +902,63 @@ mod tests {
 
     fn agent(count: u16) -> UnixOperation {
         UnixOperation::Agent(Connections::new(count).unwrap())
+    }
+
+    #[test]
+    fn nested_empty_strings_cannot_grant_service_permissions() -> Result<()> {
+        let tcp = "permit-port-forwarding";
+        let unix = "permit-unix-forwarding@shellguard.sh";
+        let ssh_agent = "permit-agent-forwarding";
+        let upload = "permit-upload@shellguard.sh";
+        let download = "permit-download@shellguard.sh";
+        let flags = [tcp, unix, ssh_agent, upload, download];
+        for nested in flags {
+            let (mut id, ca) = issue("shellguard-network:alice", &flags.map(|flag| (flag, "")))?;
+            nest_empty_flag(&mut id, &issuer(), nested)?;
+            // Bypass the client's policy when producing each proof so the
+            // server must check the signed payload independently.
+            for (op, required) in [
+                (Operation::Local(0, 3000), tcp),
+                (Operation::Upload(4), upload),
+                (Operation::Download(4), download),
+            ] {
+                let ctx = challenge(op);
+                assert_eq!(id.sign_service(&ctx).is_ok(), nested != required);
+                let proof = id.sign_transcript(NAMESPACE, &ctx.transcript(&id.certificate)?)?;
+                let accepted = match op {
+                    Operation::Local(..) | Operation::Remote(..) => {
+                        ca.verify_forward(ctx, &proof).is_ok()
+                    }
+                    Operation::Upload(_) => ca.verify_upload(ctx, &proof).is_ok(),
+                    Operation::Download(_) => ca.verify_download(ctx, &proof).is_ok(),
+                };
+                assert_eq!(accepted, nested != required, "{nested}, {op:?}");
+            }
+            let mixed = UnixOperation::TcpToUnix {
+                client_listens: true,
+                port: 0,
+            };
+            for (op, expected) in [
+                (UnixOperation::Local, nested != unix),
+                (agent(8), nested != ssh_agent),
+                (mixed, nested != tcp && nested != unix),
+            ] {
+                let ctx = unix_challenge(op);
+                assert_eq!(id.sign_unix_service(&ctx).is_ok(), expected);
+                let proof = id.sign_transcript(NAMESPACE, &ctx.transcript(&id.certificate)?)?;
+                let accepted = match op {
+                    UnixOperation::Local | UnixOperation::Remote => {
+                        ca.verify_unix_forward(ctx, &proof).is_ok()
+                    }
+                    UnixOperation::Agent(_) => ca.verify_agent(ctx, &proof).is_ok(),
+                    UnixOperation::TcpToUnix { .. } | UnixOperation::UnixToTcp { .. } => {
+                        ca.verify_mixed_forward(ctx, &proof).is_ok()
+                    }
+                };
+                assert_eq!(accepted, expected, "{nested}, {op:?}");
+            }
+        }
+        Ok(())
     }
 
     #[test]

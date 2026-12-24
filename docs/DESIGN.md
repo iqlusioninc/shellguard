@@ -212,6 +212,17 @@ govern the relay, even if the initiating shell detaches or exits. Shell
 access to a live socket follows Unix permissions, including after another
 login under that account. The privsep worker receives no agent setting.
 
+In [workspace mode](NETWORK.md#switch-agents-on-resume), the shell owns
+one private directory for its lifetime. The authenticated driver owns the
+socket listener and streams. The login CA can select one operator-approved
+label per certificate. The subject signs the exact certificate on New or
+Resume. The daemon waits for a valid PTY record on that attachment before
+binding the socket. It checks the certificate interval before each relay
+read and write. Retirement cancels pending work and removes the listener
+before another driver can use that name. A verified move of the same
+driver preserves the route. This limits the lifetime of the local relay.
+The same-UID trust assumption also applies to the backend sockets.
+
 By default, Linux `sgd` sets and verifies [`no_new_privs`](PRIVSEP.md#privileges-of-retained-jobs)
 before handling any requests. The local `--no-new-privs=false` option
 leaves the bit unset in the job lineage. It cannot clear an inherited bit.
@@ -252,11 +263,10 @@ retiring all existing jobs. There is no online certificate revocation
 check. The private [status reader](#one-operation-per-listener) has an
 independent local grant.
 
-The implementation checks for empty text. The current certificate
-decoder maps both a flag and a nested empty SSH string to that value.
-Only the flag meets the [V0.1 admission rule](PROTOCOL.md#admission).
-The [proposed authorizer](PRIVSEP.md#admission-under-v01) needs the
-original payload to enforce it.
+The certificate decoder maps both a flag and a nested empty SSH string
+to empty text. The verifier reads the original signed extension lengths
+and matches the names against the decoded map. Only a zero-byte flag
+meets the [V0.1 admission rule](PROTOCOL.md#admission).
 
 The issuer and subject can each use any of the seven algorithms in the
 [key table](../README.md#login-keys-and-user-cas).

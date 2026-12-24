@@ -1339,6 +1339,7 @@ dependencies = [
  "shellguard-protocol",
  "shellguard-server",
  "signal-hook",
+ "tempfile",
  "tokio",
  "zeroize",
 ]

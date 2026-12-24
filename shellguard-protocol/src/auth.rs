@@ -23,8 +23,9 @@
 //!    devices has a different binding. Keep this entire login on the original
 //!    binding, including [proof retries](crate::proof::missing) and the reply.
 //! 2. The listener supplies its **own** account name, binding, stored challenge,
-//!    and typed request to [`Authority::verify_with_validity`]. This checks
-//!    both signatures and returns the subject and the certificate interval.
+//!    and typed request to [`Authority::verify_owner`]. This checks both
+//!    signatures and returns the subject, certificate interval and any
+//!    signed workspace label for the shell.
 //!    The experimental jobs reader has a separate [status check](Authority::verify_status).
 //! 3. Before acting on a deferred result, the listener checks the time,
 //!    binding, and job policy again. A successful `List` returns an inventory.
@@ -44,12 +45,13 @@
 pub mod service;
 
 use crate::{
-    SessionRequest,
+    SessionName, SessionRequest,
     jobs::{JobRef, Request},
     proof::{MAX_PROOF, NAMESPACE, message},
 };
 
 use std::{
+    collections::BTreeSet,
     fs::File,
     ops::Range,
     path::Path,
@@ -71,6 +73,21 @@ use ssh_key::{
 /// checks. A different subject with the same account name has a different
 /// fingerprint.
 pub type Owner = Fingerprint;
+
+/// The subject, lifetime, and optional agent selector from one verified login.
+/// A workspace is a label for local policy. It cannot select a socket path.
+#[non_exhaustive]
+pub struct VerifiedLogin {
+    pub subject: Owner,
+    pub validity: Range<u64>,
+    pub agent_workspace: Option<SessionName>,
+}
+
+impl VerifiedLogin {
+    fn subject_and_validity(self) -> (Fingerprint, Range<u64>) {
+        (self.subject, self.validity)
+    }
+}
 
 /// Check whether ShellGuard accepts the algorithm for a login key or its issuer.
 ///
@@ -221,13 +238,68 @@ fn valid_account(user: &str) -> bool {
     !user.is_empty() && !user.contains([':', '\0'])
 }
 
-fn account_facts(cert: &Certificate, user: &str) -> (bool, bool) {
-    let account = cert.valid_principals().iter().any(|name| name == user);
-    let pty = cert
-        .extensions()
-        .get("permit-pty")
-        .is_some_and(String::is_empty);
-    (account, pty)
+// ssh-key 0.7.1 represents both a zero-byte flag and a nested empty SSH
+// string as empty text. Its certificate encoder preserves the original
+// signed bytes. Check the payload lengths once against the ordered map.
+struct CertificateFlags<'a> {
+    cert: &'a Certificate,
+    empty: BTreeSet<&'a str>,
+}
+
+impl<'a> CertificateFlags<'a> {
+    fn read(cert: &'a Certificate) -> Result<Self> {
+        let bytes = cert.to_bytes()?;
+        let mut reader = Decoder::from_bytes(&bytes)?;
+        reader.drain_prefixed()?; // certificate algorithm
+        reader.drain_prefixed()?; // nonce
+        ssh_key::public::KeyData::decode_as(&mut reader, cert.algorithm())?;
+        reader.drain(8 + 4)?; // serial and type
+        reader.drain_prefixed()?; // key ID
+        reader.drain_prefixed()?; // principals
+        reader.drain(8 + 8)?; // validity
+        reader.drain_prefixed()?; // critical options
+        reader.read_prefixed(|extensions| {
+            let mut empty = BTreeSet::new();
+            for name in cert.extensions().keys() {
+                ensure!(
+                    String::decode(extensions)? == *name,
+                    "extension name mismatch"
+                );
+                if extensions.drain_prefixed()? == 0 {
+                    empty.insert(name.as_str());
+                }
+            }
+            Ok(Self { cert, empty })
+        })
+    }
+
+    fn account_facts(&self, user: &str) -> (bool, bool) {
+        let account = self.cert.valid_principals().iter().any(|name| name == user);
+        (account, self.empty.contains("permit-pty"))
+    }
+
+    fn agent_workspace(&self) -> Result<Option<SessionName>> {
+        let mut workspace = None;
+        for name in self.cert.extensions().keys() {
+            ensure!(
+                name != "agent-workspace@shellguard.sh",
+                "missing agent workspace label"
+            );
+            if let Some(selector) = name.strip_prefix("agent-workspace-") {
+                ensure!(workspace.is_none(), "multiple agent workspaces");
+                let label = selector
+                    .strip_suffix("@shellguard.sh")
+                    .and_then(|label| label.parse().ok())
+                    .context("invalid agent workspace label")?;
+                ensure!(
+                    self.empty.contains(name.as_str()),
+                    "expected an empty workspace flag"
+                );
+                workspace = Some(label);
+            }
+        }
+        Ok(workspace)
+    }
 }
 
 /// The server's pinned OpenSSH user CA.
@@ -272,6 +344,8 @@ impl Authority {
     /// verify at 109 and expire before an asynchronous result is applied.
     /// Check again at admission and on live access. The elapsed-time limit
     /// on proof delivery uses a separate monotonic clock.
+    /// Use [`Self::verify_owner`] to retain the workspace label if the
+    /// listener supports routing a shell's agent.
     ///
     /// # Errors
     ///
@@ -286,6 +360,22 @@ impl Authority {
         proof: &[u8],
         request: SessionRequest,
     ) -> Result<(Owner, Range<u64>)> {
+        self.verify_owner(binding, challenge, user, proof, request)
+            .map(VerifiedLogin::subject_and_validity)
+    }
+
+    /// Perform the same checks as [`Self::verify_with_validity`] and retain
+    /// the agent workspace from the exact certificate signed by the subject.
+    /// Only a new shell or a resume may carry a workspace. The listener must
+    /// still check the live exchange, ownership, and its own workspace policy.
+    pub fn verify_owner(
+        &self,
+        binding: &[u8; 32],
+        challenge: &[u8; 32],
+        user: &str,
+        proof: &[u8],
+        request: SessionRequest,
+    ) -> Result<VerifiedLogin> {
         ensure!(
             !matches!(
                 request,
@@ -317,6 +407,7 @@ impl Authority {
             proof,
             SessionRequest::Jobs(Request::Status(job)),
         )
+        .map(VerifiedLogin::subject_and_validity)
     }
 
     /// Verify only a signed Observe request. The returned subject still needs
@@ -338,6 +429,7 @@ impl Authority {
             proof,
             SessionRequest::Jobs(Request::Observe(job, offsets)),
         )
+        .map(VerifiedLogin::subject_and_validity)
     }
 
     fn verify_proof(
@@ -347,8 +439,9 @@ impl Authority {
         user: &str,
         proof: &[u8],
         request: SessionRequest,
-    ) -> Result<(Fingerprint, Range<u64>)> {
-        self.verify_signed(
+    ) -> Result<VerifiedLogin> {
+        let mut workspace = None;
+        let (subject, validity) = self.verify_signed(
             proof,
             NAMESPACE,
             |cert| {
@@ -367,17 +460,26 @@ impl Authority {
                     );
                 } else {
                     // Even a pipe command requires the normal PTY grant.
-                    let (account, pty) = account_facts(cert, user);
+                    let flags = CertificateFlags::read(cert)?;
+                    let (account, pty) = flags.account_facts(user);
                     ensure!(
                         crate::proof::permits_shell(account, pty),
                         "expected an account certificate permitting a PTY"
                     );
+                    if matches!(request, SessionRequest::New(_) | SessionRequest::Resume(_)) {
+                        workspace = flags.agent_workspace()?;
+                    }
                 }
 
                 Ok(())
             },
             |certificate| message(binding, challenge, user, certificate, request),
-        )
+        )?;
+        Ok(VerifiedLogin {
+            subject,
+            validity,
+            agent_workspace: workspace,
+        })
     }
 
     // Share the issuer, subject, validity, and SSHSIG checks. The caller
@@ -585,7 +687,8 @@ mod tests {
                     Builder::new_with_random_nonce(&mut rng, key.public_key(), 0, u64::MAX)?;
                 grant
                     .valid_principal("alice")?
-                    .extension("permit-pty", "")?;
+                    .extension("permit-pty", "")?
+                    .extension("agent-workspace-build@shellguard.sh", "")?;
 
                 // Exercise the same OpenSSH file formats and trust checks as
                 // sg and sgd for every issuer and subject combination.
@@ -597,15 +700,16 @@ mod tests {
 
                 let proof = client.sign(&[4; 32], &[5; 32], "alice", SessionRequest::New(None))?;
                 eprintln!("CA {issuer}, user {subject}, proof {} bytes", proof.len());
-                let (owner, validity) = authority.verify_with_validity(
+                let login = authority.verify_owner(
                     &[4; 32],
                     &[5; 32],
                     "alice",
                     &proof,
                     SessionRequest::New(None),
                 )?;
-                assert_eq!(owner, key.public_key().fingerprint(HashAlg::Sha256));
-                assert_eq!(validity, 0..u64::MAX);
+                assert_eq!(login.subject, key.public_key().fingerprint(HashAlg::Sha256));
+                assert_eq!(login.validity, 0..u64::MAX);
+                assert_eq!(login.agent_workspace, Some("build".parse().unwrap()));
                 assert!(
                     authority
                         .verify(
@@ -631,6 +735,153 @@ mod tests {
             key: key(2),
             certificate: builder.sign(&key(3))?.to_bytes()?,
         })
+    }
+
+    fn workspace_identity(extensions: &[(&str, &str)]) -> Result<Identity> {
+        let mut cert = builder()?;
+        cert.valid_principal("alice")?.extension("permit-pty", "")?;
+        for &(name, value) in extensions {
+            cert.extension(name, value)?;
+        }
+        identity(cert)
+    }
+
+    #[test]
+    fn workspace_belongs_to_the_exact_certificate_and_shell_request() -> Result<()> {
+        let ca = authority(3);
+        let client = workspace_identity(&[("agent-workspace-dev_1.x-y@shellguard.sh", "")])?;
+        let other = workspace_identity(&[("agent-workspace-ops@shellguard.sh", "")])?;
+        let plain = workspace_identity(&[])?;
+        let verify =
+            |proof: &[u8], request| ca.verify_owner(&[4; 32], &[5; 32], "alice", proof, request);
+        let shell = "another".parse().unwrap();
+        for request in [
+            SessionRequest::New(Some(shell)),
+            SessionRequest::Resume(Some("another".parse().unwrap())),
+        ] {
+            let proof = client.sign(&[4; 32], &[5; 32], "alice", request)?;
+            let login = verify(&proof, request)?;
+            assert_eq!(login.agent_workspace, Some("dev_1.x-y".parse().unwrap()));
+            assert_eq!(
+                login.subject,
+                key(2).public_key().fingerprint(HashAlg::Sha256)
+            );
+            assert_eq!(login.validity, 0..u64::MAX);
+
+            // The CA signed both certificates for this same subject.
+            let mut swapped = other.certificate.encode_vec()?;
+            swapped.extend_from_slice(&proof[client.certificate.encoded_len()?..]);
+            assert!(verify(&swapped, request).is_err());
+
+            let proof = plain.sign(&[4; 32], &[5; 32], "alice", request)?;
+            assert!(verify(&proof, request)?.agent_workspace.is_none());
+        }
+        let (command, _) = crate::pipe::Command::encode(shell, &["true".into()], 60)?;
+        for request in [
+            SessionRequest::List,
+            SessionRequest::Exec(command),
+            SessionRequest::Jobs(Request::Window),
+        ] {
+            let proof = client.sign(&[4; 32], &[5; 32], "alice", request)?;
+            assert!(verify(&proof, request)?.agent_workspace.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn workspace_requires_one_empty_flag_with_a_session_label() -> Result<()> {
+        let ca = authority(3);
+        let valid = "agent-workspace-dev@shellguard.sh";
+        for extensions in [
+            &[("agent-workspace-@shellguard.sh", "")][..],
+            &[("agent-workspace@shellguard.sh", "")],
+            &[("agent-workspace-123@shellguard.sh", "")],
+            &[("agent-workspace-../agent@shellguard.sh", "")],
+            &[(
+                "agent-workspace-abcdefghijklmnopqrstuvwxyz1234567@shellguard.sh",
+                "",
+            )],
+            &[("agent-workspace-dev", "")],
+            &[("agent-workspace-dev@elsewhere", "")],
+            &[(valid, "data")],
+            &[(valid, ""), ("agent-workspace-other@shellguard.sh", "")],
+        ] {
+            let client = workspace_identity(extensions)?;
+            for request in [SessionRequest::New(None), SessionRequest::Resume(None)] {
+                let proof = client.sign(&[4; 32], &[5; 32], "alice", request)?;
+                assert!(
+                    ca.verify_with_validity(&[4; 32], &[5; 32], "alice", &proof, request)
+                        .is_err()
+                );
+            }
+            let request = SessionRequest::List;
+            let proof = client.sign(&[4; 32], &[5; 32], "alice", request)?;
+            assert!(
+                ca.verify_owner(&[4; 32], &[5; 32], "alice", &proof, request)?
+                    .agent_workspace
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
+
+    // Replace one zero-byte payload with a nested empty SSH string. Sign the
+    // changed certificate so issuer validation still succeeds independently.
+    pub(super) fn nest_empty_flag(
+        client: &mut Identity,
+        issuer: &impl ssh_key::SigningKey,
+        flag: &str,
+    ) -> Result<()> {
+        let bytes = &mut client.certificate;
+        let cert = Certificate::from_bytes(bytes)?;
+        bytes.truncate(bytes.len() - cert.signature().encoded_len_prefixed()?);
+        let map = cert.extensions().encode_vec()?;
+        let start = bytes.windows(map.len()).position(|s| s == map).unwrap();
+        let name = flag.encode_vec()?;
+        let value = start + map.windows(name.len()).position(|s| s == name).unwrap() + name.len();
+        // Four added bytes bring the new map payload up to the size of
+        // the previous map including its four-byte length prefix.
+        bytes[start..start + 4].copy_from_slice(&u32::try_from(map.len())?.to_be_bytes());
+        bytes.splice(value..value + 4, [0, 0, 0, 4, 0, 0, 0, 0]);
+        issuer.try_sign(bytes)?.encode_prefixed(bytes)?;
+        let cert = Certificate::from_bytes(bytes)?;
+        cert.validate_at(1, [&issuer.public_key().fingerprint(HashAlg::Sha256)])?;
+        assert!(cert.extensions()[flag].is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn login_checks_the_signed_payload_length_only_for_required_flags() -> Result<()> {
+        let workspace = "agent-workspace-dev@shellguard.sh";
+        let unrelated = "other@example.org";
+        let (command, _) =
+            crate::pipe::Command::encode("job".parse().unwrap(), &["true".into()], 60)?;
+        for flag in ["permit-pty", workspace, unrelated] {
+            let mut client = workspace_identity(&[(workspace, ""), (unrelated, "")])?;
+            nest_empty_flag(&mut client, &key(3), flag)?;
+            for request in [
+                SessionRequest::New(None),
+                SessionRequest::Resume(None),
+                SessionRequest::List,
+                SessionRequest::Exec(command),
+                SessionRequest::Jobs(Request::Window),
+            ] {
+                let proof = client.sign(&[4; 32], &[5; 32], "alice", request)?;
+                let result =
+                    authority(3).verify_owner(&[4; 32], &[5; 32], "alice", &proof, request);
+                let terminal =
+                    matches!(request, SessionRequest::New(_) | SessionRequest::Resume(_));
+                if flag == "permit-pty" || (terminal && flag == workspace) {
+                    assert!(result.is_err(), "{flag}, {request:?}");
+                } else {
+                    assert_eq!(
+                        result?.agent_workspace,
+                        terminal.then(|| "dev".parse().unwrap())
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     #[test]

@@ -326,8 +326,8 @@ subject key cannot transfer a retained V0.1 job.
 Check the exact certificate payload for `permit-pty`. A flag contains
 zero bytes. A nested empty SSH string contains four zero bytes and
 fails this check. The text view in [`ssh-key` 0.7.1][option-map] cannot
-distinguish these cases. Require a lossless option decoder before relying
-on this distinction. Reject unsupported critical options even when their
+distinguish these cases. Preserve the verifier's check of the original
+signed extension lengths. Reject unsupported critical options even when their
 binary payloads decode successfully.
 
 ### Optional jobs status reader

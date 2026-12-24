@@ -6,7 +6,7 @@
 
 use super::{Admission, OwnerRequest, ReplyPath, Validity};
 use shellguard_protocol::{
-    Id, SessionRequest,
+    Id, SessionName, SessionRequest,
     auth::{Authority, Owner},
     jobs::{JobRef, Request},
 };
@@ -105,7 +105,7 @@ pub(super) enum Access {
 
 /// Keep owner-only data out of the reader variant, even in transit.
 enum Intent {
-    Owner(SessionRequest, (u16, u16)),
+    Owner(SessionRequest, (u16, u16), Option<SessionName>),
     Status(JobRef),
     Observe(JobRef, [Option<u64>; 2]),
 }
@@ -160,12 +160,15 @@ impl Verified {
                 | Request::Recover(..)
                 | Request::Stop(_)
                 | Request::Discard(_),
-            ) => (
-                authority
-                    .verify_with_validity(&hash, nonce, user, bytes, proof.request)
-                    .ok()?,
-                Intent::Owner(proof.request, proof.size),
-            ),
+            ) => {
+                let login = authority
+                    .verify_owner(&hash, nonce, user, bytes, proof.request)
+                    .ok()?;
+                (
+                    (login.subject, login.validity),
+                    Intent::Owner(proof.request, proof.size, login.agent_workspace),
+                )
+            }
         };
         Some(Self {
             attempt: proof.attempt,
@@ -201,13 +204,16 @@ impl Verified {
                 validity,
                 binding,
             })),
-            Intent::Owner(request, size) => Access::Owner(OwnerGrant(OwnerRequest {
-                owner: self.subject,
-                binding,
-                request,
-                size,
-                validity,
-            })),
+            Intent::Owner(request, size, agent_workspace) => {
+                Access::Owner(OwnerGrant(OwnerRequest {
+                    owner: self.subject,
+                    binding,
+                    request,
+                    size,
+                    agent_workspace,
+                    validity,
+                }))
+            }
         };
         Some((access, self.validity))
     }
@@ -246,17 +252,28 @@ mod tests {
                     }
                     .open(attempt, binding, now)
                 };
-                let owner = open(Intent::Owner(SessionRequest::List, (0, 0)));
+                let owner = open(Intent::Owner(SessionRequest::List, (0, 0), None));
+                let workspace = Some("alpha".parse().unwrap());
+                let shell = open(Intent::Owner(
+                    SessionRequest::Resume(None),
+                    (80, 24),
+                    workspace,
+                ));
                 let reader = open(Intent::Status(job));
                 let offsets = [Some(4), None];
                 let observer = open(Intent::Observe(job, offsets));
                 let allowed = live && attempt == [5; 16] && binding == a;
                 assert_eq!(owner.is_some(), allowed);
+                assert_eq!(shell.is_some(), allowed);
                 assert_eq!(reader.is_some(), allowed);
                 assert_eq!(observer.is_some(), allowed);
                 if allowed {
                     assert!(matches!(owner, Some((Access::Owner(g), v))
-                        if g.0.owner == subject && g.0.request == SessionRequest::List && v.0 == (10..20)));
+                        if g.0.owner == subject && g.0.request == SessionRequest::List
+                        && g.0.agent_workspace.is_none() && v.0 == (10..20)));
+                    assert!(matches!(shell, Some((Access::Owner(g), v))
+                        if g.0.owner == subject && g.0.request == SessionRequest::Resume(None)
+                        && g.0.agent_workspace == workspace && v.0 == (10..20)));
                     assert!(
                         matches!(observer, Some((Access::Observe(ObserverGrant(q)), v))
                         if q.subject == subject && q.job == job && q.offsets == offsets

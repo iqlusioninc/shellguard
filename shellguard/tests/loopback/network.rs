@@ -1,4 +1,7 @@
 //! Drive both network commands with a user CA and operation-scoped certificates.
+#[path = "network/workspaces.rs"]
+mod workspaces;
+
 use super::*;
 use std::{
     io,
@@ -427,6 +430,10 @@ fn service_mode_rejects_login_policy() -> Result<()> {
         ("--jobs", "jobs"),
         ("--resume-allow=test", "ordinary listener"),
         ("--shell-agent-socket=/private/agent", "ordinary listener"),
+        (
+            "--shell-agent-workspace=blue=/private/agent",
+            "ordinary listener",
+        ),
     ] {
         let result = Command::new(support::server())
             .env_clear()

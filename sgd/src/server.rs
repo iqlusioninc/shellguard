@@ -25,6 +25,8 @@ mod jobs;
 mod terminals;
 use admission::Admitted;
 pub(crate) use jobs::{ObserverSlot, ReaderPolicy};
+#[cfg(feature = "network")]
+pub(crate) use terminals::Agents;
 use terminals::ResumePrograms;
 pub(crate) use terminals::configure;
 
@@ -157,7 +159,7 @@ pub(crate) struct Sessions {
     reaper: Reaper,
     resume_programs: ResumePrograms,
     #[cfg(feature = "network")]
-    shell_agent: Option<shellguard_network::ShellAgentSocket>,
+    shell_agent: Agents,
     // Pre-enrollment applies before the first job, including a signed List.
     subject: Option<Owner>,
 }
@@ -193,7 +195,7 @@ struct DetachReceipt {
 impl Sessions {
     pub(crate) fn ordinary(
         programs: Vec<String>,
-        #[cfg(feature = "network")] shell_agent: Option<shellguard_network::ShellAgentSocket>,
+        #[cfg(feature = "network")] shell_agent: Agents,
     ) -> Self {
         Self {
             resume_programs: Arc::new(programs.into_iter().collect()),

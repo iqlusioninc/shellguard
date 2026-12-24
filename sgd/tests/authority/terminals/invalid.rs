@@ -7,11 +7,14 @@ fn fabricate(request: OwnerRequest, stamp: Tenure, path: ReplyPath, scope: Scope
     let _ = super::admission::Admitted(request); //~ E0603
     let _ = super::dispatch::Record(stamp, path, scope, msg); //~ E0603
     let _ = super::terminals::pty::Terminal::spawn; //~ E0603
+    let _: Option<super::terminals::agent::Route> = None; //~ E0603
 }
 
 fn bypass(s: &mut Sessions, link: &mut ServerLink, request: OwnerRequest, path: ReplyPath, msg: Msg<'_>) {
     let _ = s.terminals.entries[0].terminal.input(b"x"); //~ E0616
     let _ = &mut s.terminals.instances; //~ E0616
+    let _ = s.shell_agent.shell(); //~ E0624
+    let _ = s.shell_agent.target("blue".parse().unwrap()); //~ E0624
     let _ = s.route(link, path, msg); //~ E0624
     let _ = s.finish_terminal(0, link); //~ E0624
     let _ = s.login_terminal(request); //~ E0308

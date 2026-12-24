@@ -805,6 +805,7 @@ mod tests {
 
     fn login(s: &mut Sessions, req: Request) -> Result<Admission> {
         s.login(OwnerGrant::fixture(OwnerRequest {
+            agent_workspace: None,
             owner: Owner::Sha256([1; 32]),
             binding: ReplyPath::fixture(3),
             size: if matches!(req, Request::Attach(_)) {

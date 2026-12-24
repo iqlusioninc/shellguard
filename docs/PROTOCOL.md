@@ -268,6 +268,15 @@ all of the following.
    matches its owner. A reissued certificate for that key can authorize a
    fresh login.
 
+For `New` and `Resume`, the ordinary listener also checks an optional
+certificate extension `agent-workspace-NAME@shellguard.sh`. Require one
+zero-byte flag if present, with a valid session name and a matching local
+[workspace mapping](NETWORK.md#switch-agents-on-resume). Reject multiple,
+malformed or unmapped selectors. In workspace mode an absent selector
+leaves the shell without a relay. The existing signed certificate bytes
+bind this selection to the login. The message and transcript encodings
+are unchanged. The selector conveys no network service permission.
+
 For both fingerprints, hash the binary SSH public key blob, including its
 algorithm string. Exclude the enclosing string length, certificate, and
 textual key comment. Issuer and subject independently use the algorithms

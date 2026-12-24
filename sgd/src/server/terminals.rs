@@ -2,6 +2,10 @@
 //! labels. Receive, progress, move and teardown use the driver on the
 //! original shell, irrespective of its position in the inventory.
 
+#[cfg(feature = "network")]
+mod agent;
+#[cfg(feature = "network")]
+pub(crate) use agent::Agents;
 mod pty;
 #[cfg(test)]
 pub(super) mod tests;
@@ -38,12 +42,16 @@ struct Shell {
     started: Instant,
     session: Session,
     driver: Option<Driver>,
+    #[cfg(feature = "network")]
+    agent_dir: Option<agent::Directory>,
     input_blocked: bool,
 }
 
 /// One writer, screen base and handover key. A rekey keeps the tenure.
 /// A fresh login always acquires a new one, even on the same transport.
 struct Driver {
+    #[cfg(feature = "network")]
+    agent: Option<agent::Route>,
     tenure: Tenure,
     channel: Attachment,
     screens: Screens,
@@ -215,6 +223,8 @@ impl Shell {
             started: Instant::now(),
             session: Session::new(Duration::ZERO),
             driver: None,
+            #[cfg(feature = "network")]
+            agent_dir: None,
             input_blocked: false,
         }
     }
@@ -227,13 +237,19 @@ impl Shell {
                 < QUIET
     }
 
-    fn install(&mut self, channel: Attachment) -> Result<()> {
+    fn install(
+        &mut self,
+        channel: Attachment,
+        #[cfg(feature = "network")] agent: Option<agent::Route>,
+    ) -> Result<()> {
         let tenure = self
             .instance
             .acquire()
             .ok_or_else(|| anyhow::anyhow!("terminal driver unavailable"))?;
         self.session = Session::new(self.started.elapsed());
         self.driver = Some(Driver {
+            #[cfg(feature = "network")]
+            agent,
             tenure,
             channel,
             screens: Screens::default(),
@@ -269,6 +285,11 @@ impl Shell {
     fn finished(&mut self, now: Instant) -> Result<bool> {
         let elapsed = now.duration_since(self.started);
         if self.session.ended() || self.terminal.exited()? {
+            // The final screen can outlive the process by several seconds.
+            #[cfg(feature = "network")]
+            if let Some(driver) = &mut self.driver {
+                driver.agent = None;
+            }
             return Ok(self.session.poll_exit(elapsed, self.driver.is_some()));
         }
         self.flush()?;
@@ -282,11 +303,26 @@ impl Sessions {
     pub(super) fn login_terminal(&mut self, permit: Admitted) -> Result<Admission> {
         let OwnerRequest {
             owner,
+            agent_workspace,
             binding,
             size: (cols, rows),
             request,
             validity,
         } = permit.into_request();
+        #[cfg(feature = "network")]
+        let route = match agent_workspace {
+            Some(name) => {
+                let Some(target) = self.shell_agent.target(name) else {
+                    return Ok(Admission::Reply(LoginReply::Denied));
+                };
+                Some(agent::Route::new(target))
+            }
+            None => None,
+        };
+        #[cfg(not(feature = "network"))]
+        if agent_workspace.is_some() {
+            return Ok(Admission::Reply(LoginReply::Denied));
+        }
         let unavailable = Admission::Reply(LoginReply::Unavailable);
         let now = Instant::now();
         let table = &mut self.terminals;
@@ -308,6 +344,10 @@ impl Sessions {
                     let Some(instance) = table.instances.allocate() else {
                         return Ok(unavailable);
                     };
+                    #[cfg(feature = "network")]
+                    let Ok((agent_path, agent_dir)) = self.shell_agent.shell() else {
+                        return Ok(unavailable);
+                    };
                     let terminal = match Terminal::spawn(
                         cols,
                         rows,
@@ -315,7 +355,7 @@ impl Sessions {
                         &channel.validity,
                         &self.resume_programs,
                         #[cfg(feature = "network")]
-                        self.shell_agent.as_ref(),
+                        agent_path.as_deref(),
                     ) {
                         Ok(terminal) => terminal,
                         Err(error) => {
@@ -324,7 +364,15 @@ impl Sessions {
                         }
                     };
                     let mut shell = Shell::new(instance, None, number, name, owner, terminal);
-                    shell.install(channel)?;
+                    #[cfg(feature = "network")]
+                    {
+                        shell.agent_dir = agent_dir;
+                    }
+                    shell.install(
+                        channel,
+                        #[cfg(feature = "network")]
+                        route,
+                    )?;
                     table.retire();
                     table.entries.push(shell);
                     self.detached = None;
@@ -366,7 +414,11 @@ impl Sessions {
         // Selection, resize and acquisition run under the same exclusive
         // borrow with no await, callback into the listener or re-resolution.
         table.retire();
-        table.entries[selected].install(channel)?;
+        table.entries[selected].install(
+            channel,
+            #[cfg(feature = "network")]
+            route,
+        )?;
         self.detached = None;
         Ok(Admission::Welcome(id, number))
     }
@@ -425,6 +477,14 @@ impl Sessions {
             return Ok(());
         };
         driver.channel.confirmed = true;
+        #[cfg(feature = "network")]
+        if !matches!(msg, Msg::Detach(_) | Msg::Close(_))
+            && let (Some(route), Some(dir)) = (&mut driver.agent, &shell.agent_dir)
+            && route.confirm(dir, &driver.channel.validity).is_err()
+        {
+            driver.agent = None;
+            eprintln!("shell agent unavailable for this attachment");
+        }
         shell.session.contact(shell.started.elapsed());
         match msg {
             Msg::Input(_, seq, data) if !shell.session.ended() => {
