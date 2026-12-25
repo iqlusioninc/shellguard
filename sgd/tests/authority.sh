@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp -R Cargo.toml Cargo.lock shellguard shellguard-client shellguard-protocol shellguard-server sgd "$work/"
+cp -R Cargo.toml Cargo.lock shellguard shellguard-client shellguard-protocol shellguard-server shellguard-tailscale sgd "$work/"
 cd "$work"
 printf '\nmod caller;\n' >> sgd/src/main.rs
 cp sgd/tests/authority/valid.rs sgd/src/caller.rs
