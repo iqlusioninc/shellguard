@@ -5,7 +5,9 @@ use crate::service::{
     Run,
     admission::{Action, Grant},
 };
-use shellguard_protocol::auth::service::{DownloadGrant, ForwardGrant, UploadGrant};
+use shellguard_protocol::auth::service::{
+    AgentGrant, DownloadGrant, ForwardGrant, UnixForwardGrant, UploadGrant,
+};
 
 fn substitute(proof: UploadGrant<'_>, forward: ForwardGrant<'_>) {
     let _: DownloadGrant<'_> = proof; //~ E0308
@@ -15,6 +17,15 @@ fn substitute(proof: UploadGrant<'_>, forward: ForwardGrant<'_>) {
     let _ = proof.clone(); //~ E0599
     let _ = proof.into_parts();
     let _ = proof.into_parts(); //~ E0382
+}
+
+fn substitute_unix(unix: UnixForwardGrant<'_>, agent: AgentGrant<'_>) {
+    let _: AgentGrant<'_> = unix; //~ E0308
+    let _: ForwardGrant<'_> = agent; //~ E0308
+    let _ = unix.execute(); //~ E0599
+    let _ = agent.clone(); //~ E0599
+    let _ = unix.into_parts();
+    let _ = unix.into_parts(); //~ E0382
 }
 
 fn retarget(mut grant: Grant, run: Run, action: Action) {

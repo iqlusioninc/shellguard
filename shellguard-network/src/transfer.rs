@@ -3,7 +3,7 @@
 //! transport, keys, or authority to send a receipt.
 
 mod driver;
-mod select;
+pub(crate) mod select;
 #[cfg(test)]
 mod tests;
 

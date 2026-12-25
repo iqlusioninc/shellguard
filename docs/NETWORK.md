@@ -32,6 +32,8 @@ The daemon runs as its existing Unix identity throughout.
 | Request | Required certificate extension | What the server operator approves |
 | --- | --- | --- |
 | Local or reverse forward | `permit-port-forwarding` | Direction, loopback listener, and fixed backend |
+| Unix socket forward (`--unix-local`, `--unix-remote`) | `permit-unix-forwarding@shellguard.sh` | Direction and local Unix socket path on each host (paths never cross the wire) |
+| Gated SSH agent forward (`--agent`) | `permit-agent-forwarding` | Server listens in an owner-only `0700` directory with a `0600` socket; client dials its own agent socket with `SO_PEERCRED` same-UID checks |
 | Upload | `permit-upload@shellguard.sh` | Receiving a named file of the agreed size at a local destination |
 | Download | `permit-download@shellguard.sh` | Sending a named file of the agreed size from a local source |
 
