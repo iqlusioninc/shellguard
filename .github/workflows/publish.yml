@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - 'cap-async/v*'
+      - 'iq-vt100/v*'
       - 'shellguard-protocol/v*'
       - 'shellguard-client/v*'
       - 'shellguard-network/v*'

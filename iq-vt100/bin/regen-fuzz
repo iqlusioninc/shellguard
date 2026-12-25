@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+for file in tests/data/fixtures/*.in; do
+    cargo run --locked --example generate_fuzz -- "$(basename "$file" .in)"
+done

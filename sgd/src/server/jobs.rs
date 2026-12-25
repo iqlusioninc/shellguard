@@ -864,6 +864,9 @@ mod tests {
     fn start_command(s: &mut Sessions, args: &[&[u8]]) -> Result<JobRef> {
         use shellguard_protocol::pipe::Command;
 
+        // A cold Cargo build can outlast the submission window. Prepare the
+        // real worker before starting either the window or the command clock.
+        crate::worker::executable()?;
         let Admission::Reply(LoginReply::Jobs(Reply::Window(window))) = login(s, Request::Window)?
         else {
             panic!("window")
