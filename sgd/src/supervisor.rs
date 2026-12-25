@@ -207,6 +207,9 @@ impl Role {
             .map(|child| Pid::from_raw(child.id() as i32))
     }
 
+    /// On macOS this is also true for a stopped child. `waitid` reports one
+    /// there even when asked only for exited children. Treat it as lost. A
+    /// stopped role cannot do its part, and the caller kills it at once.
     fn exited(&self) -> Result<bool> {
         let Some(child) = &self.child else {
             return Ok(true);
@@ -461,6 +464,35 @@ mod tests {
     }
 
     const BEATING: &str = "while echo; do sleep 0.2; done";
+
+    /// A stopped monitor ends the worker at once on macOS and after the
+    /// missed heartbeats elsewhere. Neither may wait for the listener.
+    #[test]
+    fn a_stopped_monitor_is_a_lost_monitor() -> Result<()> {
+        let start = Instant::now();
+        let mut monitor = Role {
+            name: "monitor",
+            child: Some(sh("kill -STOP $$; sleep 60").spawn()?),
+        };
+        let pid = monitor.pid().context("monitor")?.to_string();
+        let state = || -> Result<String> {
+            let output = Command::new("/bin/ps")
+                .args(["-o", "stat=", "-p", &pid])
+                .output()?;
+            Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+        };
+        while !state()?.starts_with('T') {
+            ensure!(start.elapsed() < Duration::from_secs(5), "not stopped");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(monitor.exited()?, cfg!(target_os = "macos"));
+        monitor.stop();
+        assert!(monitor.exited()?);
+
+        let took = case("sleep 3", "kill -STOP $$; sleep 60", 1)?;
+        assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(15));
+        Ok(())
+    }
 
     #[test]
     fn every_loss_stops_the_whole_worker_tree() -> Result<()> {

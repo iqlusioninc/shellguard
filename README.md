@@ -67,8 +67,8 @@ shows the required service wiring. There is no fallback to ordinary mode.
 On macOS and Windows, opt into separate accounts with
 [`sgd supervise`](docs/PRIVSEP.md#macos-and-windows-privsep). Only the
 supervisor runs as root on macOS or SYSTEM on Windows. The listener,
-monitor and worker each run under an unprivileged account. This mode
-has not run with separate accounts on either system yet.
+monitor and worker each run under an unprivileged account. CI runs this
+mode with three separate accounts on both systems.
 
 **Run matching builds at both ends.** The client and daemon implement
 [ShellGuard Protocol V0.1](docs/PROTOCOL.md) with a per-attachment MAC for

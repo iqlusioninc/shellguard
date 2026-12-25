@@ -3,8 +3,8 @@
 Ordinary tests run every role under one account. They cover the exchange,
 the deadlines and the cleanup, but not the boundary between accounts. These
 two scripts use three real accounts. **Run them in a disposable VM, or on a
-machine whose owner agreed to temporary test accounts.** Neither has passed
-on a real machine yet.
+machine whose owner agreed to temporary test accounts.** Both pass
+on the disposable runners of `.github/workflows/privsep-platforms.yml`.
 
 Each script refuses to start if one of its names is taken, and at the end
 removes only what it created. Both use loopback and disposable keys.
