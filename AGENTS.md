@@ -200,9 +200,15 @@ syntax-only change must preserve the program, slot mapping, and budget.
   file-based matrix, the external OpenSSH signature fixture, and real
   client/server login tests. Warn separately for classical issuers and
   subjects. Do not retry a composite as one of its components.
-- When updating `vt100`, check the client repaint grammar against the new
-  output and exercise the server's per-session failure handling. Keep panic
-  unwinding enabled while the daemon relies on it for parser containment.
+- Treat [iq-vt100](iq-vt100/README.md) as part of the daemon's trusted
+  computing base. Keep the parser usable with `no_std` and `alloc`. Keep
+  history generations, access decisions, and wire encoding in ShellGuard.
+  Document grid and cursor invariants where they change. Test boundary
+  cases with split input, resizing, and scrollback at capacity.
+- Check parser changes against the daemon's history and per-session failure
+  tests and the client's repaint grammar. Preserve the exact bytes of
+  terminal recordings. Keep panic unwinding enabled while the daemon
+  relies on it for parser containment.
 - Keep the listener unprivileged. Review credential storage, child credentials,
   inherited descriptors, and job teardown together. Every copy of a PTY
   master grants access until it closes.

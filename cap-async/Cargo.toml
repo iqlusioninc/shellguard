@@ -4,6 +4,8 @@ version = "0.1.0-pre"
 edition.workspace = true
 rust-version.workspace = true
 description = "Directory-relative, bounded file transfers on Tokio"
+keywords = ["async", "filesystem", "tokio", "cap-std"]
+categories = ["asynchronous", "filesystem"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/iqlusioninc/shellguard"
 

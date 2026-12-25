@@ -687,10 +687,12 @@ remain outside this guarantee.
   bytes in a per-PTY buffer. A single terminal operation can exceed the budget.
   Emulator creation, parsing, resizing, and rendering use an
   [unwind boundary](https://doc.rust-lang.org/std/panic/fn.catch_unwind.html).
-  An unwinding parser failure retires the affected PTY. Both source and
-  registry builds use `iq-vt100` with [the upstream wrapping fix](https://github.com/doy/vt100-rust/pull/56)
-  for width changes at the bottom row. Process aborts, hangs, and memory
-  exhaustion require stronger isolation.
+  An unwinding parser failure retires the affected PTY. The
+  [iq-vt100 emulator](../iq-vt100/README.md) runs inside the daemon and
+  is part of its trusted computing base. It owns grid and scrollback
+  semantics. The [daemon](../sgd/src/server/terminals/pty/history.rs)
+  assigns history generations and serves bounded reads. Process aborts,
+  hangs, and memory exhaustion require stronger isolation.
 - The client reconstructs each frame in memory, validates UTF-8 and the
   restricted repaint grammar, and emits locally encoded terminal operations.
   Unknown controls, including clipboard commands, reject the whole frame.

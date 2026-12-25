@@ -25,7 +25,8 @@ if [[ $target == *windows* ]]; then
     exe=.exe
 fi
 "${build[@]}" --bins
-"${build[@]}" --tests --message-format=json > "$out/build.json"
+# The terminal emulator's tests replay recordings from the source tree.
+"${build[@]}" --exclude iq-vt100 --tests --message-format=json > "$out/build.json"
 artifacts 'select(.profile.test)
     | [(.manifest_path | split("/")[-2]), .target.name, .executable] | @tsv' |
 while IFS=$'\t' read -r package name path; do

@@ -28,7 +28,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
-      - name: Keep private TCP services out of default builds
+      - name: Check default dependencies and the daemon's in-tree terminal parser
         run: |
           cargo tree --locked --edges normal,features --prefix none > "$RUNNER_TEMP/default-tree"
           if grep -E '^(cap-async v|cap-std v|cap-fs-ext v|smoltcp v|shellguard-network feature "services"|shellguard-protocol feature "network")' "$RUNNER_TEMP/default-tree"; then
@@ -36,10 +36,11 @@ jobs:
           fi
           cargo tree --locked -p shellguard-client -p shellguard-server \
             --edges normal,features --prefix none > "$RUNNER_TEMP/core-tree"
-          if grep -E '^(tokio v|mio v|shellguard-network v)' "$RUNNER_TEMP/core-tree"; then
+          if grep -E '^(tokio v|mio v|shellguard-network v|iq-vt100 v)' "$RUNNER_TEMP/core-tree"; then
             exit 1
           fi
           cargo tree --locked -p sgd --edges normal --prefix none > "$RUNNER_TEMP/daemon-tree"
+          grep -F " ($GITHUB_WORKSPACE/iq-vt100)" "$RUNNER_TEMP/daemon-tree"
           if grep -E '^(shellguard v|shellguard-client v|cap-async v|smoltcp v)' "$RUNNER_TEMP/daemon-tree"; then
             exit 1
           fi
@@ -128,6 +129,9 @@ jobs:
         run: cargo clippy $PORTED --all-targets -- -D warnings
       - shell: bash
         run: scripts/cross-tests.sh x86_64-pc-windows-msvc /c/sg-tests
+      # These read recordings from the source tree and need no account.
+      - shell: bash
+        run: cargo test --locked -p iq-vt100
       # The runner is an elevated administrator, which sgd refuses.
       - name: Test as an ordinary user
         shell: powershell
