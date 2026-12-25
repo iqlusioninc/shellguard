@@ -1,2 +1,4 @@
 *.shk text eol=lf linguist-language=Rust
 *.shkc binary
+iq-vt100/tests/data/** -text
+iq-vt100/fuzz/in/** -text

@@ -85,6 +85,7 @@ a MAC over delegated signatures.
 | --- | --- | --- | --- |
 | [shellguard](shellguard/README.md) | `sg` and Rust library | Tokio client, command line, terminal display, and pipe I/O | [![shellguard](https://img.shields.io/crates/v/shellguard.svg)](https://crates.io/crates/shellguard) |
 | [sgd](sgd/README.md) | `sgd` | Tokio listener, unprivileged workers, PTYs, commands, and cleanup | [![sgd](https://img.shields.io/crates/v/sgd.svg)](https://crates.io/crates/sgd) |
+| [iq-vt100](iq-vt100/README.md) | [Rust library](https://docs.rs/iq-vt100) | Terminal emulation, screen updates, and scrollback | [![iq-vt100](https://img.shields.io/crates/v/iq-vt100.svg)](https://crates.io/crates/iq-vt100) |
 | [shellguard-network](docs/NETWORK.md) | Rust library | Shared Tokio datagram driver and optional Unix TCP and file services | Experimental |
 | [cap-async](cap-async/README.md) | Rust library | Directory-relative file transfers with owner-controlled publication | Experimental |
 | [shellguard-client](shellguard-client/README.md) | [Rust library](https://docs.rs/shellguard-client) | Client login, handover, terminal input, and command streams | [![shellguard-client](https://img.shields.io/crates/v/shellguard-client.svg)](https://crates.io/crates/shellguard-client) |
@@ -134,9 +135,9 @@ cargo install --locked --path shellguard
 cargo install --locked --path sgd
 ```
 
-Both source and registry builds use [iq-vt100](https://crates.io/crates/iq-vt100).
-It includes the [wrapping fix](https://github.com/doy/vt100-rust/pull/56)
-for emoji that widen at the bottom-right corner of the screen.
+The daemon builds against the [terminal emulator in this workspace](iq-vt100/README.md).
+When installed from crates.io, it uses the published [iq-vt100](https://crates.io/crates/iq-vt100)
+release recorded in its lockfile.
 
 ## Try it
 
@@ -874,7 +875,7 @@ The [engineering notebook](docs/NOTES.md) records why we made these choices.
    independent of this acknowledgment. An outage applies backpressure
    to the local TTY. A new session never receives
    pending input from an old one.
-5. **Display.** The server feeds a vt100 emulator even while disconnected.
+5. **Display.** The server feeds `iq-vt100` even while disconnected.
    The client requests an update relative to its last complete image.
    The server keeps that base and one newer image, sending the changed
    middle between their common prefix and suffix. A missing base triggers
@@ -971,6 +972,8 @@ The integration tests run real `sg` and `sgd` processes on loopback with
 disposable keys. By default Cargo builds the server from the workspace.
 Set `SHELLGUARD_TEST_SGD` to an absolute executable path to test a prebuilt
 server. CI runs the per-crate tests and checks the Rust 1.91 MSRV on Linux.
+The [terminal emulator workflow](.github/workflows/iq-vt100.yml) also checks
+the library on Rust 1.85 and on bare metal with and without `embedded-io`.
 The [Kani proofs](docs/KANI.md) check authorization decisions across retries,
 expiry, revocation, and worker handoff. They also check that partial PTY
 writes leave the ACK unchanged and that only a matching reply can confirm
@@ -980,7 +983,9 @@ See [Releasing](RELEASING.md) for package checks and the tag order.
 
 ## License
 
-The Rust code is available under the [Apache License, Version 2.0](LICENSE-APACHE)
+The [iq-vt100](iq-vt100/README.md#license-and-provenance) crate retains
+its original [MIT license](iq-vt100/LICENSE).
+The rest of the Rust code is available under the [Apache License, Version 2.0](LICENSE-APACHE)
 or the [MIT License](LICENSE-MIT), at your option.
 
 ### Contribution
