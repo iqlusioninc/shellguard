@@ -102,7 +102,9 @@ The [listener](../sgd/src/server/dispatch.rs) owns a bounded inventory.
 checks the subject and operating mode, and seals the signed request.
 Only the [terminal owner](../sgd/src/server/terminals.rs) can see the PTY
 masters. Each shell holds its own driver, ordered session and screen
-state. The command collector lives separately. The four-shell bound
+state. The [command owner](../sgd/src/server/commands.rs) likewise holds
+the one command and its collector. Siblings can inspect both but need
+an admitted permit or a dispatched record to change either. The four-shell bound
 lets the listener find a driver directly without a second index of
 live grants. Rearranging the inventory cannot move a driver.
 
