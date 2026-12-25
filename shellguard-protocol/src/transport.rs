@@ -697,7 +697,7 @@ impl Peer {
     }
 }
 
-/// Drive a [`Peer`] from a nonblocking UDP socket on Unix.
+/// Drive a [`Peer`] from a nonblocking UDP socket.
 ///
 /// Call [`tick`](Self::tick) on every pass through the event loop, then
 /// [`recv`](Self::recv). Keep servicing local I/O and timers even when no
@@ -733,6 +733,8 @@ impl Link {
         protocol: HandshakeProtocol,
     ) -> Result<Self> {
         socket.set_nonblocking(true)?;
+        #[cfg(windows)]
+        shellguard_winpal::net::ignore_port_unreachable(&socket)?;
         let now = Timestamp::now();
         let mut seed = Zeroizing::new([0u8; 32]);
         SysRng
@@ -859,24 +861,30 @@ fn send_result(result: io::Result<usize>, len: usize, initial_hybrid: bool) -> R
         Ok(n) => Ok(n == len),
         // Report a local refusal of either initial hybrid fragment.
         // Later route errors must never tear down a listener or a live link.
-        Err(e) if initial_hybrid && e.raw_os_error() == Some(nix::libc::EMSGSIZE) => Err(e)
-            .with_context(|| {
+        Err(e) if initial_hybrid && e.raw_os_error() == Some(EMSGSIZE) => {
+            Err(e).with_context(|| {
                 format!("cannot send {len}-byte handshake fragment, check the path MTU")
-            }),
+            })
+        }
         Err(e) if transient(&e) => Ok(false),
         Err(e) => Err(e.into()),
     }
 }
+
+#[cfg(all(feature = "std", unix))]
+use nix::libc::{EMSGSIZE, ENOBUFS};
+// WSAEMSGSIZE and WSAENOBUFS. Winsock reports its own numbers here.
+#[cfg(all(feature = "std", windows))]
+const EMSGSIZE: i32 = 10040;
+#[cfg(all(feature = "std", windows))]
+const ENOBUFS: i32 = 10055;
 
 #[cfg(feature = "std")]
 // A changing route or a full local UDP queue behaves like packet loss.
 fn transient(error: &io::Error) -> bool {
     // A smaller path MTU can invalidate a datagram already in flight.
     // Keep the listener alive. The protocol still uses a fixed payload cap.
-    if matches!(
-        error.raw_os_error(),
-        Some(nix::libc::EMSGSIZE | nix::libc::ENOBUFS)
-    ) {
+    if matches!(error.raw_os_error(), Some(EMSGSIZE | ENOBUFS)) {
         return true;
     }
     matches!(
@@ -1029,22 +1037,24 @@ mod tests {
 
     #[test]
     fn recoverable_datagram_errors_are_loss() {
-        for code in [nix::libc::EMSGSIZE, nix::libc::ENOBUFS] {
+        for code in [EMSGSIZE, ENOBUFS] {
             assert!(transient(&io::Error::from_raw_os_error(code)));
         }
-        assert!(!transient(&io::Error::from_raw_os_error(nix::libc::EBADF)));
+        // EBADF and WSAEBADF. A broken socket must not look like loss.
+        let closed = if cfg!(windows) { 10009 } else { 9 };
+        assert!(!transient(&io::Error::from_raw_os_error(closed)));
     }
 
     #[cfg(feature = "ml-kem")]
     #[test]
     fn mtu_failure_is_reported_only_for_the_first_hybrid_initiation() -> Result<()> {
         let hybrid = HandshakeProtocol::TailscaleHybrid;
-        let large = || Err(io::Error::from_raw_os_error(nix::libc::EMSGSIZE));
+        let large = || Err(io::Error::from_raw_os_error(EMSGSIZE));
         let error = send_result(large(), fragment::FRAME, true).unwrap_err();
         assert!(error.to_string().contains("695-byte handshake fragment"));
         assert_eq!(
             error.downcast_ref::<io::Error>().unwrap().raw_os_error(),
-            Some(nix::libc::EMSGSIZE)
+            Some(EMSGSIZE)
         );
         for len in [fragment::FRAME, hybrid.response_size(), MAX_DATA] {
             assert!(!send_result(large(), len, false)?);
@@ -1054,7 +1064,7 @@ mod tests {
             HandshakeProtocol::WireGuard.initiation_size(),
             false
         )?);
-        let busy = Err(io::Error::from_raw_os_error(nix::libc::ENOBUFS));
+        let busy = Err(io::Error::from_raw_os_error(ENOBUFS));
         assert!(!send_result(busy, fragment::FRAME, true)?);
         Ok(())
     }

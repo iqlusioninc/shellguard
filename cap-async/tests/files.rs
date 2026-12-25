@@ -1,12 +1,11 @@
-#![cfg(unix)]
+#[cfg(target_os = "linux")]
+use std::os::unix::ffi::OsStringExt;
 
 use anyhow::{Result, ensure};
-use cap_async::{Pool, Source, Target};
-use cap_std::fs::{Dir, MetadataExt};
+use cap_async::{Dir, Pool, Source, Target};
 use std::{
     ffi::OsString,
     fs,
-    os::unix::{ffi::OsStringExt, fs::PermissionsExt},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -19,9 +18,16 @@ use tokio::{runtime::Builder, sync::oneshot};
 
 fn private_dir() -> Result<(TempDir, Dir)> {
     let temp = tempfile::tempdir()?;
-    let file = fs::File::open(temp.path())?;
-    file.set_permissions(fs::Permissions::from_mode(0o700))?;
-    Ok((temp, Dir::from_std_file(file)))
+    #[cfg(unix)]
+    let dir = {
+        use std::os::unix::fs::PermissionsExt;
+        let file = fs::File::open(temp.path())?;
+        file.set_permissions(fs::Permissions::from_mode(0o700))?;
+        Dir::from_std_file(file)
+    };
+    #[cfg(windows)]
+    let (dir, _) = Dir::select(&temp.path().join("leaf"))?;
+    Ok((temp, dir))
 }
 
 #[tokio::test]
@@ -46,18 +52,27 @@ async fn selection_requires_one_literal_leaf() -> Result<()> {
 
 #[tokio::test]
 async fn copy_blocks_and_publish_once_without_following_symlinks() -> Result<()> {
-    let (_temp, dir) = private_dir()?;
+    let (temp, dir) = private_dir()?;
+    let root = temp.path();
     let pool = Pool::new(|| Ok(()))?;
+    // APFS only accepts UTF-8 names. Linux filenames are arbitrary bytes.
+    #[cfg(target_os = "linux")]
     let input = OsString::from_vec(vec![b'x', 0xff]);
+    #[cfg(not(target_os = "linux"))]
+    let input = OsString::from("x\u{e9}");
     let data = vec![42; 16_389];
     let size = data.len() as u64;
-    dir.write(&input, &data)?;
-    dir.symlink(&input, "alias")?;
-    assert!(
-        Source::open(&pool, dir.try_clone()?, "alias".into(), size)
-            .await
-            .is_err()
-    );
+    fs::write(root.join(&input), &data)?;
+    // Creating a symlink on Windows needs a privilege. A plain file still
+    // checks that publication never replaces a name.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&input, root.join("alias"))?;
+        let source = Source::open(&pool, dir.try_clone()?, "alias".into(), size).await;
+        assert!(source.is_err());
+    }
+    #[cfg(windows)]
+    fs::write(root.join("alias"), &data)?;
     let mut source = Source::open(&pool, dir.try_clone()?, input, size).await?;
     let mut stage = Target::open(&pool, dir.try_clone()?, "out".into(), size)
         .await?
@@ -70,10 +85,19 @@ async fn copy_blocks_and_publish_once_without_following_symlinks() -> Result<()>
     }
     assert!(source.read().await?.bytes().is_empty());
     let ready = stage.finish().await?;
-    assert!(!dir.exists("out"));
+    assert!(!root.join("out").exists());
     ready.commit(|| Ok(()))?;
-    assert_eq!(dir.read("out")?, data);
-    assert_eq!(dir.metadata("out")?.mode() & 0o077, 0);
+    assert_eq!(fs::read(root.join("out"))?, data);
+    #[cfg(unix)]
+    assert_eq!(
+        std::os::unix::fs::MetadataExt::mode(&fs::metadata(root.join("out"))?) & 0o077,
+        0
+    );
+    #[cfg(windows)]
+    shellguard_winpal::fs::open_trusted(
+        &root.join("out"),
+        shellguard_winpal::security::Rule::Private,
+    )?;
 
     for name in ["out", "alias"] {
         let ready = Target::open(&pool, dir.try_clone()?, name.into(), 0)
@@ -83,14 +107,14 @@ async fn copy_blocks_and_publish_once_without_following_symlinks() -> Result<()>
             .finish()
             .await?;
         assert!(ready.commit(|| Ok(())).is_err());
-        assert_eq!(dir.read(name)?, data);
+        assert_eq!(fs::read(root.join(name))?, data);
     }
     Ok(())
 }
 
 #[tokio::test]
 async fn publication_requires_both_original_policy_and_owner() -> Result<()> {
-    let (_temp, dir) = private_dir()?;
+    let (temp, dir) = private_dir()?;
     for revoke in [true, false] {
         let stopped = Arc::new(AtomicBool::new(false));
         let flag = stopped.clone();
@@ -111,7 +135,7 @@ async fn publication_requires_both_original_policy_and_owner() -> Result<()> {
             err.to_string(),
             if revoke { "revoked" } else { "owner denied" }
         );
-        assert_eq!(dir.entries()?.count(), 0);
+        assert_eq!(fs::read_dir(temp.path())?.count(), 0);
     }
     Ok(())
 }

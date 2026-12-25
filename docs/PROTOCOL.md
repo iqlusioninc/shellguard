@@ -766,13 +766,18 @@ that can share a local exit code.
 | 3 | `LaunchFailed` | 127 |
 | 4 | `IoError` | 255 |
 
+A Windows host sends exit codes 0 to 255 unchanged. For a larger code it
+sends the low byte, or 1 if that byte is zero, so that a failure never
+becomes `Code(0)`. It reports `STATUS_CONTROL_C_EXIT` as `Signal(2)`.
+
 ### Starting a command
 
 Choose a job name and a runtime limit of 1 to 86,400 seconds. Encode the
 program and each subsequent Unix argument as their literal bytes followed
 by one NUL byte per argument, including the last. The program MUST be
 nonempty. Later arguments can be empty. Arguments cannot contain NUL and
-need not be UTF-8. There is no implicit shell parsing.
+need not be UTF-8. A Windows endpoint sends UTF-8 and refuses anything
+else. There is no implicit shell parsing.
 
 ```text
 argv   = program || 0x00 || arg1 || 0x00 || ... || argN || 0x00

@@ -1070,6 +1070,62 @@ escalation. Jobs can outlive the nominal deadline. Systemd manages
 processes inside its unit, with no control over work an account arranged
 elsewhere. Only the fixture verifies cleanup. There is no slot reuse.
 
+### macOS and Windows privsep
+
+Neither `launchd` nor the Windows service manager can connect services with
+private channels, tie the life of one to another, or watch a heartbeat on
+behalf of a third. `sgd supervise` does this. **It is an addition to the
+trusted base:** on macOS it runs as root and on Windows as SYSTEM. It takes
+its whole policy from its command line. It opens no keys, reads no packets
+and accepts no requests. Its only input from the other roles is the
+monitor's heartbeat and process exits. Every other role still refuses root,
+SYSTEM and elevated administrators.
+
+```text
+sgd supervise --listener GUARD --monitor TIMER --login USER \
+    --subject SHA256:... --max-seconds 86400 [--tty-gid GID] \
+    -- --config-dir DIR --listen ADDR
+```
+
+The supervisor refuses to start unless only root or administrators can
+replace `sgd` and its parent directories. It checks that the three accounts
+differ and that none is privileged. Options after `--` go to the listener.
+Store its configuration where only the listener's account can read it. On
+macOS let `launchd` start the supervisor again after each slot. On Windows
+pass `--repeat` and start it at boot from the Task Scheduler as SYSTEM.
+
+The slot protocol, the single launch, the monitor's arm barrier and the
+rejection of late or uncertain replies match Linux. The rest differs.
+
+| Concern | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Channel | Sequenced packets | Byte stream with length and descriptor count in each record | Message-mode pipe |
+| Who sent this? | Kernel credentials on every record | Audit token of the connected process, checked on the first record and before sending any descriptor | Possession of the inherited handle. Records carry no identity |
+| Terminal | Slave on a private devpts mount | Slave on the shared `/dev`, group `tty-gid`, mode `0660` | The worker creates the pseudoconsole. The listener holds only its byte pipes |
+| Job pipes | Sent after the arm reply | Sent after the arm reply | The worker holds its ends from the start and uses them only after the launch record |
+| Monitor stall | systemd watchdog | Heartbeat pipe, four seconds | Heartbeat pipe, four seconds |
+| Teardown | Control group | Freeze and kill the worker's session and all descendants | Job object |
+| Supervisor crash | systemd stops the units | Closed channels end the roles. Detached programs can survive | Windows kills all three jobs |
+| `no_new_privs` | Yes | No counterpart | No counterpart |
+
+- **macOS cannot contain every process.** A program that starts its own
+  session and whose parents have exited is no longer connected to the worker.
+  Pass `--dedicated-login` if nobody else uses the login account. The
+  supervisor then kills every process of that account at the end of the slot.
+  Do not use an account that may run `sudo`.
+- **Windows can start processes outside the job.** A program can ask the Task
+  Scheduler, WMI or another service to do so, within the login account's
+  rights. The supervisor does not find these.
+- The Windows supervisor logs on local accounts without a password, as
+  OpenSSH does. Such a session has no network credentials. Domain accounts
+  are not supported. An administrator would log on with full rights, so the
+  supervisor refuses one.
+- The Windows worker cannot write to the supervisor's log. Its exit code
+  appears there instead.
+
+[Account tests](../sgd/tests/privsep-platforms.md) for both systems exist but
+have not passed on a real machine yet. Treat this mode as untested there.
+
 ## Acceptance tests
 
 Extend the [executable authorization model][model]

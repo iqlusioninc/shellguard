@@ -186,6 +186,7 @@ dependencies = [
  "cap-std",
  "rand",
  "rustix",
+ "shellguard-winpal",
  "tempfile",
  "tokio",
  "zeroize",
@@ -952,6 +953,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
+name = "memoffset"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "488016bfae457b036d996092f6cb448677611ce4449e970ceaf42695203f218a"
+dependencies = [
+ "autocfg",
+]
+
+[[package]]
 name = "mio"
 version = "1.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1018,6 +1028,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.1.1",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -1030,6 +1041,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases 0.2.2",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -1430,13 +1442,17 @@ dependencies = [
  "clap",
  "iq-vt100",
  "nix 0.28.0",
+ "nix 0.31.4",
  "postcard",
  "rustix",
+ "serde",
  "serde_json",
  "shellguard-network",
  "shellguard-protocol",
  "shellguard-server",
+ "shellguard-winpal",
  "signal-hook",
+ "tempfile",
  "tokio",
  "zeroize",
 ]
@@ -1508,6 +1524,7 @@ dependencies = [
  "shellguard-client",
  "shellguard-network",
  "shellguard-protocol",
+ "shellguard-winpal",
  "ssh-key",
  "tempfile",
  "tokio",
@@ -1540,8 +1557,10 @@ dependencies = [
  "shellguard-client",
  "shellguard-protocol",
  "shellguard-server",
+ "shellguard-winpal",
  "signal-hook",
  "smoltcp",
+ "socket2",
  "ssh-key",
  "tempfile",
  "tokio",
@@ -1564,6 +1583,7 @@ dependencies = [
  "rand",
  "serde",
  "sha2",
+ "shellguard-winpal",
  "shikaku",
  "ssh-encoding",
  "ssh-key",
@@ -1578,6 +1598,14 @@ dependencies = [
  "shellguard-client",
  "shellguard-protocol",
  "shikaku",
+ "zeroize",
+]
+
+[[package]]
+name = "shellguard-winpal"
+version = "0.1.0-pre"
+dependencies = [
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

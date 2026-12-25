@@ -36,26 +36,35 @@
 //! This binary supplies the clocks, keys, worker processes, and Unix I/O.
 //! With an ordinary listener, the shell runs as the daemon's own user and
 //! can read its keys. Use an isolated test account and disposable keys.
-//! The Linux `privsep` experiment needs [separately provisioned services][vm].
+//! The `privsep` experiment needs [separately provisioned services][vm].
 //!
 //! [vm]: https://github.com/iqlusioninc/shellguard/blob/main/sgd/tests/privsep.md
 
 mod exec;
 mod handover;
 mod handshake;
+#[cfg_attr(windows, path = "pipe_worker/windows.rs")]
 mod pipe_worker;
+#[cfg_attr(windows, path = "reactor/windows.rs")]
 mod reactor;
 mod reply;
 mod server;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[cfg_attr(windows, path = "slot/windows.rs")]
 mod slot;
+#[cfg(any(target_os = "macos", windows, all(test, target_os = "linux")))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+#[cfg_attr(windows, path = "supervisor/windows.rs")]
+mod supervisor;
 mod verification;
+#[cfg_attr(windows, path = "worker/windows.rs")]
 mod worker;
 
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
+#[cfg(unix)]
 use nix::unistd::Uid;
 use shellguard_protocol::{
     Peer, Timestamp, account,
@@ -67,7 +76,9 @@ use shellguard_protocol::{
 #[derive(Parser)]
 #[command(name = "sgd", version)]
 struct Cli {
-    /// Directory containing local keys and the peer pin [default: ~/.config/shellguard].
+    /// Directory containing local keys and the peer pin
+    #[cfg_attr(unix, doc = "[default: ~/.config/shellguard].")]
+    #[cfg_attr(windows, doc = "[default: %LOCALAPPDATA%\\shellguard].")]
     #[arg(long, global = true, env = "SHELLGUARD_DIR", value_name = "DIR")]
     config_dir: Option<PathBuf>,
     /// Require X25519 + ML-KEM-768 with ShellGuard framing on both ends.
@@ -165,41 +176,94 @@ enum Command {
     Network(shellguard_network::Service),
     /// Create local WireGuard keys, print the public key, and exit.
     Init,
+    /// Revoke the status reader and output observer of a running listener.
+    #[cfg(windows)]
+    Revoke {
+        /// Process ID of a --jobs listener under this account.
+        #[arg(long)]
+        pid: u32,
+    },
     /// Run a privilege-separated listener for one shell or command.
     ///
     /// The service manager must provision a worker on stdin and a
     /// deadline monitor on stdout under separate unprivileged accounts.
-    #[cfg(target_os = "linux")]
+    /// On Windows only `sgd supervise` can start this.
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     Privsep {
         /// Dedicated monitor account. Provide the private socket on stdout.
+        #[cfg(unix)]
         #[arg(long)]
         monitor: String,
-        /// Canonical Unix account of the already running worker.
+        /// Canonical local account of the already running worker.
         #[arg(long)]
         login: String,
         /// Enrolled OpenSSH SHA256 fingerprint of the user key.
         #[arg(long)]
         subject: Owner,
         /// Dedicated supplementary group shared only with this worker.
+        #[cfg(unix)]
         #[arg(long)]
         tty_gid: u32,
     },
+    /// Provision one privilege-separated slot and supervise it.
+    ///
+    /// Start this as root from launchd, or as SYSTEM from the Windows Task
+    /// Scheduler. It creates the private channels, runs the listener,
+    /// monitor and worker under their accounts, and stops the worker's
+    /// processes when either of the others fails. It exits after one shell
+    /// or command.
+    #[cfg(any(target_os = "macos", windows))]
+    Supervise {
+        /// Unprivileged account that owns the keys and the UDP socket.
+        #[arg(long)]
+        listener: String,
+        /// Unprivileged account of the deadline monitor.
+        #[arg(long)]
+        monitor: String,
+        /// Account that shells and commands run under.
+        #[arg(long)]
+        login: String,
+        /// Dedicated group for the terminals of this listener and login.
+        #[cfg(target_os = "macos")]
+        #[arg(long)]
+        tty_gid: u32,
+        /// Enrolled OpenSSH SHA256 fingerprint of the user key.
+        #[arg(long)]
+        subject: Owner,
+        /// Lifetime ceiling of the slot, including idle time.
+        #[arg(long, value_parser=clap::value_parser!(u32).range(1..=604_800))]
+        max_seconds: u32,
+        /// Nobody else uses the login account. Kill all its processes at the end.
+        #[cfg(target_os = "macos")]
+        #[arg(long)]
+        dedicated_login: bool,
+        /// Provision a fresh slot whenever one ends.
+        #[cfg(windows)]
+        #[arg(long)]
+        repeat: bool,
+        /// Options for the listener, such as --config-dir and --listen.
+        #[arg(last = true)]
+        options: Vec<std::ffi::OsString>,
+    },
     /// Wait for one launch from the provisioned listener on stdin.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(hide = true)]
     SlotWorker {
         /// Canonical Unix account of the listener.
+        #[cfg(unix)]
         #[arg(long)]
         listener: String,
         /// Dedicated supplementary group shared only with this listener.
+        #[cfg(unix)]
         #[arg(long)]
         tty_gid: u32,
     },
     /// Guard one preassigned unit by exiting when its absolute deadline expires.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[command(hide = true)]
     SlotMonitor {
         /// Listener account on the private socket passed as stdin.
+        #[cfg(unix)]
         #[arg(long)]
         listener: String,
         /// Lifetime ceiling from monitor startup, including idle time.
@@ -208,6 +272,7 @@ enum Command {
     },
     // Private entry point. The daemon supplies a socket and a PTY. Keep
     // the normal UID checks ahead of dispatch, even for local invocation.
+    #[cfg(unix)]
     #[command(hide = true)]
     PtyWorker {
         #[arg(long)]
@@ -217,9 +282,10 @@ enum Command {
         #[arg(long)]
         valid_before: u64,
     },
+    #[cfg(unix)]
     #[command(hide = true)]
     PipeWorker,
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[command(hide = true)]
     PipeExec,
 }
@@ -255,6 +321,25 @@ fn restrict_exec(required: bool) -> Result<()> {
     Ok(())
 }
 
+/// macOS has neither no_new_privs nor capability sets. Refuse a changed
+/// group and keep keys and handover secrets out of core files. Lower only
+/// the soft limit. A user can still opt in for programs in their own shell.
+#[cfg(target_os = "macos")]
+fn restrict_process() -> Result<()> {
+    use nix::unistd::Gid;
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
+    ensure!(
+        Gid::current() == Gid::effective(),
+        "sgd refuses changed credentials"
+    );
+    let limit = Rlimit {
+        current: Some(0),
+        ..getrlimit(Resource::Core)
+    };
+    setrlimit(Resource::Core, limit).context("disable core files")
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ObserverConfig {
     subject: Owner,
@@ -280,7 +365,7 @@ impl Cli {
     fn job_policy(&self) -> Result<JobPolicy> {
         let owner = match &self.command {
             None => self.job_owner,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos", windows))]
             Some(Command::Privsep { subject, .. }) => {
                 ensure!(
                     self.job_owner.is_none(),
@@ -337,6 +422,29 @@ impl Cli {
     }
 }
 
+/// Helpers inherit a private control channel on fd 0. They never proceed to
+/// initialize the network peer.
+#[cfg(unix)]
+fn run_helper(cli: &Cli) -> Option<Result<()>> {
+    // Do this before dispatch. Both kinds of worker also own child waits.
+    if let Err(e) = worker::keep_exit_status() {
+        return Some(Err(e.into()));
+    }
+    match &cli.command {
+        Some(Command::PtyWorker {
+            interactive,
+            valid_after,
+            valid_before,
+        }) => Some(worker::run(
+            *interactive,
+            handshake::Validity(*valid_after..*valid_before),
+        )),
+        Some(Command::PipeWorker) => Some(pipe_worker::run()),
+        Some(Command::PipeExec) => Some(pipe_worker::launch::exec()),
+        _ => None,
+    }
+}
+
 /// Establish the process role before opening the listener's key files.
 ///
 /// Several cooperating processes enter through this binary. The service
@@ -346,6 +454,61 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     cli.validate_resume_allow()?;
     let policy = cli.job_policy()?;
+
+    // The only role with privileges. It never reads a packet or a key.
+    #[cfg(target_os = "macos")]
+    if let Some(Command::Supervise {
+        listener,
+        monitor,
+        login,
+        tty_gid,
+        subject,
+        max_seconds,
+        dedicated_login,
+        options,
+    }) = cli.command
+    {
+        restrict_process()?;
+        return supervisor::run(supervisor::Plan {
+            listener,
+            monitor,
+            login,
+            tty_gid,
+            subject: subject.to_string(),
+            seconds: max_seconds,
+            dedicated: dedicated_login,
+            options,
+        });
+    }
+
+    #[cfg(windows)]
+    if let Some(Command::Supervise {
+        listener,
+        monitor,
+        login,
+        subject,
+        max_seconds,
+        repeat,
+        options,
+    }) = cli.command
+    {
+        shellguard_winpal::process::disable_error_dialogs();
+        return supervisor::run(supervisor::Plan {
+            listener,
+            monitor,
+            login,
+            subject: subject.to_string(),
+            seconds: max_seconds,
+            repeat,
+            options,
+        });
+    }
+
+    // macOS has no such restriction. Both sides must agree on that.
+    #[cfg(target_os = "macos")]
+    let no_new_privs = false;
+    #[cfg(target_os = "linux")]
+    let no_new_privs = cli.no_new_privs;
 
     // Apply the local execution policy even when a helper was invoked
     // directly. In privsep the listener and monitor keep their restriction
@@ -358,43 +521,52 @@ fn main() -> Result<()> {
                 Some(Command::Privsep { .. } | Command::SlotMonitor { .. } | Command::Init)
             ),
     )?;
-    let uid = Uid::effective();
-    ensure!(
-        !uid.is_root() && Uid::current() == uid,
-        "sgd requires an unprivileged Unix account"
-    );
-
-    // Do this before dispatch. Both kinds of worker also own child waits.
-    worker::keep_exit_status()?;
-
-    // Helpers inherit a private control channel on fd 0. Return here so
-    // a helper never proceeds to initialize the network peer.
-    if let Some(Command::PtyWorker {
-        interactive,
-        valid_after,
-        valid_before,
-    }) = cli.command
+    #[cfg(unix)]
     {
-        return worker::run(interactive, handshake::Validity(valid_after..valid_before));
+        let uid = Uid::effective();
+        ensure!(
+            !uid.is_root() && Uid::current() == uid,
+            "sgd requires an unprivileged Unix account"
+        );
     }
-    if matches!(cli.command, Some(Command::PipeWorker)) {
-        return pipe_worker::run();
+    #[cfg(windows)]
+    {
+        ensure!(
+            !shellguard_winpal::identity::elevated()?,
+            "sgd refuses SYSTEM and elevated administrators, start it from an ordinary prompt"
+        );
+        shellguard_winpal::process::disable_error_dialogs();
     }
-    #[cfg(target_os = "linux")]
-    if matches!(cli.command, Some(Command::PipeExec)) {
-        return pipe_worker::launch::exec();
+    #[cfg(target_os = "macos")]
+    restrict_process()?;
+
+    #[cfg(unix)]
+    if let Some(result) = run_helper(&cli) {
+        return result;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(windows)]
+    if let Some(Command::Revoke { pid }) = cli.command {
+        return reactor::revoke(pid).context("no revocable listener with this process ID");
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     if let Some(Command::SlotMonitor {
+        #[cfg(unix)]
         listener,
         max_seconds,
     }) = &cli.command
     {
+        #[cfg(unix)]
         return slot::monitor::run(listener, *max_seconds);
+        #[cfg(windows)]
+        return slot::monitor::run(*max_seconds);
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if let Some(Command::SlotWorker { listener, tty_gid }) = &cli.command {
-        return slot::run(listener, *tty_gid, cli.no_new_privs);
+        return slot::run(listener, *tty_gid, no_new_privs);
+    }
+    #[cfg(windows)]
+    if let Some(Command::SlotWorker {}) = &cli.command {
+        return slot::run();
     }
 
     let protocol = cli.protocol();
@@ -417,22 +589,28 @@ fn main() -> Result<()> {
     // Freeze the mapping from the certified principal to a local account.
     // Ordinary jobs inherit our UID. A split listener can only use the
     // fixed worker that the manager provisioned for this account.
+    #[cfg(unix)]
     worker::close_on_exec()?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     let mode = if matches!(cli.command, Some(Command::Privsep { .. })) {
         "privsep"
     } else {
         "ordinary"
     };
     let (user, mut sessions) = match cli.command {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         Some(Command::Privsep {
+            #[cfg(unix)]
             monitor,
             login,
             subject,
+            #[cfg(unix)]
             tty_gid,
         }) => {
-            let slot = slot::Slot::connect(&login, tty_gid, cli.no_new_privs, &monitor)?;
+            #[cfg(unix)]
+            let slot = slot::Slot::connect(&login, tty_gid, no_new_privs, &monitor)?;
+            #[cfg(windows)]
+            let slot = slot::Slot::connect(&login)?;
             (login, server::Sessions::split(subject, slot))
         }
         None => (account()?, server::Sessions::ordinary(cli.resume_allow)),
@@ -443,16 +621,21 @@ fn main() -> Result<()> {
     if cli.jobs {
         let reader = policy.reader;
         let observer = policy.observer;
+        let revoke = if cfg!(windows) {
+            format!("sgd revoke --pid {} revokes", std::process::id())
+        } else {
+            "SIGUSR1 revokes".to_owned()
+        };
         sessions.enable_jobs(policy)?;
         if let Some((_, lifetime)) = reader {
             eprintln!(
-                "sgd: status reader enabled for {}s from claim, SIGUSR1 revokes",
+                "sgd: status reader enabled for {}s from claim, {revoke}",
                 lifetime.as_secs()
             );
         }
         if let Some(obs) = observer {
             eprintln!(
-                "sgd: output observer enabled for {}s from claim (live_only={}, retain={}B), SIGUSR1 revokes",
+                "sgd: output observer enabled for {}s from claim (live_only={}, retain={}B), {revoke}",
                 obs.lifetime.as_secs(),
                 obs.live_only,
                 obs.max_bytes
@@ -485,6 +668,8 @@ fn main() -> Result<()> {
             let socket = tokio::net::UdpSocket::bind(cli.listen)
                 .await
                 .with_context(|| format!("bind {}", cli.listen))?;
+            #[cfg(windows)]
+            shellguard_winpal::net::ignore_port_unreachable(&socket)?;
             socket.writable().await?;
             let bound = socket.local_addr()?;
             let link = reply::ServerLink::new(socket, peer);
@@ -493,7 +678,9 @@ fn main() -> Result<()> {
                 "Listening on {bound} for {user} (mode={mode}, job no_new_privs={})",
                 cli.no_new_privs
             );
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(any(target_os = "macos", windows))]
+            eprintln!("Listening on {bound} for {user} (mode={mode})");
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             eprintln!("Listening on {bound} for {user}");
             server::serve(link, authority, &user, sessions).await
         })
@@ -515,7 +702,7 @@ fn handshake_selection() {
     assert!(hybrid.is_err());
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
 
@@ -712,7 +899,9 @@ mod tests {
                 #[cfg(feature = "network")]
                 "network",
                 "init",
-                "privsep"
+                "privsep",
+                #[cfg(target_os = "macos")]
+                "supervise"
             ]
         );
         assert!(Cli::try_parse_from(["sgd"]).unwrap().command.is_none());
@@ -732,9 +921,11 @@ mod tests {
         ])
         .unwrap();
         assert!(matches!(cli.command, Some(Command::Privsep { .. })));
+        #[cfg(target_os = "linux")]
         assert!(cli.no_new_privs);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn no_new_privs_defaults_on_and_requires_an_explicit_value() {
         assert!(Cli::try_parse_from(["sgd"]).unwrap().no_new_privs);

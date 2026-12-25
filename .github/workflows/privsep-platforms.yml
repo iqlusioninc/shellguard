@@ -1,0 +1,68 @@
+name: macOS and Windows privilege separation
+
+on:
+  pull_request:
+    paths:
+      - 'sgd/**'
+      - 'shellguard*/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.github/workflows/privsep-platforms.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'sgd/**'
+      - 'shellguard*/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.github/workflows/privsep-platforms.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -Dwarnings
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  macos-accounts:
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      # The script creates accounts and starts a privileged supervisor.
+      - name: Refuse any machine that outlives this job
+        shell: bash
+        run: '[[ $RUNNER_ENVIRONMENT == github-hosted ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - run: cargo build --locked -p shellguard -p sgd
+      - run: sudo sgd/tests/privsep-macos.sh target/debug/sg target/debug/sgd
+
+  windows-accounts:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      # The script creates accounts and starts a privileged supervisor.
+      - name: Refuse any machine that outlives this job
+        shell: bash
+        run: '[[ $RUNNER_ENVIRONMENT == github-hosted ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+      - run: cargo build --locked -p shellguard -p sgd
+      - shell: powershell
+        run: sgd/tests/privsep-windows.ps1 -Programs "$PWD\target\debug"

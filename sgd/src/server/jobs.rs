@@ -264,7 +264,10 @@ impl Sessions {
         }
         if jobs.reader.is_some() || jobs.observer.is_some() {
             let revoked = Arc::new(AtomicBool::new(false));
+            #[cfg(unix)]
             signal_hook::flag::register(nix::libc::SIGUSR1, revoked.clone())?;
+            #[cfg(windows)]
+            crate::reactor::listen_for_revocation(revoked.clone())?;
             jobs.revoked = Some(revoked);
         }
         // Pin before even the first Window. Revocation never removes this pin.
@@ -700,7 +703,7 @@ impl Sessions {
                     self.reaper.clone(),
                     observe_bytes,
                 )?;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 if !reservation.fits_slot() {
                     return answer(Reply::DeadlineRefused);
                 }
@@ -797,7 +800,7 @@ impl Sessions {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::handshake::{ObserverGrant, OwnerGrant};

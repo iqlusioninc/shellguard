@@ -1,7 +1,7 @@
 //! Drive a real sg process on a private PTY. Each step waits for a screen
 //! marker before submitting input. Bound session time and captured output.
 
-use super::{SG, support::Process};
+use super::support::{Process, sg};
 use anyhow::{Context, Result, ensure};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use portable_pty::{CommandBuilder, ExitStatus, PtySize, native_pty_system};
@@ -12,13 +12,20 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) fn wait(mut process: Process) -> Result<ExitStatus> {
+pub(crate) fn wait(process: &mut Process, mut output: impl Read) -> Result<ExitStatus> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(status) = process.0.try_wait()? {
             return Ok(status);
         }
         ensure!(Instant::now() < deadline, "process did not exit");
+        // On macOS, restoring the TTY with TCSAFLUSH waits for the master
+        // to consume the final repaint. Keep draining after the last reply.
+        match output.read(&mut [0; 4096]) {
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e.into()),
+        }
         thread::sleep(Duration::from_millis(5));
     }
 }
@@ -32,7 +39,7 @@ pub(crate) fn connect(
     steps: &[(&str, &str)],
 ) -> Result<ExitStatus> {
     let pair = native_pty_system().openpty(PtySize::default())?;
-    let mut cmd = CommandBuilder::new(SG);
+    let mut cmd = CommandBuilder::new(sg());
     cmd.env_clear();
     cmd.env("HOME", dir);
     cmd.env("SHELL", "/bin/sh");
@@ -41,14 +48,16 @@ pub(crate) fn connect(
     cmd.args(["--config-dir", "."]);
     cmd.args(options);
     cmd.arg(target);
-    let process = Process(pair.slave.spawn_command(cmd)?);
+    let mut process = Process(pair.slave.spawn_command(cmd)?);
     drop(pair.slave);
 
-    let fd = pair.master.as_raw_fd().context("PTY descriptor")?;
+    // On errors, close all master handles before Process waits for sg.
+    let master = pair.master;
+    let fd = master.as_raw_fd().context("PTY descriptor")?;
     let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
     fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
-    let mut output = pair.master.try_clone_reader()?;
-    let mut input = pair.master.take_writer()?;
+    let mut output = master.try_clone_reader()?;
+    let mut input = master.take_writer()?;
     let deadline = Instant::now() + Duration::from_secs(15);
     for &(marker, reply) in steps {
         let mut display = Vec::new();
@@ -75,5 +84,5 @@ pub(crate) fn connect(
         }
         input.write_all(reply.as_bytes())?;
     }
-    wait(process)
+    wait(&mut process, output)
 }

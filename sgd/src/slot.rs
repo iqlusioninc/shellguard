@@ -1,4 +1,4 @@
-//! Linux single-use slot. The host manager supplies three identities and two
+//! Single-use slot for Linux and macOS. The host manager supplies three identities and two
 //! fresh, private socket pairs. The listener combines transport, authorization,
 //! and guard duties. Only the manager can replenish this slot.
 //!
@@ -25,8 +25,20 @@
 //!
 //! [privsep]: https://github.com/iqlusioninc/shellguard/blob/main/docs/PRIVSEP.md
 
+#[cfg(target_os = "linux")]
+mod channel;
+#[cfg(target_os = "macos")]
+#[path = "slot/stream.rs"]
 mod channel;
 pub(crate) mod monitor;
+// The framing is portable. Exercise it on the main development platform too.
+#[cfg(test)]
+mod status;
+#[cfg(all(test, target_os = "linux"))]
+#[allow(dead_code)]
+mod stream;
+#[cfg(test)]
+mod tests;
 
 use self::channel::Channel;
 use crate::{
@@ -39,12 +51,12 @@ use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, poll},
     sys::signal::{SigSet, Signal},
-    unistd::{Gid, Uid, User, getgroups, getpid, getsid, setsid},
+    unistd::{Gid, Uid, User, getpid, getsid, setsid},
 };
 use rustix::{
     fs::{Mode, fchmod, fchown, fstat},
     net::{Shutdown, shutdown},
-    process::{DumpableBehavior, set_dumpable_behavior},
+    process::getgroups,
     pty::{self, OpenptFlags},
 };
 use shellguard_protocol::pipe::{self, Exit};
@@ -122,6 +134,7 @@ fn endpoint(peer: &str, tty_gid: u32) -> Result<(Channel, User)> {
     let other = identity(peer)?;
     let groups = getgroups()?;
     let private = Gid::from_raw(tty_gid);
+    let contains = |g: Gid| groups.iter().any(|other| other.as_raw() == g.as_raw());
     ensure!(
         me.uid == Uid::effective()
             && me.uid != other.uid
@@ -131,8 +144,10 @@ fn endpoint(peer: &str, tty_gid: u32) -> Result<(Channel, User)> {
             && tty_gid != 0
             && private != me.gid
             && private != other.gid
-            && groups.contains(&private)
-            && groups.iter().all(|g| *g == me.gid || *g == private),
+            && contains(private)
+            && groups
+                .iter()
+                .all(|g| [me.gid.as_raw(), tty_gid].contains(&g.as_raw())),
         "slot requires distinct accounts and a dedicated supplementary group"
     );
 
@@ -145,7 +160,16 @@ fn endpoint(peer: &str, tty_gid: u32) -> Result<(Channel, User)> {
     Ok((channel, me))
 }
 
+/// The supervisor drops every privilege before exec. Core files are already
+/// disabled for each role at startup.
+#[cfg(target_os = "macos")]
 fn harden() -> Result<()> {
+    worker::close_on_exec()
+}
+
+#[cfg(target_os = "linux")]
+fn harden() -> Result<()> {
+    use rustix::process::{DumpableBehavior, set_dumpable_behavior};
     // Only a manager can install this empty bounding set. The flag on
     // its own would not remove existing capabilities.
     let status = std::fs::read_to_string("/proc/thread-self/status")?;
@@ -159,6 +183,36 @@ fn harden() -> Result<()> {
     set_dumpable_behavior(DumpableBehavior::NotDumpable)?;
     worker::close_on_exec()?;
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn pty_pair() -> Result<(OwnedFd, OwnedFd)> {
+    let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
+    let master = pty::openpt(flags)?;
+    pty::grantpt(&master)?;
+    pty::unlockpt(&master)?;
+    let slave = pty::ioctl_tiocgptpeer(&master, flags)?;
+    Ok((master, slave))
+}
+
+/// macOS can only open the slave by name. The name comes from our own
+/// master, and the system keeps it reserved while that stays open. This
+/// process never spawns, so setting close-on-exec afterwards is not a race.
+#[cfg(target_os = "macos")]
+fn pty_pair() -> Result<(OwnedFd, OwnedFd)> {
+    use rustix::{
+        fs::{OFlags, open},
+        io::{FdFlags, fcntl_setfd},
+    };
+    let master = pty::openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY)?;
+    fcntl_setfd(&master, FdFlags::CLOEXEC)?;
+    pty::grantpt(&master)?;
+    pty::unlockpt(&master)?;
+    let name = pty::ptsname(&master, Vec::new())?;
+    let flags = OFlags::RDWR | OFlags::NOCTTY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let slave = open(name, flags, Mode::empty())?;
+    ensure!(rustix::termios::isatty(&slave), "slave is not a terminal");
+    Ok((master, slave))
 }
 
 /// One endpoint of the single-use worker connection. Only the listener
@@ -234,15 +288,18 @@ impl Slot {
     /// access, grant the dedicated group read/write permission, and
     /// verify the result on the same open object before transferring it.
     pub fn open_pty(&self) -> Result<(File, OwnedFd)> {
-        let flags = OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC;
-        let master = pty::openpt(flags)?;
-        pty::grantpt(&master)?;
-        pty::unlockpt(&master)?;
-        let slave = pty::ioctl_tiocgptpeer(&master, flags)?;
+        let (master, slave) = pty_pair()?;
         let before = fstat(&slave)?;
+        #[cfg(target_os = "linux")]
         ensure!(
             before.st_uid == Uid::effective().as_raw() && before.st_mode & 0o7777 == 0o600,
             "privsep PTYs require private devpts mode=0600"
+        );
+        // grantpt gives the slave to us and to the system's tty group.
+        #[cfg(target_os = "macos")]
+        ensure!(
+            before.st_uid == Uid::effective().as_raw() && before.st_mode & 0o7777 == 0o620,
+            "unexpected initial slave permissions"
         );
         // Use the already open slave. Never accept a path from the worker.
         fchown(
@@ -387,6 +444,12 @@ impl Slot {
     }
 }
 
+#[cfg(target_os = "linux")]
+const JOB_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
+// The default from /etc/paths.
+#[cfg(target_os = "macos")]
+const JOB_PATH: &str = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+
 pub fn configure_job(cmd: &mut Command, user: &User) {
     cmd.env_clear()
         .current_dir(&user.dir)
@@ -394,7 +457,7 @@ pub fn configure_job(cmd: &mut Command, user: &User) {
         .env("SHELL", &user.shell)
         .env("LOGNAME", &user.name)
         .env("USER", &user.name)
-        .env("PATH", "/usr/local/bin:/usr/bin:/bin");
+        .env("PATH", JOB_PATH);
 }
 
 fn run_shell(

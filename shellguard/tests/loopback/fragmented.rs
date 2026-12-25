@@ -40,7 +40,7 @@ fn exercise(local: &str) -> Result<()> {
     let (_guard, server) = pair.start_at(daemon, local)?;
     let target = server.parse()?;
 
-    let mut ping = Command::new(SG);
+    let mut ping = Command::new(sg());
     ping.current_dir(&pair.client)
         .args(["--config-dir", ".", "ping", MODE, &addr]);
     let pong = forward(&relay, target, ping, false)?;

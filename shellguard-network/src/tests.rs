@@ -4,16 +4,32 @@ use shellguard_protocol::network::Endpoint;
 use ssh_key::{LineEnding, PrivateKey, certificate::Builder, private::Ed25519Keypair};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     sync::{Arc, atomic::Ordering, mpsc},
 };
-use tempfile::tempdir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
     sync::oneshot,
     time::timeout,
 };
+
+// File selection rejects symlinks. The default macOS path contains one.
+pub(super) fn tempdir() -> Result<tempfile::TempDir> {
+    Ok(tempfile::tempdir_in(std::env::temp_dir().canonicalize()?)?)
+}
+
+// Set an owner-only access list at creation. Windows files otherwise take
+// theirs from the parent directory.
+fn write_key(key: &PrivateKey, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    key.write_openssh_file(path, LineEnding::LF)?;
+    #[cfg(windows)]
+    std::io::Write::write_all(
+        &mut shellguard_winpal::fs::create_private(path)?,
+        key.to_openssh(LineEnding::LF)?.as_bytes(),
+    )?;
+    Ok(())
+}
 
 // A fixed window makes it possible to check that a rekey preserves both
 // certificate bounds. The server and client keep separate local leases.
@@ -51,7 +67,7 @@ async fn pair_until(
     }
     let key: PrivateKey = Ed25519Keypair::from_seed(&[1; 32]).into();
     let ca: PrivateKey = Ed25519Keypair::from_seed(&[2; 32]).into();
-    key.write_openssh_file(a.join("sign"), LineEnding::LF)?;
+    write_key(&key, &a.join("sign"))?;
     ca.public_key().write_openssh_file(b.join("ca.pub"))?;
     let mut cert = Builder::new([3; 32], key.public_key(), VALIDITY.start, valid_before)?;
     cert.valid_principal("shellguard-network:alice")?
@@ -177,7 +193,7 @@ async fn only_initial_setup_reports_a_local_mtu_refusal() -> Result<()> {
     let err = crate::udp::initiate(&udp, &packet, dst).unwrap_err();
     assert_eq!(
         err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(),
-        Some(libc::EMSGSIZE)
+        Some(crate::udp::EMSGSIZE)
     );
     assert!(err.to_string().contains("path MTU"));
     assert!(!send(&udp, &packet, dst)?);
@@ -236,7 +252,11 @@ async fn upload_and_download() -> Result<()> {
             transfer::send(&mut tx, &src, len as u64),
         )?;
         assert_eq!(fs::read(&dst)?, bytes);
-        assert_eq!(fs::metadata(&dst)?.permissions().mode() & 0o077, 0);
+        #[cfg(unix)]
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&dst)?.permissions()) & 0o077,
+            0
+        );
     }
     Ok(())
 }
@@ -779,14 +799,16 @@ fn only_one_operation_and_exact_signed_intent() -> Result<()> {
     Ok(())
 }
 
+// The keys module tests the Windows access checks.
+#[cfg(unix)]
 #[test]
 fn signer_walk_refuses_redirects_and_nonregular_keys() -> Result<()> {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
     let temp = tempdir()?;
     let path = temp.path().canonicalize()?;
     let id = path.join("id");
     let key: PrivateKey = Ed25519Keypair::from_seed(&[7; 32]).into();
-    key.write_openssh_file(&id, LineEnding::LF)?;
+    write_key(&key, &id)?;
     assert!(keys::service_identity(&id).is_ok());
     let link = path.join("link");
     symlink(&id, &link)?;
@@ -838,8 +860,8 @@ async fn cancellation_stops_uncommitted_file_and_queued_packets() -> Result<()> 
     b.step().await?;
     assert!(!b.stream().can_recv());
     let cancel = b.clock.stop.trigger()?;
-    // Poll publication first so the owner creates the staging file and
-    // blocks on the empty stream before cancellation wakes it.
+    // A visible staging name does not prove the blocking worker has
+    // handed its cleanup guard back to the owner yet.
     let (received, ()) = timeout(Duration::from_secs(3), async {
         tokio::join!(biased; transfer::publish(&mut b, &dst, 4), async {
             while fs::read_dir(temp.path()).unwrap().next().is_none() { tokio::task::yield_now().await; }
@@ -847,8 +869,19 @@ async fn cancellation_stops_uncommitted_file_and_queued_packets() -> Result<()> 
         })
     })
     .await?;
-    assert!(received.is_err());
-    assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+    assert!(matches!(received, Err(e) if e.to_string().contains("revoked")));
+    // Cancellation must never publish. A still-running create can drop
+    // its temporary entry just after the cancelled future returns.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            assert!(!dst.try_exists()?);
+            if fs::read_dir(temp.path())?.next().is_none() {
+                return Ok::<_, std::io::Error>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
     Ok(())
 }
 
@@ -880,20 +913,30 @@ async fn file_paths_cannot_follow_a_redirected_parent() -> Result<()> {
     let temp = tempdir()?;
     let dir = temp.path().canonicalize()?;
     fs::create_dir(dir.join("real"))?;
+    #[cfg(unix)]
     std::os::unix::fs::symlink("real", dir.join("alias"))?;
-    fs::write(dir.join("real/in"), b"")?;
+    #[cfg(windows)]
+    {
+        // Unlike a symlink, a junction needs no privilege.
+        let made = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", "alias", "real"])
+            .current_dir(std::env::temp_dir().join(temp.path().file_name().unwrap()))
+            .output()?;
+        assert!(made.status.success(), "{made:?}");
+    }
+    fs::write(dir.join("real").join("in"), b"")?;
     let (mut a, mut b) = pair(&["--upload", "in", "--bytes", "0"], false).await?;
     assert!(
-        transfer::send(&mut a, &dir.join("alias/in"), 0)
+        transfer::send(&mut a, &dir.join("alias").join("in"), 0)
             .await
             .is_err()
     );
     assert!(
-        transfer::publish(&mut b, &dir.join("alias/out"), 0)
+        transfer::publish(&mut b, &dir.join("alias").join("out"), 0)
             .await
             .is_err()
     );
-    assert!(!dir.join("real/out").exists());
+    assert!(!dir.join("real").join("out").exists());
     Ok(())
 }
 
@@ -926,8 +969,10 @@ async fn rekey_keeps_one_partially_written_file() -> Result<()> {
         loop {
             a.step().await?;
             assert!(!dst.exists());
+            // Windows only updates a listed length when the file closes.
+            let acknowledged = a.stream().send_queue() == 0;
             if let Some(stage) = fs::read_dir(temp.path())?.next()
-                && stage?.metadata()?.len() == 16384
+                && (stage?.metadata()?.len() == 16384 || (cfg!(windows) && acknowledged))
             {
                 break;
             }

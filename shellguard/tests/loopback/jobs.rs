@@ -25,7 +25,7 @@ impl Pair {
     }
 
     fn jobs_client(&self, target: &str, key: &str) -> Command {
-        let mut c = Command::new(SG);
+        let mut c = Command::new(sg());
         c.env_clear()
             .env("HOME", &self.client)
             .current_dir(&self.client)
@@ -788,7 +788,6 @@ fn repeated_stop_preserves_a_completed_command_and_both_unread_streams() -> Resu
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn failed_local_write_releases_only_the_reader() -> Result<()> {
     if Uid::effective().is_root() {
@@ -811,11 +810,12 @@ fn failed_local_write_releases_only_the_reader() -> Result<()> {
         ],
     )?;
     p.jobs(&addr, &["start", &job])?;
-    let full = fs::OpenOptions::new().write(true).open("/dev/full")?;
+    let (reader, closed) = std::io::pipe()?;
+    drop(reader);
     let failed = p
         .jobs_client(&addr, p.key)
         .args(["recover", &job])
-        .stdout(full)
+        .stdout(closed)
         .output()?;
     ensure!(failed.status.code() == Some(255), "{failed:?}");
     let status = p.inspect_until(&addr, &job, |s| s["stdout"]["sent"] == 5)?;
@@ -1015,17 +1015,15 @@ fn output_observer_is_scoped_independent_and_revocable() -> Result<()> {
     assert_eq!(obs.stdout, b"hello");
     assert_eq!(obs.stderr, b"err");
 
-    // Failed local sink (/dev/full) leaves job and owner output intact.
-    #[cfg(target_os = "linux")]
-    {
-        let full = fs::OpenOptions::new().write(true).open("/dev/full")?;
-        let failed = p
-            .jobs_client(&addr, "observer")
-            .args(["observe", &job])
-            .stdout(full)
-            .output()?;
-        ensure!(!failed.status.success(), "{failed:?}");
-    }
+    // A failed local sink leaves job and owner output intact.
+    let (reader, closed) = std::io::pipe()?;
+    drop(reader);
+    let failed = p
+        .jobs_client(&addr, "observer")
+        .args(["observe", &job])
+        .stdout(closed)
+        .output()?;
+    ensure!(!failed.status.success(), "{failed:?}");
 
     // Revoke with SIGUSR1: observer is denied immediately, owner still recovers.
     nix::sys::signal::kill(

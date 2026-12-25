@@ -1,4 +1,4 @@
-//! `sg` connects a Unix terminal or pipeline to a remote account.
+//! `sg` connects a local terminal or pipeline to a remote account.
 //!
 //! # Follow a command
 //!
@@ -32,7 +32,7 @@
 //! The [client library](shellguard_client) owns the protocol state. The
 //! [Tokio driver](shellguard::tokio) schedules that state machine for
 //! each connection. This binary supplies the pairing, local signing
-//! identity, destination and Unix I/O.
+//! identity, destination and local I/O.
 //!
 //! [setup]: https://github.com/iqlusioninc/shellguard#try-it
 
@@ -43,11 +43,8 @@ mod jobs;
 use std::{
     env,
     ffi::OsString,
-    fs::{File, OpenOptions},
-    io,
+    fs::File,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    os::unix::process::CommandExt,
-    os::{fd::AsFd, unix::fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process,
 };
@@ -70,7 +67,9 @@ use shellguard_protocol::{
     subcommand_negates_reqs = true
 )]
 struct Cli {
-    /// Directory containing local keys and the peer pin [default: ~/.config/shellguard].
+    /// Directory containing local keys and the peer pin
+    #[cfg_attr(unix, doc = "[default: ~/.config/shellguard].")]
+    #[cfg_attr(windows, doc = "[default: %LOCALAPPDATA%\\shellguard].")]
     #[arg(long, global = true, env = "SHELLGUARD_DIR", value_name = "DIR")]
     config_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -345,20 +344,9 @@ enum Command {
 fn redirect_diagnostics(log_file: Option<PathBuf>) -> Result<Option<File>> {
     // Keep the original pipe exclusively for the remote program. Route
     // diagnostics before loading the identity so key warnings stay local.
-    if let Some(path) = log_file {
-        let log = OpenOptions::new()
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(nix::libc::O_NOFOLLOW)
-            .open(path)
-            .context("open diagnostic log")?;
-        let stderr = File::from(io::stderr().as_fd().try_clone_to_owned()?);
-        rustix::stdio::dup2_stderr(log)?;
-        Ok(Some(stderr))
-    } else {
-        Ok(None)
-    }
+    log_file
+        .map(|path| client::os::redirect_stderr(&path))
+        .transpose()
 }
 
 /// Parse a bare IPv6 address before treating a colon as a port separator.
@@ -412,6 +400,8 @@ impl Transport {
             "[::]:0"
         })
         .await?;
+        #[cfg(windows)]
+        shellguard_winpal::net::ignore_port_unreachable(&socket)?;
         let mut link = Link::initiator(
             socket,
             addr,
@@ -509,13 +499,17 @@ fn main() -> Result<()> {
             })
         }
         Some(Command::Serve { args }) => {
-            let daemon = env::current_exe()?.with_file_name("sgd");
-            let error = process::Command::new(daemon)
-                .arg("--config-dir")
-                .arg(dir()?)
-                .args(args)
-                .exec();
-            Err(error).context("install sgd alongside sg to use sg serve")
+            let daemon = env::current_exe()?
+                .with_file_name("sgd")
+                .with_extension(env::consts::EXE_EXTENSION);
+            let mut daemon = process::Command::new(daemon);
+            daemon.arg("--config-dir").arg(dir()?).args(args);
+            let hint = "install sgd alongside sg to use sg serve";
+            #[cfg(unix)]
+            return Err(std::os::unix::process::CommandExt::exec(&mut daemon)).context(hint);
+            // Windows cannot replace a process. Pass on the exit status.
+            #[cfg(windows)]
+            process::exit(daemon.status().context(hint)?.code().unwrap_or(1));
         }
     }
 }

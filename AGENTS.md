@@ -22,7 +22,10 @@
   (binary `sgd`). Only the daemon creates login PTYs. Share the optional
   Unix service adapter in `shellguard-network`. Keep the endpoint state
   machines in `shellguard-client` and `shellguard-server`, and sanstun and
-  common wire types in `shellguard-protocol`.
+  common wire types in `shellguard-protocol`. Windows counterparts live in
+  `windows.rs` files beside them.
+- Keep every Win32 call in `shellguard-winpal`, the only crate that allows
+  `unsafe`. Expose safe functions, with a safety comment on each block.
 - Keep Tokio in host adapters. Use the same `shellguard::tokio` drivers in
   `sg` and embedded clients. Keep local approval, credentials and device I/O
   with the host. Race readiness hints only. Recheck the binding and scope

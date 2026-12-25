@@ -3,13 +3,15 @@
 //! original shell, irrespective of its position in the inventory.
 
 mod pty;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) mod tests;
 
 use super::*;
 pub(super) use pty::ResumePrograms;
 use pty::Terminal;
 pub(crate) use pty::configure;
+#[cfg(windows)]
+pub(crate) use pty::{FINAL_OUTPUT, shell};
 use shellguard_protocol::{
     MAX_INPUT, MAX_SHELLS, SessionInfo, SessionList, SessionName,
     display::Screens,
@@ -195,7 +197,7 @@ impl Table {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn test_session(&mut self) -> &mut Session {
         &mut self.entries[0].session
     }

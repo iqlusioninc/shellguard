@@ -118,7 +118,7 @@ impl Service {
         })
     }
 
-    /// Serve one operation under the current unprivileged Unix identity.
+    /// Serve one operation under the current unprivileged account.
     pub fn listen(
         self,
         dir: &Path,
@@ -143,13 +143,25 @@ impl Service {
             tokio::runtime::Handle::try_current().is_err(),
             "run this dedicated network service outside an existing Tokio runtime"
         );
-        use nix::unistd::{Gid, Uid};
-        ensure!(
-            !Uid::effective().is_root()
-                && Uid::effective() == Uid::current()
-                && Gid::effective() == Gid::current(),
-            "network requires an unprivileged Unix account"
-        );
+        #[cfg(windows)]
+        {
+            ensure!(
+                !shellguard_winpal::identity::elevated()?,
+                "network refuses SYSTEM and elevated administrators"
+            );
+            // This also keeps keys out of crash reports.
+            shellguard_winpal::process::disable_error_dialogs();
+        }
+        #[cfg(unix)]
+        {
+            use nix::unistd::{Gid, Uid};
+            ensure!(
+                !Uid::effective().is_root()
+                    && Uid::effective() == Uid::current()
+                    && Gid::effective() == Gid::current(),
+                "network requires an unprivileged Unix account"
+            );
+        }
         #[cfg(target_os = "linux")]
         {
             let uid = nix::unistd::getresuid()?;
@@ -165,11 +177,24 @@ impl Service {
             );
             rustix::thread::set_no_new_privs(true)?;
         }
+        #[cfg(target_os = "macos")]
+        {
+            use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+            // Keep the identity and tunnel keys out of core files.
+            let hard = getrlimit(Resource::Core);
+            setrlimit(
+                Resource::Core,
+                Rlimit {
+                    current: Some(0),
+                    ..hard
+                },
+            )?;
+        }
         ensure!(
             !self.name.is_empty() && self.name.len() <= 128,
             "invalid service name"
         );
-        // Only the checked Unix account may open the SSH identity or CA pin.
+        // Only the checked account may open the SSH identity or CA pin.
         let credential = load()?;
         // Only this dedicated service creates a runtime or changes process
         // policy. One task owns all authority and one worker handles disk I/O.
@@ -294,6 +319,8 @@ impl Run {
             lease,
         };
         clock.check()?;
+        #[cfg(windows)]
+        shellguard_winpal::net::ignore_port_unreachable(&udp)?;
         let mut peer = Box::new(Peer::new_with_protocol(
             remote,
             keys::secret(dir)?,
