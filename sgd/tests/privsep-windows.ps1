@@ -55,10 +55,10 @@ function NextSlot {
     $script:slots++
     Until 'no fresh slot' 60 { (Listeners) -ge $script:slots }
 }
-function Client([string]$command) {
+function Client([string]$command, [string]$options = '') {
     $info = New-Object Diagnostics.ProcessStartInfo "$bin\sg.exe"
     # The default limit of a day would exceed the slot's ceiling.
-    $info.Arguments = "--config-dir `"$client`" -i `"$client\id`" --timeout 30 $login -- $command"
+    $info.Arguments = "--config-dir `"$client`" -i `"$client\id`" --timeout 30 $options $login -- $command"
     $info.UseShellExecute = $false
     $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     $process = [Diagnostics.Process]::Start($info)
@@ -73,6 +73,7 @@ function Finish($process) {
 }
 
 $created = @()
+$left = $null
 $task = $false
 $passed = $false
 try {
@@ -148,7 +149,10 @@ try {
     foreach ($role in 'slot-monitor', 'privsep') {
         NextSlot
         # The job itself counts its launches in a file of the login account.
-        $running = Client "cmd /d /c `"echo x>>%USERPROFILE%\launches-$role& ping -n 600 127.0.0.1`""
+        # sg closes its own stderr at the end of the remote one. Later
+        # messages only reach a log file.
+        $messages = "$client\messages-$role"
+        $running = Client "cmd /d /c `"echo x>>%USERPROFILE%\launches-$role& ping -n 600 127.0.0.1`"" "--log-file `"$messages`""
         $began = Get-Date
         Until 'the job did not start' 10 { @(JobProcesses 'ping.exe').Count -gt 0 }
         # Match the exact path. Leave every other process alone.
@@ -163,8 +167,9 @@ try {
             # The listener is alive and must report the lost command. A failed
             # connection gives 255 as well, so check the reason and the time.
             $result = Finish $running
-            if ($result.Code -ne 255 -or $result.Errors -notmatch 'remote pipe I/O failed') {
-                throw "a lost monitor gave code $($result.Code): $($result.Errors)"
+            $text = Get-Content $messages -Raw
+            if ($result.Code -ne 255 -or $text -notmatch 'remote pipe I/O failed') {
+                throw "a lost monitor gave code $($result.Code): $text $($result.Errors)"
             }
             if (((Get-Date) - $began).TotalSeconds -ge 30) { throw 'the job may have reached its own limit' }
             # Stop-Process ends its target with code -1.
@@ -192,14 +197,22 @@ try {
     }
     Get-CimInstance Win32_Process | Where-Object ExecutablePath -like "$bin\*" |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-    Start-Sleep 1
     foreach ($name in $created) {
         $sid = (Get-LocalUser $name).SID.Value
-        Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid | Remove-CimInstance -ErrorAction Continue
+        # Windows can hold a profile open for a while after its last process.
+        for ($try = 1; $try -le 20; $try++) {
+            $profiles = @(Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid)
+            if ($profiles.Count -eq 0) { break }
+            try { $profiles | Remove-CimInstance -ErrorAction Stop } catch {
+                if ($try -eq 20) { $left = "the profile of $name was not removed: $_" }
+                Start-Sleep 1
+            }
+        }
         Remove-LocalUser $name
     }
     foreach ($dir in $bin, $data, $client) { if (Test-Path $dir) { Remove-Item -Recurse -Force $dir } }
 }
+if ($left) { throw $left }
 foreach ($name in $names) {
     if (Get-LocalUser $name -ErrorAction SilentlyContinue) { throw "$name was not removed" }
 }
