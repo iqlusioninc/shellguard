@@ -60,7 +60,7 @@ for short writes, retransmission, and completion.
 The default `terminal` feature adds session selection, ordered input, idle
 expiry, and final screen handling. The host provides a pseudo-terminal
 (PTY) for each shell and an emulator to track the screen. In `sgd`, that
-emulator is [iq-vt100](https://crates.io/crates/iq-vt100). See the
+emulator is [iq-vt100](https://github.com/iqlusioninc/shellguard/tree/main/iq-vt100). See the
 [session example](https://github.com/iqlusioninc/shellguard/blob/main/shellguard-server/src/session.rs)
 for what happens if the PTY accepts just two bytes of a three-byte command.
 

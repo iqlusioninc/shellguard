@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+ncpu="$(getconf _NPROCESSORS_ONLN)"
+
+cd "$(dirname "$0")/../fuzz"
+cargo afl build --locked --release --target-dir target
+mkdir -p out
+
+tmux new-window -c "$PWD" cargo afl fuzz -i in -o out -t 30000 -M main_fuzzer target/release/fuzz
+sleep 5
+for i in $(seq 2 "$ncpu"); do
+    tmux new-window -c "$PWD" cargo afl fuzz -i in -o out -t 30000 -S "secondary_fuzzer_$i" target/release/fuzz
+done

@@ -4,6 +4,8 @@ version = "0.1.0-pre"
 edition.workspace = true
 rust-version.workspace = true
 description = "Tokio UDP driver and optional Unix private TCP services for ShellGuard"
+keywords = ["shellguard", "tokio", "udp", "tcp", "wireguard"]
+categories = ["asynchronous", "network-programming"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/iqlusioninc/shellguard"
 

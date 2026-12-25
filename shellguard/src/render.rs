@@ -1,14 +1,14 @@
 //! Turn one complete image into a local terminal repaint.
 //!
 //! The remote program writes to a pseudo-terminal on the server. The
-//! server runs those bytes through a terminal emulator and serializes its
-//! current screen with `vt100`'s `Screen::contents_formatted`. It appends
+//! server runs those bytes through [iq-vt100](https://docs.rs/iq-vt100)
+//! and calls `Screen::contents_formatted` to serialize the screen. It appends
 //! three input modes so the next keypad press, cursor key, or paste
 //! behaves as the remote application expects.
 //!
 //! The [viewer](shellguard_protocol::display::Viewer) reconstructs that
 //! image from chunks, sometimes using parts of the previous frame. Only
-//! then can [`screen`](crate::render::screen) check UTF-8 and the [repaint grammar][grammar].
+//! then can [`screen`] check UTF-8 and the [repaint grammar][grammar].
 //! A chunk can end in the middle of either a character or a cursor command.
 //! Build the entire repaint in memory before writing so an invalid suffix
 //! cannot leave the terminal partway through a command.
@@ -61,7 +61,7 @@ fn decode(frame: &str) -> Option<String> {
     while let Some(ch) = chars.next() {
         match ch {
             '\x1b' => {
-                // vt100 uses this exact save/erase/restore sequence for a
+                // iq-vt100 uses this exact save/erase/restore sequence for a
                 // cursor just past the right edge of an erased row.
                 const WRAP: &str = "7\x08\x1b[X\x1b8";
                 if let Some(rest) = chars.as_str().strip_prefix(WRAP) {
@@ -133,7 +133,7 @@ fn csi<'a>(input: &'a str, out: &mut String) -> Option<&'a str> {
     Some(rest.as_str())
 }
 
-/// Validate Select Graphic Rendition (SGR) changes in the order `vt100`
+/// Validate Select Graphic Rendition (SGR) changes in the order `iq-vt100`
 /// emits them. For example, the operands `38;2;255;0;1` specify one RGB
 /// foreground color. Consume all five together so the final 1 cannot be
 /// interpreted as an intensity change.
