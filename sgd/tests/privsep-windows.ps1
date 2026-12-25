@@ -13,6 +13,8 @@ $data = "$env:ProgramData\ShellGuardLab"
 $client = "$env:TEMP\ShellGuardLab"
 $log = "$data\log.txt"
 $address = '127.0.0.1:51711'
+# A bare address would log in as the user running this script.
+$login = "sglab-job@$address"
 
 $me = [Security.Principal.WindowsIdentity]::GetCurrent()
 $admin = [Security.Principal.WindowsBuiltInRole]::Administrator
@@ -38,10 +40,14 @@ function Until([string]$what, [int]$seconds, [scriptblock]$done) {
         Start-Sleep -Milliseconds 200
     }
 }
-function JobProcesses {
-    @(Get-CimInstance Win32_Process | Where-Object {
-        (Invoke-CimMethod -InputObject $_ -MethodName GetOwner -ErrorAction SilentlyContinue).User -eq 'sglab-job'
-    })
+# Wrap calls in @(). PowerShell unrolls an empty or single result.
+function JobProcesses([string]$name = '*') {
+    foreach ($item in @(Get-CimInstance Win32_Process)) {
+        if ($item.Name -notlike $name) { continue }
+        # A process can end before this call and then has no owner.
+        $owner = Invoke-CimMethod -InputObject $item -MethodName GetOwner -ErrorAction SilentlyContinue
+        if ($null -ne $owner -and $owner.User -eq 'sglab-job') { $item }
+    }
 }
 $script:slots = 0
 # The supervisor provisions a fresh slot after each one. Wait for the next.
@@ -51,7 +57,8 @@ function NextSlot {
 }
 function Client([string]$command) {
     $info = New-Object Diagnostics.ProcessStartInfo "$bin\sg.exe"
-    $info.Arguments = "--config-dir `"$client`" -i `"$client\id`" $address -- $command"
+    # The default limit of a day would exceed the slot's ceiling.
+    $info.Arguments = "--config-dir `"$client`" -i `"$client\id`" --timeout 30 $login -- $command"
     $info.UseShellExecute = $false
     $info.RedirectStandardInput = $info.RedirectStandardOutput = $info.RedirectStandardError = $true
     $process = [Diagnostics.Process]::Start($info)
@@ -122,35 +129,45 @@ try {
     'ok - a command runs under the login account'
 
     NextSlot
+    # Tell a refusal from a missing file or a failed connection. Never print
+    # what arrived on stdout.
+    if ((Get-Item "$data\server\private.key").Length -eq 0) { throw 'there is no key to protect' }
     $result = Finish (Client "cmd /d /c type $data\server\private.key")
-    if ($result.Code -eq 0 -or $result.Output) { throw 'the job read the listener key' }
+    if ($result.Output) { throw 'the job read the listener key' }
+    if ($result.Code -ne 1 -or $result.Errors -notmatch 'Access is denied') {
+        throw "expected an explicit refusal, got code $($result.Code): $($result.Errors)"
+    }
     'ok - the job cannot read the listener key'
 
     NextSlot
     $result = Finish (Client 'cmd /d /c "start /b ping -n 600 127.0.0.1 >nul & exit 3"')
     if ($result.Code -ne 3) { throw "expected exit code 3: $($result | Out-String)" }
-    Until 'background processes outlived the slot' 15 { (JobProcesses).Count -eq 0 -or (Listeners) -gt $script:slots }
-    if (JobProcesses | Where-Object Name -eq 'PING.EXE') { throw 'background processes outlived the slot' }
+    Until 'background processes outlived the slot' 15 { @(JobProcesses 'ping.exe').Count -eq 0 }
     'ok - background processes end with the slot'
 
     foreach ($role in 'slot-monitor', 'privsep') {
         NextSlot
         $running = Client 'ping -n 600 127.0.0.1'
-        Until 'the job did not start' 20 { JobProcesses | Where-Object Name -eq 'PING.EXE' }
+        Until 'the job did not start' 10 { @(JobProcesses 'ping.exe').Count -gt 0 }
         # Match the exact path. Leave every other process alone.
         $target = @(Get-CimInstance Win32_Process | Where-Object {
             $_.ExecutablePath -eq "$bin\sgd.exe" -and $_.CommandLine -match " $role " -and $_.CommandLine -notmatch ' supervise '
         })
         if ($target.Count -ne 1) { throw "cannot identify the $role process" }
         Stop-Process -Id $target[0].ProcessId -Force
-        Until "the job survived the loss of its $role" 15 { -not (JobProcesses | Where-Object Name -eq 'PING.EXE') }
-        if (-not $running.HasExited) { $running.Kill() }
+        # Both waits together stay below the command's own limit.
+        Until "the job survived the loss of its $role" 10 { @(JobProcesses 'ping.exe').Count -eq 0 }
+        if ($role -eq 'slot-monitor') {
+            # The listener is alive and must report the lost command.
+            $result = Finish $running
+            if ($result.Code -in 0, 124) { throw "a lost monitor gave code $($result.Code)" }
+        } elseif (-not $running.HasExited) { $running.Kill() }
         "ok - the job ends with its $role"
     }
 
     Stop-ScheduledTask sglab
     Until 'a role survived the supervisor' 15 {
-        -not (Get-CimInstance Win32_Process | Where-Object ExecutablePath -eq "$bin\sgd.exe")
+        @(Get-CimInstance Win32_Process | Where-Object ExecutablePath -eq "$bin\sgd.exe").Count -eq 0
     }
     'ok - every role ends with the supervisor'
     $passed = $true
@@ -170,4 +187,9 @@ try {
     }
     foreach ($dir in $bin, $data, $client) { if (Test-Path $dir) { Remove-Item -Recurse -Force $dir } }
 }
+foreach ($name in $names) {
+    if (Get-LocalUser $name -ErrorAction SilentlyContinue) { throw "$name was not removed" }
+}
+foreach ($dir in $bin, $data, $client) { if (Test-Path $dir) { throw "$dir was not removed" } }
+if (Get-ScheduledTask sglab -ErrorAction SilentlyContinue) { throw 'task sglab was not removed' }
 'PASSED: Windows privilege separation'

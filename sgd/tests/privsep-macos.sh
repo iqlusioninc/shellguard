@@ -8,6 +8,7 @@
 set -euo pipefail
 export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 lab=/Library/ShellGuardLab addr=127.0.0.1:51711
+host=sglab-job@$addr
 names=(sglab-guard sglab-timer sglab-job sglab-tty)
 
 die() { echo "FAILED: $*" >&2; exit 1; }
@@ -25,20 +26,29 @@ for i in 0 1 2 3; do
     ! dscl . -list /Groups PrimaryGroupID | awk '{print $2}' | grep -qx $((id + i)) || die "GID in use"
 done
 
-supervisor=
+supervisor= client=
 cleanup() {
     status=$?
     trap - EXIT
-    if [[ -n $supervisor ]]; then
-        kill "$supervisor" 2>/dev/null || true
-        wait "$supervisor" 2>/dev/null || true
-    fi
-    if ((status)) && [[ -e $lab/log ]]; then cat "$lab/log" >&2; fi
-    for name in "${names[@]}"; do
-        dscl . -delete "/Users/$name" 2>/dev/null || true
-        dscl . -delete "/Groups/$name" 2>/dev/null || true
+    set +e
+    for pid in $client $supervisor; do
+        kill "$pid" 2>/dev/null
+        wait "$pid" 2>/dev/null
     done
-    rm -rf "$lab"
+    if ((status)) && [[ -e $lab/log ]]; then cat "$lab/log" >&2; fi
+    for i in 0 1 2 3; do
+        # Nothing used these numbers before this script.
+        pkill -KILL -U $((id + i))
+        dscl . -delete "/Users/${names[i]}" 2>/dev/null
+        dscl . -delete "/Groups/${names[i]}" 2>/dev/null
+        for kind in Users Groups; do
+            if dscl . -read "/$kind/${names[i]}" >/dev/null 2>&1; then
+                echo "FAILED: ${names[i]} was not removed" >&2
+                status=1
+            fi
+        done
+    done
+    rm -rf "$lab" || status=1
     exit "$status"
 }
 trap cleanup EXIT
@@ -84,10 +94,25 @@ start() {
     done
     die "the listener did not start"
 }
-# Bound every client. macOS has no timeout(1).
-sg() { perl -e 'alarm 40; exec @ARGV' "$lab/sg" --config-dir "$lab/client" -i "$lab/client/id" "$addr" "$@" </dev/null; }
-ended() { wait "$supervisor" || true; supervisor=; }
-job_processes() { ps -axo user=,command= | awk '$1 == "sglab-job"'; }
+# Bound every client. macOS has no timeout(1). A bare host would log in as
+# the user running this script, and the default command limit of a day would
+# exceed the slot's ceiling.
+sg=("$lab/sg" --config-dir "$lab/client" -i "$lab/client/id")
+bounded=(perl -e 'alarm 40; exec @ARGV or exit 126')
+job() { "${bounded[@]}" "${sg[@]}" --timeout 30 "$host" -- "$@" </dev/null; }
+# The listener ends once the client has confirmed the result.
+ended() {
+    for ((n = 0; n < 300; n++)); do
+        if ! kill -0 "$supervisor" 2>/dev/null; then
+            wait "$supervisor" || true
+            supervisor=
+            return 0
+        fi
+        sleep 0.1
+    done
+    die "the supervisor did not end"
+}
+job_processes() { ps -axo user=,pid=,command= | awk '$1 == "sglab-job"'; }
 no_job() {
     for ((n = 0; n < 100; n++)); do
         [[ -n $(job_processes) ]] || return 0
@@ -96,60 +121,108 @@ no_job() {
     job_processes >&2
     die "$1"
 }
+job_shows() {
+    for ((n = 0; n < 100; n++)); do
+        ! job_processes | grep "$1" >/dev/null || return 0
+        sleep 0.1
+    done
+    die "no login process shows '$1'"
+}
 
 start 120
-[[ $(sg -- /usr/bin/id -un) == sglab-job ]] || die "a command runs under the wrong account"
+[[ $(job /usr/bin/id -un) == sglab-job ]] || die "a command runs under the wrong account"
 ended; no_job "a finished slot left processes"
-echo "ok 1 - a command runs under the login account"
+echo "ok - a command runs under the login account"
+
+# Tell a refusal from a missing file or a failed connection. Count what
+# arrives on stdout and never print it.
+[[ -s $lab/server/private.key ]] || die "there is no key to protect"
+start 120
+code=0
+job /bin/cat "$lab/server/private.key" 2>"$lab/errors" | wc -c >"$lab/count" || code=$?
+[[ $(tr -d ' ' <"$lab/count") == 0 ]] || die "the job read the listener's key"
+[[ $code == 1 ]] && grep -q 'private.key: Permission denied' "$lab/errors" || {
+    cat "$lab/errors" >&2
+    die "expected an explicit refusal, got code $code"
+}
+ended; no_job "a finished slot left processes"
+echo "ok - the job cannot read the listener's key"
 
 start 120
-! sg -- /bin/cat "$lab/server/private.key" >/dev/null 2>&1 || die "the job read the listener's key"
-ended
-echo "ok 2 - the job cannot read the listener's key"
-
-start 120
-sg -- /bin/sh -c 'sleep 600 & sleep 600 >/dev/null 2>&1 & exit 3' >/dev/null && code=0 || code=$?
+code=0
+job /bin/sh -c 'sleep 600 & sleep 600 >/dev/null 2>&1 & exit 3' >/dev/null || code=$?
 [[ $code == 3 ]] || die "expected exit code 3, got $code"
 ended; no_job "background processes outlived the slot"
-echo "ok 3 - background processes end with the slot"
+echo "ok - background processes end with the slot"
 
 for role in slot-monitor privsep; do
     start 120
-    sg -- /bin/sh -c 'sleep 600 & sleep 600' >/dev/null 2>&1 &
+    # Run it directly, so that $! is the client and not a subshell.
+    "${bounded[@]}" "${sg[@]}" --timeout 30 "$host" -- \
+        /bin/sh -c 'sleep 600 & sleep 600' </dev/null >/dev/null 2>&1 &
     client=$!
-    for ((n = 0; n < 100; n++)); do
-        job_processes | grep -q 'sleep 600' && break
-        sleep 0.1
-    done
-    job_processes | grep -q 'sleep 600' || die "the job did not start"
+    job_shows 'sleep 600'
     signal=KILL; [[ $role != slot-monitor ]] || signal=STOP
-    pid=$(ps -axo pid=,ppid=,command= | awk -v p="$supervisor" -v r="$role" '$2 == p && index($0, r) {print $1}')
+    pid=$(ps -axo pid=,ppid=,command= | awk -v p="$supervisor" -v r=" $role " '$2 == p && index($0, r) {print $1}')
     [[ $pid =~ ^[0-9]+$ ]] || die "cannot identify the $role process"
     kill -"$signal" "$pid"
+    # Both waits together stay below the command's own limit.
     no_job "the job survived the loss of its $role"
-    kill "$client" 2>/dev/null || true
-    wait "$client" 2>/dev/null || true
-    kill "$supervisor" 2>/dev/null || true
+    if [[ $role == slot-monitor ]]; then
+        # The listener is alive and must report the lost command.
+        code=0; wait "$client" || code=$?
+        [[ $code != 0 && $code != 124 && $code -lt 128 ]] || die "a lost monitor gave code $code"
+    else
+        kill "$client" 2>/dev/null || true
+        wait "$client" 2>/dev/null || true
+    fi
+    client=
     ended
     echo "ok - the job ends when its $role is sent SIG$signal"
 done
 
+# A headless runner has no terminal whose size expect could copy. Print
+# results without spaces, which a repaint may replace with cursor moves.
+cat > "$lab/shell.exp" <<'EXPECT'
+set timeout 20
+set env(TERM) xterm-256color
+set stty_init "rows 40 columns 120"
+proc want {pattern code} {
+    expect {
+        -re $pattern {}
+        timeout {exit $code}
+        eof {exit [expr {$code + 1}]}
+    }
+}
+spawn {*}$argv
+want {\$} 10
+send -- "echo who=\$(id -un)\r"
+want {who=sglab-job} 20
+send -- "echo size=\$(stty size | tr ' ' x)\r"
+want {size=40x120} 30
+send -- "echo tty=\$(tty)\r"
+want {tty=/dev/ttys[0-9]+} 40
+send -- "test -r \$(tty) && test -w \$(tty) && echo reopen-\$((40 + 2))\r"
+want {reopen-42} 50
+send -- "exit\r"
+expect {
+    eof {}
+    timeout {exit 60}
+}
+exit [lindex [wait] 3]
+EXPECT
 start 120
-perl -e 'alarm 40; exec @ARGV' /usr/bin/expect -c "
-    set timeout 20
-    spawn $lab/sg --config-dir $lab/client -i $lab/client/id $addr
-    expect {\\$ } {} timeout {exit 2}
-    send \"id -un; tty; stty size; test -r \\\$(tty) && echo reopen-ok\r\"
-    expect {sglab-job} {} timeout {exit 3}
-    expect -re {/dev/ttys[0-9]+} {} timeout {exit 4}
-    expect {reopen-ok} {} timeout {exit 5}
-    send \"exit\r\"
-    expect eof" || die "interactive shell, step $?"
+code=0
+"${bounded[@]}" /usr/bin/expect "$lab/shell.exp" "${sg[@]}" "$host" </dev/null || code=$?
+[[ $code == 0 ]] || die "interactive shell, step $code"
 ended; no_job "the shell left processes"
 echo "ok - an interactive shell runs on a terminal of the login account"
 
-start 3
-sleep 5
+start 8
+job_shows slot-worker
+sleep 8
 no_job "an idle worker outlived its ceiling"
+kill "$supervisor" 2>/dev/null || true
+ended
 echo "ok - the ceiling ends an idle worker"
 echo "PASSED: macOS privilege separation"
