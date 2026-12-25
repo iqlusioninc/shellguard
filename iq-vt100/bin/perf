@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eux
+
+cd "$(dirname "$0")/.."
+target="${CARGO_TARGET_DIR:-../target}"
+CARGO_PROFILE_RELEASE_DEBUG=true cargo build --locked --release --target-dir "$target" --example "$1"
+time perf record -o "$target/perf.data" -F99 --call-graph dwarf,16384 "$target/release/examples/$1" > /dev/null
+perf script -i "$target/perf.data" > "$target/perf.script"
+stackcollapse-perf.pl "$target/perf.script" > "$target/perf.collapsed"
+flamegraph.pl "$target/perf.collapsed" > "$target/perf.svg"
+printf 'Flame graph saved to %s/perf.svg\n' "$target"

@@ -1,0 +1,64 @@
+name: iq-vt100
+
+on:
+  pull_request:
+    paths:
+      - 'iq-vt100/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.github/workflows/iq-vt100.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'iq-vt100/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '.cargo/**'
+      - '.github/workflows/iq-vt100.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -Dwarnings
+  RUSTDOCFLAGS: -Dwarnings
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          targets: thumbv7em-none-eabi
+      - run: cargo test --locked -p iq-vt100
+      - run: cargo test --locked -p iq-vt100 --no-default-features
+      # With both features enabled the write tests use std::io::Write.
+      - run: cargo test --locked -p iq-vt100 --no-default-features --features embedded-io --test write
+      # The replay driver has its own workspace to keep AFL out of normal builds.
+      - run: cargo check --locked --manifest-path iq-vt100/fuzz/Cargo.toml
+      - name: Check the parser and embedded I/O adapter without std
+        run: |
+          cargo check --locked -p iq-vt100 --lib --target thumbv7em-none-eabi --no-default-features
+          cargo check --locked -p iq-vt100 --lib --target thumbv7em-none-eabi --no-default-features --features embedded-io
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: 1.85.0
+      - run: cargo check --locked -p iq-vt100 --lib --all-features
