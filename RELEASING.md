@@ -14,6 +14,7 @@ each package.
 | Package settings | Release tag pattern |
 | --- | --- |
 | [cap-async](https://crates.io/crates/cap-async/settings/new-trusted-publisher) | `cap-async/v*` |
+| [iq-vt100](https://crates.io/crates/iq-vt100/settings/new-trusted-publisher) | `iq-vt100/v*` |
 | [shellguard-protocol](https://crates.io/crates/shellguard-protocol/settings/new-trusted-publisher) | `shellguard-protocol/v*` |
 | [shellguard-network](https://crates.io/crates/shellguard-network/settings/new-trusted-publisher) | `shellguard-network/v*` |
 | [shellguard-client](https://crates.io/crates/shellguard-client/settings/new-trusted-publisher) | `shellguard-client/v*` |
@@ -21,7 +22,7 @@ each package.
 | [shellguard](https://crates.io/crates/shellguard/settings/new-trusted-publisher) | `shellguard/v*` |
 | [sgd](https://crates.io/crates/sgd/settings/new-trusted-publisher) | `sgd/v*` |
 
-All seven entries use the same values.
+All packages use the same values.
 
 | Field | Value |
 | --- | --- |
@@ -63,6 +64,17 @@ The following sequence uses `0.1.0-pre`.
 7. Push `shellguard/v0.1.0-pre` and `sgd/v0.1.0-pre` from that commit.
    These two can run in parallel.
 
-Check the daemon archive's manifest and lockfile when reviewing terminal
-changes. The `vt100` dependency names the `iq-vt100` package on crates.io.
-Run the server's Unicode repaint test before switching back to upstream.
+## Terminal emulator releases
+
+`iq-vt100` has its own version and retains the library name `vt100`. Before
+its first release here, configure the publisher above, allow `iq-vt100/v*`
+in the environment's deployment rules, and retire the previous publisher.
+Version 0.18.2 was already published at the time of import.
+
+For a parser change that ships with the daemon, update the crate version,
+the [changelog](iq-vt100/CHANGELOG.md), the workspace dependency minimum,
+and both the workspace and `iq-vt100/fuzz` lockfiles. Check the
+[parser tests](.github/workflows/iq-vt100.yml), daemon history tests, and
+client repaint tests together. Tag the parser first and wait for crates.io
+to serve it before tagging `sgd`. Inspect the packaged daemon's manifest
+and lockfile to confirm that it resolves the tested release.
