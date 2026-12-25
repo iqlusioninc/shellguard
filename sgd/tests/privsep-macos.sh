@@ -39,8 +39,8 @@ cleanup() {
     for i in 0 1 2 3; do
         # Nothing used these numbers before this script.
         pkill -KILL -U $((id + i))
-        dscl . -delete "/Users/${names[i]}" 2>/dev/null
-        dscl . -delete "/Groups/${names[i]}" 2>/dev/null
+        dscl . -delete "/Users/${names[i]}" >/dev/null 2>&1
+        dscl . -delete "/Groups/${names[i]}" >/dev/null 2>&1
         for kind in Users Groups; do
             if dscl . -read "/$kind/${names[i]}" >/dev/null 2>&1; then
                 echo "FAILED: ${names[i]} was not removed" >&2
@@ -157,10 +157,13 @@ echo "ok - background processes end with the slot"
 
 for role in slot-monitor privsep; do
     start 120
+    # The job itself counts its launches in a file of the login account.
+    launches=$lab/sglab-job/launches-$role
     # Run it directly, so that $! is the client and not a subshell.
     "${bounded[@]}" "${sg[@]}" --timeout 30 "$host" -- \
-        /bin/sh -c 'sleep 600 & sleep 600' </dev/null >/dev/null 2>&1 &
-    client=$!
+        /bin/sh -c 'echo x >>"$0"; sleep 600 & sleep 600' "$launches" \
+        </dev/null >/dev/null 2>"$lab/errors" &
+    client=$! began=$SECONDS
     job_shows 'sleep 600'
     signal=KILL; [[ $role != slot-monitor ]] || signal=STOP
     pid=$(ps -axo pid=,ppid=,command= | awk -v p="$supervisor" -v r=" $role " '$2 == p && index($0, r) {print $1}')
@@ -169,14 +172,22 @@ for role in slot-monitor privsep; do
     # Both waits together stay below the command's own limit.
     no_job "the job survived the loss of its $role"
     if [[ $role == slot-monitor ]]; then
-        # The listener is alive and must report the lost command.
+        # The listener is alive and must report the lost command. A failed
+        # connection gives 255 as well, so check the reason and the time.
         code=0; wait "$client" || code=$?
-        [[ $code != 0 && $code != 124 && $code -lt 128 ]] || die "a lost monitor gave code $code"
+        client=
+        if [[ $code != 255 ]] || ! grep -q 'remote pipe I/O failed' "$lab/errors"; then
+            cat "$lab/errors" >&2
+            die "a lost monitor gave code $code"
+        fi
+        ((SECONDS - began < 30)) || die "the job may have reached its own limit"
+        grep -q 'monitor missed its heartbeats' "$lab/log" || die "the supervisor blames something else"
     else
         kill "$client" 2>/dev/null || true
         wait "$client" 2>/dev/null || true
     fi
     client=
+    [[ $(cat "$launches") == x ]] || die "expected exactly one launch"
     ended
     echo "ok - the job ends when its $role is sent SIG$signal"
 done

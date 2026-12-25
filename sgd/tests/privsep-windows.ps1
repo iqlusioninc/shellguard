@@ -147,7 +147,9 @@ try {
 
     foreach ($role in 'slot-monitor', 'privsep') {
         NextSlot
-        $running = Client 'ping -n 600 127.0.0.1'
+        # The job itself counts its launches in a file of the login account.
+        $running = Client "cmd /d /c `"echo x>>%USERPROFILE%\launches-$role& ping -n 600 127.0.0.1`""
+        $began = Get-Date
         Until 'the job did not start' 10 { @(JobProcesses 'ping.exe').Count -gt 0 }
         # Match the exact path. Leave every other process alone.
         $target = @(Get-CimInstance Win32_Process | Where-Object {
@@ -158,10 +160,21 @@ try {
         # Both waits together stay below the command's own limit.
         Until "the job survived the loss of its $role" 10 { @(JobProcesses 'ping.exe').Count -eq 0 }
         if ($role -eq 'slot-monitor') {
-            # The listener is alive and must report the lost command.
+            # The listener is alive and must report the lost command. A failed
+            # connection gives 255 as well, so check the reason and the time.
             $result = Finish $running
-            if ($result.Code -in 0, 124) { throw "a lost monitor gave code $($result.Code)" }
+            if ($result.Code -ne 255 -or $result.Errors -notmatch 'remote pipe I/O failed') {
+                throw "a lost monitor gave code $($result.Code): $($result.Errors)"
+            }
+            if (((Get-Date) - $began).TotalSeconds -ge 30) { throw 'the job may have reached its own limit' }
+            # Stop-Process ends its target with code -1.
+            if (-not (Select-String -Path $log -SimpleMatch 'monitor ended, code 0xffffffff')) {
+                throw 'the supervisor blames something else'
+            }
         } elseif (-not $running.HasExited) { $running.Kill() }
+        $sid = (Get-LocalUser sglab-job).SID.Value
+        $home_dir = (Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid).LocalPath
+        if (@(Get-Content "$home_dir\launches-$role").Count -ne 1) { throw 'expected exactly one launch' }
         "ok - the job ends with its $role"
     }
 
