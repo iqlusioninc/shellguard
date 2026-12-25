@@ -674,7 +674,9 @@ mod tests {
         // A bare name must come from PATH, never from the directory.
         assert!(resolve(OsStr::new("both"), OsStr::new("."), &dir).is_err());
 
-        // Text with an .exe name is not a program and starts nothing.
+        // Text with an .exe name is not a program and starts nothing. Windows
+        // can report it in a dialog that waits for a click, so do as sgd does.
+        disable_error_dialogs();
         let (env, home, _) = setup()?;
         let (_, a) = Writer::pair(&token("text-0"))?;
         let (_, b) = Reader::pair(&token("text-1"))?;

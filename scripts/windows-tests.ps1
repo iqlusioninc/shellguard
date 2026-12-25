@@ -12,7 +12,7 @@ if ($LASTEXITCODE) { throw 'icacls failed' }
 
 # Without a changed environment block the child gets this user's own.
 $start = New-Object Diagnostics.ProcessStartInfo "$env:SystemRoot\System32\cmd.exe"
-$start.Arguments = '/d /c "(whoami /groups & set) > user.txt 2>&1 & call run.cmd > run.txt 2>&1 < nul"'
+$start.Arguments = '/d /c "whoami /groups > user.txt 2>&1 & call run.cmd > run.txt 2>&1 < nul"'
 $start.WorkingDirectory = $Bundle
 $start.UserName = 'sgtest'
 $start.Domain = $env:COMPUTERNAME
