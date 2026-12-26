@@ -1123,8 +1123,11 @@ rejection of late or uncertain replies match Linux. The rest differs.
 - The Windows worker cannot write to the supervisor's log. Its exit code
   appears there instead.
 
-[Account tests](../sgd/tests/privsep-platforms.md) for both systems exist but
-have not passed on a real machine yet. Treat this mode as untested there.
+CI runs the [account tests](../sgd/tests/privsep-platforms.md) on GitHub-hosted
+macOS and Windows runners. Both check the login account, access to the
+listener's key, and cleanup after losing the monitor or the listener. Only
+macOS checks an interactive shell and the idle ceiling, and only Windows
+checks the loss of the supervisor.
 
 ## Acceptance tests
 
