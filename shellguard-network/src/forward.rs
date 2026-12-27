@@ -85,6 +85,11 @@ impl Drop for Relay {
 
 impl Relay {
     fn new(handle: SocketHandle, host: Option<TcpStream>) -> Self {
+        if let Some(stream) = &host {
+            // The caller may already have gone away. The first read reports
+            // that and ends this relay alone.
+            let _ = stream.set_nodelay(true);
+        }
         Self {
             handle,
             host,
@@ -136,6 +141,7 @@ impl Relay {
             // in-flight socket across wakeups, timeouts, and handover.
             let stream = std::net::TcpStream::from(socket()?);
             stream.set_nonblocking(true)?;
+            stream.set_nodelay(true)?;
             clock.check()?;
             match net::connect(&stream, &addr) {
                 Ok(()) => {}
@@ -401,5 +407,52 @@ fn reserved_port_is_not_listening() -> Result<()> {
     );
     net::listen(&socket, 1)?;
     let _client = TcpStream::connect(addr)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn relayed_host_sockets_do_not_wait_for_an_ack() -> Result<()> {
+    use super::{Stop, stack::Stack};
+
+    // Establish one private connection from the listening to the dialing end.
+    let mut listen = Stack::new(true, [1; 32])?;
+    let mut connect = Stack::new(false, [1; 32])?;
+    listen.listener = Some(true);
+    connect.listener = Some(false);
+    let near = listen.forward(0)?;
+    let far = connect.forward(0)?;
+    let now = smoltcp::time::Instant::from_secs(5);
+    for _ in 0..4 {
+        listen.poll(now);
+        while let Some(ip) = listen.output() {
+            connect.input(listen.binding, &ip);
+        }
+        connect.poll(now);
+        while let Some(ip) = connect.output() {
+            listen.input(connect.binding, &ip);
+        }
+    }
+
+    // The kernel's own Nagle would hold back the second of two small writes
+    // until the application at that end sent its delayed ACK.
+    let host = Listener::bind("127.0.0.1:0").await?;
+    let caller = TcpStream::connect(host.local_addr()?).await?;
+    let (accepted, _) = host.accept().await?;
+    let relay = Relay::new(near, Some(accepted));
+    assert!(relay.host.as_ref().context("accepted")?.nodelay()?);
+    drop(caller);
+
+    let clock = Clock {
+        validity: None,
+        stop: Stop::new()?,
+        start: Instant::now(),
+        wall: std::time::SystemTime::now(),
+        lease: Duration::from_secs(60),
+    };
+    let mut relay = Relay::new(far, None);
+    let mut dials = Dials::default();
+    let target = host.local_addr()?.port();
+    relay.pump(connect.tcp(far), &clock, Some((target, &mut dials)))?;
+    assert!(relay.host.as_ref().context("dialed")?.nodelay()?);
     Ok(())
 }
