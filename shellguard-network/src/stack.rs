@@ -109,6 +109,9 @@ impl Stack {
             "connection budget exhausted"
         );
         let mut sock = socket();
+        // Relays carry interactive traffic. Nagle would hold a second small
+        // write until the peer's delayed ACK for the first one.
+        sock.set_nagle_enabled(false);
         if self.listener == Some(true) {
             sock.connect(
                 self.iface.context(),
@@ -429,5 +432,40 @@ fn duplicate_syn_cannot_consume_a_slot_and_fresh_syn_can_retry() -> Result<()> {
         connector.tcp(replacement).remote_endpoint().unwrap().port,
         FIRST + 9
     );
+    Ok(())
+}
+
+#[test]
+fn a_small_relay_write_does_not_wait_for_the_previous_ack() -> Result<()> {
+    use smoltcp::socket::tcp;
+
+    let mut client = Stack::new(true, [1; 32])?;
+    let mut server = Stack::new(false, [1; 32])?;
+    client.listener = Some(true);
+    server.listener = Some(false);
+    let sender = client.forward(0)?;
+    let receiver = server.forward(0)?;
+    let now = Instant::from_secs(5);
+    for _ in 0..4 {
+        client.poll(now);
+        while let Some(ip) = client.output() {
+            server.input(client.binding, &ip);
+        }
+        server.poll(now);
+        while let Some(ip) = server.output() {
+            client.input(server.binding, &ip);
+        }
+    }
+    assert_eq!(client.tcp(sender).state(), tcp::State::Established);
+    assert_eq!(server.tcp(receiver).state(), tcp::State::Established);
+
+    // Withhold every ACK and stop the clock. Both writes must still leave.
+    for byte in [b"a", b"b"] {
+        assert_eq!(client.tcp(sender).send_slice(byte)?, 1);
+        client.poll(now);
+        let ip = client.output().expect("held for an ACK");
+        assert_eq!(ip.last(), Some(&byte[0]));
+        assert!(client.output().is_none());
+    }
     Ok(())
 }
