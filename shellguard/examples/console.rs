@@ -4,6 +4,7 @@
 //! console STEP... -- PROGRAM ARG...
 //!   want TEXT        wait for printed text, ignoring all spaces
 //!   send TEXT        type a line
+//!   repeat TEXT      type a line every second until the next want matches
 //!   size ROWSxCOLS   resize the terminal, which starts at 40x120
 //! ```
 //!
@@ -16,7 +17,7 @@ use std::{
     env,
     io::{Read, Write},
     process::ExitCode,
-    sync::mpsc::{self, Receiver},
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
     thread,
     time::{Duration, Instant},
 };
@@ -27,6 +28,7 @@ const LIMIT: Duration = Duration::from_secs(20);
 enum Step {
     Want(String),
     Send(String),
+    Repeat(String),
     Size(u16, u16),
 }
 
@@ -46,6 +48,7 @@ fn parse(args: &[String]) -> Result<(Vec<Step>, &[String])> {
             Ok(match step[0].as_str() {
                 "want" => Step::Want(step[1].split_whitespace().collect()),
                 "send" => Step::Send(step[1].clone()),
+                "repeat" => Step::Repeat(step[1].clone()),
                 "size" => {
                     let (rows, cols) = step[1].split_once('x').context("expected ROWSxCOLS")?;
                     Step::Size(rows.parse()?, cols.parse()?)
@@ -158,15 +161,33 @@ fn run(args: &[String]) -> Result<u8> {
 
     let mut text = Text::default();
     let mut script = || -> Result<()> {
+        let mut repeat = None;
         for step in &steps {
             match step {
                 Step::Want(wanted) => {
                     let end = Instant::now() + LIMIT;
+                    let line = repeat.take();
+                    let mut again = Instant::now();
                     while !text.take(wanted) {
-                        next(&output, &mut *input, &mut text, end)
-                            .with_context(|| format!("wanted {wanted:?}, got {:?}", text.seen))?;
+                        let now = Instant::now();
+                        let mut until = end;
+                        if let Some(line) = line {
+                            if now >= again {
+                                again = now + Duration::from_secs(1);
+                                input.write_all(format!("{line}\r").as_bytes())?;
+                            }
+                            until = end.min(again);
+                        }
+                        if let Err(e) = next(&output, &mut *input, &mut text, until)
+                            && (until == end || !e.is::<RecvTimeoutError>())
+                        {
+                            return Err(
+                                e.context(format!("wanted {wanted:?}, got {:?}", text.seen))
+                            );
+                        }
                     }
                 }
+                Step::Repeat(line) => repeat = Some(line),
                 Step::Send(line) => input.write_all(format!("{line}\r").as_bytes())?,
                 Step::Size(rows, cols) => pty.master.resize(size(*rows, *cols))?,
             }

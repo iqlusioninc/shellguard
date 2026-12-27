@@ -153,9 +153,10 @@ try {
     NextSlot
     # Every wanted text differs from what is typed, so an echo cannot match.
     # The prompt shows the account's name too. Match whoami's whole answer.
+    # sg looks for a new window size a few times a second, so ask repeatedly.
     $steps = 'want', '>', 'send', 'whoami', 'want', "$env:COMPUTERNAME\sglab-job".ToLower(),
         'send', 'mode con', 'want', 'Lines: 40', 'want', 'Columns: 120',
-        'size', '45x132', 'send', 'cls& mode con', 'want', 'Lines: 45', 'want', 'Columns: 132',
+        'size', '45x132', 'repeat', 'cls& mode con', 'want', 'Lines: 45', 'want', 'Columns: 132',
         'send', 'start /b ping -n 600 127.0.0.1 >nul', 'send', 'set /a 1200+34', 'want', '1234',
         'send', 'exit'
     Run "$bin\console.exe" ($steps + '--', "$bin\sg.exe", '--config-dir', $client, '-i', "$client\id", $login) | Out-Null
@@ -235,8 +236,16 @@ try {
         for ($try = 1; $try -le 20; $try++) {
             $profiles = @(Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid)
             if ($profiles.Count -eq 0) { break }
+            # A supervisor that is killed cannot unload the login profile.
+            # Every process of the account is gone, so do that here.
+            foreach ($hive in "${sid}_Classes", $sid) {
+                if (Test-Path "Registry::HKEY_USERS\$hive") { cmd /d /c "reg unload `"HKU\$hive`" >nul 2>&1" }
+            }
             try { $profiles | Remove-CimInstance -ErrorAction Stop } catch {
-                if ($try -eq 20) { $left = "the profile of $name was not removed: $_" }
+                if ($try -eq 20) {
+                    $loaded = Test-Path "Registry::HKEY_USERS\$sid"
+                    $left = "the profile of $name was not removed (still loaded: $loaded): $_"
+                }
                 Start-Sleep 1
             }
         }
