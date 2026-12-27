@@ -451,13 +451,15 @@ mod tests {
     }
 
     /// Run three scripts. The worker script writes PIDs to `$1` and gets a
-    /// session of its own from its first command, like the real one.
+    /// session of its own from its first command, like the real one. The
+    /// monitor script can read them there.
     fn case(listener: &str, monitor: &str, watchdog: u64) -> Result<Duration> {
         let temp = tempfile::tempdir()?;
         let log = temp.path().join("pids");
+        File::create(&log)?;
         let (heartbeat, beat) = std::io::pipe()?;
         let mut monitor = sh(monitor);
-        monitor.stdout(beat);
+        monitor.arg("sh").arg(&log).stdout(beat);
         let mut worker = sh(
             // An interactive shell puts background jobs in their own groups.
             "set -m; sleep 60 & echo $! >> \"$1\"; (sleep 60 & echo $! >> \"$1\"; wait) & \
@@ -521,7 +523,10 @@ mod tests {
         monitor.stop();
         assert!(monitor.exited()?);
 
-        let took = case("sleep 3", "kill -STOP $$; sleep 60", 1)?;
+        // Beat until the worker has listed all its processes.
+        let monitor = "while echo; [ $(wc -l <\"$1\") -lt 4 ]; do sleep 0.1; done; \
+                       kill -STOP $$; sleep 60";
+        let took = case("sleep 3", monitor, 1)?;
         assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(15));
         Ok(())
     }

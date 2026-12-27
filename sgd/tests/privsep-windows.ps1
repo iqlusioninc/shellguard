@@ -75,6 +75,7 @@ function Finish($process) {
 
 $created = @()
 $left = $null
+$unload = 'not tried'
 $task = $false
 $passed = $false
 try {
@@ -201,6 +202,8 @@ try {
     }
 
     # The supervisor waits before it repeats. Stop it while a slot is live.
+    $hive = "Registry::HKEY_USERS\$((Get-LocalUser sglab-job).SID.Value)"
+    "note - login profile loaded between slots: $(Test-Path $hive)"
     NextSlot
     Stop-ScheduledTask sglab
     $gone = { @(Get-CimInstance Win32_Process | Where-Object ExecutablePath -eq "$bin\sgd.exe").Count -eq 0 }
@@ -239,12 +242,16 @@ try {
             # A supervisor that is killed cannot unload the login profile.
             # Every process of the account is gone, so do that here.
             foreach ($hive in "${sid}_Classes", $sid) {
-                if (Test-Path "Registry::HKEY_USERS\$hive") { cmd /d /c "reg unload `"HKU\$hive`" >nul 2>&1" }
+                if (Test-Path "Registry::HKEY_USERS\$hive") { $unload = cmd /d /c "reg unload `"HKU\$hive`" 2>&1" }
             }
             try { $profiles | Remove-CimInstance -ErrorAction Stop } catch {
                 if ($try -eq 20) {
+                    $reason = "$_"
                     $loaded = Test-Path "Registry::HKEY_USERS\$sid"
-                    $left = "the profile of $name was not removed (still loaded: $loaded): $_"
+                    $list = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
+                    $entry = Get-ItemProperty "$list\$sid" -ErrorAction SilentlyContinue | Format-List | Out-String
+                    $owned = @(JobProcesses | ForEach-Object { $_.Name }) -join ', '
+                    $left = "the profile of $name was not removed: $reason loaded: $loaded, unload: $unload, processes: $owned, $entry"
                 }
                 Start-Sleep 1
             }
