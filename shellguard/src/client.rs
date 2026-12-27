@@ -1,17 +1,16 @@
-//! Unix terminal ownership for the shared Tokio shell driver.
+//! Local terminal ownership for the shared Tokio shell driver.
 //! Install the signal guard before borrowing the TTY, and restore
 //! terminal settings before restoring the previous signal mask.
 
-#[path = "client/input.rs"]
+#[cfg_attr(unix, path = "client/input.rs")]
+#[cfg_attr(windows, path = "client/input_windows.rs")]
 pub(crate) mod input;
+#[cfg_attr(unix, path = "client/unix.rs")]
+#[cfg_attr(windows, path = "client/windows.rs")]
+pub(crate) mod os;
+pub(crate) use os::{Shutdown, Tty};
 
 use anyhow::{Result, bail, ensure};
-use crossterm::terminal;
-use nix::{
-    errno::Errno,
-    sys::signal::{SigSet, SigmaskHow, Signal},
-    sys::termios::{LocalFlags, SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr},
-};
 use shellguard::{
     client::{
         RETRY,
@@ -30,8 +29,6 @@ use shellguard_protocol::{
 use std::{
     io::{self, IsTerminal, Write},
     net::SocketAddr,
-    os::fd::{AsFd, BorrowedFd},
-    thread,
     time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
@@ -106,104 +103,8 @@ fn print_sessions(sessions: shellguard_protocol::SessionList) {
 }
 
 fn size() -> Result<(u16, u16)> {
-    let (cols, rows) = terminal::size()?;
+    let (cols, rows) = os::size()?;
     Ok((cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS)))
-}
-
-/// Block termination before changing terminal settings. The CLI has just one
-/// thread at this point. Its new waiter inherits the mask, so a process
-/// signal wakes sigwait and cleanup runs on the normal terminal owner.
-pub(crate) struct Shutdown {
-    previous: SigSet,
-    pub(crate) stop: Cancellation,
-    #[cfg(test)]
-    waiter: thread::JoinHandle<nix::Result<Signal>>,
-}
-
-impl Shutdown {
-    pub(crate) fn listen() -> Result<Self> {
-        use Signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
-
-        let signals = SigSet::from_iter([SIGHUP, SIGINT, SIGQUIT, SIGTERM]);
-        let previous = signals.thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
-        let stop = Cancellation::default();
-        let interrupt = stop.clone();
-        let waiter = thread::Builder::new()
-            .name("sg-signal".into())
-            .spawn(move || {
-                let result = signals.wait();
-                interrupt.cancel();
-                result
-            });
-        match waiter {
-            Ok(_waiter) => Ok(Self {
-                previous,
-                stop,
-                #[cfg(test)]
-                waiter: _waiter,
-            }),
-            Err(error) => {
-                previous.thread_set_mask()?;
-                Err(error.into())
-            }
-        }
-    }
-
-    pub(crate) fn check(&self) -> Result<()> {
-        // A failed waiter must also restore the terminal.
-        ensure!(!self.stop.is_cancelled(), "terminal session interrupted");
-        Ok(())
-    }
-}
-
-impl Drop for Shutdown {
-    fn drop(&mut self) {
-        // Declared before Tty, this guard restores the mask after the TTY.
-        // sg runs one command per process. If no signal arrived, the waiter
-        // owns no TTY handles and exits with the process.
-        let _ = self.previous.thread_set_mask();
-    }
-}
-
-/// Borrow the local terminal for one attempt. Suppress echo while waiting
-/// for admission. Only an interactive shell then switches to raw input so
-/// control bytes such as Ctrl-C reach the remote line discipline.
-///
-/// On return, restoring the settings and flushing unread bytes are one
-/// operation. This also covers a paste larger than our one-record window.
-pub(crate) struct Tty<'a> {
-    input: BorrowedFd<'a>,
-    original: Termios,
-}
-
-impl<'a> Tty<'a> {
-    pub(crate) fn enter(input: BorrowedFd<'a>) -> Result<Self> {
-        let original = tcgetattr(input)?;
-
-        // Typeahead during authentication belongs to this attempt. Suppress
-        // echo but retain the caller's line discipline and Ctrl-C handling.
-        let mut pending = original.clone();
-        pending
-            .local_flags
-            .remove(LocalFlags::ECHO | LocalFlags::ECHONL);
-        tcsetattr(input, SetArg::TCSANOW, &pending)?;
-        Ok(Self { input, original })
-    }
-
-    fn raw(&self) -> Result<()> {
-        let mut raw = self.original.clone();
-        cfmakeraw(&mut raw);
-        tcsetattr(self.input, SetArg::TCSANOW, &raw)?;
-        Ok(())
-    }
-}
-
-impl Drop for Tty<'_> {
-    fn drop(&mut self) {
-        // Also covers a denied or timed-out login. The invoking shell
-        // could otherwise read the tail of a paste queued during the wait.
-        while tcsetattr(self.input, SetArg::TCSAFLUSH, &self.original) == Err(Errno::EINTR) {}
-    }
 }
 
 /// Pair the temporary screen with the modes a remote repaint can change.
@@ -294,7 +195,7 @@ pub async fn login(
     // Install the signal guard first. On early return Rust drops the
     // terminal guard before restoring the previous signal mask.
     let shutdown = interactive.then(Shutdown::listen).transpose()?;
-    let tty = interactive.then(|| Tty::enter(input.as_fd())).transpose()?;
+    let tty = interactive.then(|| Tty::stdin(&input)).transpose()?;
 
     let sign =
         move |binding: &_, nonce: &_, operation| identity.sign(binding, nonce, user, operation);
@@ -378,11 +279,6 @@ pub async fn login(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nix::poll::{PollFd, PollFlags, poll};
-    use nix::unistd::read;
-    use nix::{pty::openpty, sys::pthread::pthread_kill, unistd::write};
-    use std::os::fd::AsRawFd;
-    use std::os::unix::thread::JoinHandleExt;
 
     #[test]
     fn classical_ping_timeout_is_unchanged() {
@@ -404,82 +300,5 @@ mod tests {
         assert!(before.contains("--ml-kem") && before.contains("1196-byte UDP payload"));
         let after = ping_timeout(addr, hybrid, true).to_string();
         assert!(after.contains("no matching pong") && !after.contains("MTU"));
-    }
-
-    #[test]
-    fn termination_restores_tty_and_signal_mask() -> Result<()> {
-        let pair = openpty(None, None)?;
-        let tty = pair.slave.as_fd();
-        let original = tcgetattr(tty)?;
-        let mask = SigSet::thread_get_mask()?;
-        let interrupted = || -> Result<()> {
-            let shutdown = Shutdown::listen()?;
-            let terminal = Tty::enter(tty)?;
-            terminal.raw()?;
-            assert_ne!(tcgetattr(tty)?, original);
-
-            // Only the dedicated waiter receives this signal. Other tests
-            // retain their original masks and never receive a process signal.
-            pthread_kill(shutdown.waiter.as_pthread_t() as _, Signal::SIGTERM)?;
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !shutdown.waiter.is_finished() {
-                assert!(Instant::now() < deadline, "signal waiter did not stop");
-                thread::yield_now();
-            }
-            shutdown.check()?;
-            Ok(())
-        };
-        let error = interrupted().unwrap_err();
-        assert_eq!(error.to_string(), "terminal session interrupted");
-        assert_eq!(tcgetattr(tty)?, original);
-        assert_eq!(SigSet::thread_get_mask()?, mask);
-        Ok(())
-    }
-
-    #[test]
-    fn terminal_handoff_discards_login_typeahead() -> Result<()> {
-        check_terminal_handoff(false)
-    }
-
-    #[test]
-    fn terminal_handoff_discards_remote_typeahead() -> Result<()> {
-        check_terminal_handoff(true)
-    }
-
-    fn check_terminal_handoff(authenticated: bool) -> Result<()> {
-        // Give each handoff a fresh PTY. Once echo is restored, the local
-        // line below leaves output on the unread master. On macOS a second
-        // TCSAFLUSH would wait for that output to drain before returning.
-        let pair = openpty(None, None)?;
-        let tty = pair.slave.as_fd();
-        let original = tcgetattr(tty)?;
-        let readable = || poll(&mut [PollFd::new(tty, PollFlags::POLLIN)], 1000u16);
-
-        let terminal = Tty::enter(tty)?;
-        let pending = tcgetattr(tty)?;
-        assert!(
-            !pending
-                .local_flags
-                .intersects(LocalFlags::ECHO | LocalFlags::ECHONL)
-        );
-        let discipline = LocalFlags::ISIG | LocalFlags::ICANON;
-        assert_eq!(
-            pending.local_flags & discipline,
-            original.local_flags & discipline
-        );
-        if authenticated {
-            terminal.raw()?;
-        }
-        assert_eq!(write(&pair.master, b"remote\n")?, 7);
-        assert_eq!(readable()?, 1, "remote input was never queued");
-        drop(terminal);
-
-        assert_eq!(tcgetattr(tty)?, original);
-        assert_eq!(write(&pair.master, b"local\n")?, 6);
-        assert_eq!(readable()?, 1, "local input was never queued");
-        let mut bytes = [0; 32];
-        let len = read(tty.as_raw_fd(), &mut bytes)?;
-        assert_eq!(&bytes[..len], b"local\n");
-        Ok(())
     }
 }

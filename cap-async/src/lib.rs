@@ -1,4 +1,4 @@
-//! Unix file transfers relative to an open [`Dir`]. The caller selects a
+//! File transfers relative to an open [`Dir`]. The caller selects a
 //! trusted parent and one literal filename. This crate never walks a path,
 //! follows a symlink or chooses a parent from the working directory.
 //!
@@ -12,56 +12,34 @@
 //! one with the same UID, from replacing the staging entry. A source file
 //! is pinned by descriptor but its contents can still change in place.
 //! Publication does not imply crash durability. Cleanup is best effort.
+//!
+//! Windows holds the parent and the source open so that nobody can rename
+//! them or write to the source. It removes an unpublished staging file once
+//! its last handle closes, even after a crash. Publication is a rename.
 
-#![cfg(unix)]
+#![cfg(any(unix, windows))]
 
+#[cfg_attr(unix, path = "os/unix.rs")]
+#[cfg_attr(windows, path = "os/windows.rs")]
+mod os;
 mod pool;
 
+/// An open directory: `cap_std::fs::Dir` on Unix and
+/// `shellguard_winpal::dir::Dir` on Windows.
+pub use os::Dir;
 pub use pool::Pool;
 
 use anyhow::{Context, Result, ensure};
-use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
-use cap_std::fs::{Dir, File, MetadataExt, OpenOptions, OpenOptionsExt};
+use os::{Entry, File, check_leaf, check_parent};
 use rand::{TryRng, rngs::SysRng};
-use rustix::fs::OFlags;
 use std::{
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     io::{Read, Write},
-    os::unix::ffi::OsStrExt,
 };
 use zeroize::Zeroizing;
 
 const BLOCK: usize = 16 * 1024;
 type Buffer = Zeroizing<Vec<u8>>;
-
-fn check_leaf(name: &OsStr) -> Result<()> {
-    // Path components would normalize away "./" or trailing separators.
-    let bytes = name.as_bytes();
-    ensure!(
-        !matches!(bytes, b"" | b"." | b"..") && !bytes.contains(&b'/') && !bytes.contains(&0),
-        "expected one filename"
-    );
-    Ok(())
-}
-
-fn check_parent(dir: &Dir) -> Result<()> {
-    let m = dir.dir_metadata()?;
-    ensure!(
-        m.is_dir() && m.uid() == rustix::process::geteuid().as_raw() && m.mode() & 0o022 == 0,
-        "expected an owned, non-shared directory"
-    );
-    Ok(())
-}
-
-fn options() -> OpenOptions {
-    // Even an in-directory symlink is outside the local selection policy.
-    // Keep special files from waiting for a writer or acquiring a terminal
-    // before we can check the opened descriptor.
-    let mut opts = OpenOptions::new();
-    opts.follow(FollowSymlinks::No)
-        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits() as i32);
-    opts
-}
 
 /// Read one regular file in order, up to the agreed length.
 pub struct Source {
@@ -79,7 +57,7 @@ impl Source {
         let file = pool
             .blocking(move || {
                 check_parent(&dir)?;
-                let file = dir.open_with(leaf, options().read(true))?;
+                let file = os::read(&dir, &leaf)?;
                 let meta = file.metadata()?;
                 ensure!(
                     meta.is_file() && meta.len() == size,
@@ -176,9 +154,7 @@ impl Target {
         let (entry, file) = pool
             .blocking(move || {
                 check_parent(&dir)?;
-                let file =
-                    dir.open_with(&name, options().write(true).create_new(true).mode(0o600))?;
-                Ok((Entry { dir, name }, file))
+                Entry::create(dir, name)
             })
             .await?;
         Ok(Staged {
@@ -195,19 +171,6 @@ impl Target {
     }
 }
 
-struct Entry {
-    dir: Dir,
-    name: String,
-}
-
-impl Drop for Entry {
-    fn drop(&mut self) {
-        // This name is expendable even after a successful link. A crash
-        // or filesystem error can leave it behind.
-        let _ = self.dir.remove_file(&self.name);
-    }
-}
-
 // Neither the stage nor the finished publication can be moved to a
 // blocking thread. One object carries the same entry through every
 // write and flush. There is no independent receipt to swap or replay.
@@ -218,8 +181,8 @@ struct Owner {
     local: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-/// A private file under construction. Dropping it unlinks the temporary
-/// name on a best-effort basis, even if a write is still running.
+/// A private file under construction. Dropping it removes the temporary name
+/// on a best-effort basis. On Windows a running write delays that.
 pub struct Staged {
     owner: Owner,
     file: File,
@@ -280,17 +243,16 @@ pub struct Publication(Owner);
 
 impl Publication {
     /// Recheck the parent and bound policy, then ask the owner to authorize
-    /// the final no-replace hard link. All three checks must succeed.
-    /// The callback runs immediately before the link. Revocation racing
+    /// the final no-replace link or rename. All three checks must succeed.
+    /// The callback runs immediately before it. Revocation racing
     /// that syscall cannot undo a successful publication.
     pub fn commit(self, authorize: impl FnOnce() -> Result<()>) -> Result<()> {
         let Owner {
             pool, entry, leaf, ..
         } = self.0;
-        check_parent(&entry.dir)?;
+        check_parent(entry.dir())?;
         pool.check()?;
         authorize()?;
-        entry.dir.hard_link(&entry.name, &entry.dir, leaf)?;
-        Ok(())
+        entry.publish(&leaf)
     }
 }

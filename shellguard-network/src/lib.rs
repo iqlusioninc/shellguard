@@ -1,4 +1,4 @@
-//! A shared UDP readiness adapter. The optional Unix service owns
+//! A shared UDP readiness adapter. The optional service owns
 //! authentication, its private TCP stack and all host effects.
 
 pub mod udp;

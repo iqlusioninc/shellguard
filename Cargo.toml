@@ -8,6 +8,7 @@ members = [
     "shellguard-network",
     "shellguard-protocol",
     "shellguard-server",
+    "shellguard-winpal",
     "sgd",
 ]
 
@@ -30,6 +31,7 @@ shellguard-network = { version = "0.1.0-pre", path = "shellguard-network", defau
 shellguard-client = { version = "0.1.0-pre", path = "shellguard-client", default-features = false }
 shellguard-protocol = { version = "0.1.0-pre", path = "shellguard-protocol", default-features = false }
 shellguard-server = { version = "0.1.0-pre", path = "shellguard-server", default-features = false }
+shellguard-winpal = { version = "0.1.0-pre", path = "shellguard-winpal" }
 
 anyhow = { version = "1", default-features = false }
 base16ct = { version = "1", default-features = false, features = ["alloc"] }

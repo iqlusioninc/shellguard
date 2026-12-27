@@ -24,14 +24,28 @@ tokio = { workspace = true, features = ["net", "macros", "rt", "time", "sync"] }
 anyhow = { workspace = true, features = ["std"] }
 base16ct.workspace = true
 clap.workspace = true
-nix = { workspace = true, features = ["fs", "poll", "signal", "term"] }
 postcard.workspace = true
-rustix = { workspace = true, features = ["fs", "net", "process", "pty", "stdio", "termios", "thread", "time"] }
 shellguard-protocol = { workspace = true, features = ["std", "terminal"] }
 shellguard-server = { workspace = true, features = ["terminal"] }
-signal-hook.workspace = true
 vt100.workspace = true
 zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["fs", "poll", "signal", "term"] }
+rustix = { workspace = true, features = ["fs", "net", "process", "pty", "stdio", "termios", "thread", "time"] }
+signal-hook.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+serde.workspace = true
+shellguard-winpal.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nix = { workspace = true, features = ["event", "socket"] }
+# Audit tokens for a socket peer. The workspace version predates them.
+nix-token = { package = "nix", version = "0.31", default-features = false, features = ["socket"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 serde_json.workspace = true

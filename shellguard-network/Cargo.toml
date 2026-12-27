@@ -3,7 +3,7 @@ name = "shellguard-network"
 version = "0.1.0-pre"
 edition.workspace = true
 rust-version.workspace = true
-description = "Tokio UDP driver and optional Unix private TCP services for ShellGuard"
+description = "Tokio UDP driver and optional private TCP services for ShellGuard"
 keywords = ["shellguard", "tokio", "udp", "tcp", "wireguard"]
 categories = ["asynchronous", "network-programming"]
 license = "Apache-2.0 OR MIT"
@@ -14,7 +14,7 @@ default = ["services"]
 services = [
     "dep:cap-async", "dep:cap-fs-ext", "dep:cap-std", "dep:clap", "dep:nix", "dep:rustix",
     "dep:shellguard-client", "dep:shellguard-server", "dep:signal-hook",
-    "dep:smoltcp", "dep:zeroize", "shellguard-protocol/network", "shellguard-protocol/std",
+    "dep:smoltcp", "dep:shellguard-winpal", "dep:socket2", "dep:zeroize", "shellguard-protocol/network", "shellguard-protocol/std",
     "tokio/sync",
 ]
 
@@ -22,21 +22,28 @@ services = [
 anyhow = { workspace = true, features = ["std"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
 cap-async = { version = "0.1.0-pre", path = "../cap-async", optional = true }
-cap-fs-ext = { version = "4.0.3", optional = true }
-cap-std = { version = "4.0.3", optional = true }
 clap = { workspace = true, optional = true }
-nix = { optional = true, workspace = true, features = ["fs"] }
-rustix = { optional = true, workspace = true, features = ["fs", "net", "thread"] }
 shellguard-client = { workspace = true, optional = true }
 shellguard-server = { workspace = true, optional = true }
 shellguard-protocol.workspace = true
-signal-hook = { workspace = true, optional = true }
 smoltcp = { optional = true, version = "0.13.1", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno"] }
+socket2 = { version = "0.6", optional = true }
 tokio = { workspace = true, features = ["macros", "net", "rt", "time"] }
 zeroize = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
+cap-fs-ext = { version = "4.0.3", optional = true }
+cap-std = { version = "4.0.3", optional = true }
 libc = "0.2"
+nix = { optional = true, workspace = true, features = ["fs"] }
+rustix = { optional = true, workspace = true, features = ["fs", "thread"] }
+signal-hook = { workspace = true, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+shellguard-winpal = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+rustix = { optional = true, workspace = true, features = ["process"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "sync"] }

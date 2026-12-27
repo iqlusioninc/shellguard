@@ -494,7 +494,6 @@ fn expiry_retires_io_and_handover_but_preserves_the_job_for_fresh_resume() -> Re
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 #[test]
 fn named_and_anonymous_prompts_expire_after_one_day() -> Result<()> {
     // Use actual job-control PTYs and advance the Instant passed to

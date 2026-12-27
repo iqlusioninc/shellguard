@@ -2,6 +2,9 @@
 
 #![cfg(unix)]
 
+#[allow(dead_code)]
+mod support;
+
 use anyhow::Result;
 use base64ct::{Base64, Encoding};
 use std::{
@@ -12,7 +15,7 @@ use std::{
 
 #[test]
 fn status_keeps_private_key_out_of_diagnostics() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+    let dir = support::tempdir()?;
     fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700))?;
     let private = dir.path().join("private.key");
     let pin = dir.path().join("peer.pub");
@@ -22,7 +25,7 @@ fn status_keeps_private_key_out_of_diagnostics() -> Result<()> {
 
     for action in ["status", "show"] {
         let run = || {
-            Command::new(env!("CARGO_BIN_EXE_sg"))
+            Command::new(support::sg())
                 .env_clear()
                 .current_dir(dir.path())
                 .args(["--config-dir", ".", action])

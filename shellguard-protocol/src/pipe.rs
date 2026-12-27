@@ -61,10 +61,11 @@ use anyhow::{Result, ensure};
 use blake2::{Blake2s256, Digest};
 use core::time::Duration;
 use serde::{Deserialize, Serialize};
+#[cfg(all(feature = "std", unix))]
+use std::os::unix::ffi::OsStrExt;
 #[cfg(feature = "std")]
 use std::{
     ffi::{OsStr, OsString},
-    os::unix::ffi::OsStrExt,
     time::Instant,
 };
 use zeroize::Zeroizing;
@@ -113,8 +114,9 @@ pub struct Command {
 }
 
 impl Command {
-    /// Prepare a command and input prefix from Unix arguments, preserving
-    /// spaces, empty arguments, and non-UTF-8 bytes.
+    /// Prepare a command and input prefix from local arguments, preserving
+    /// spaces, empty arguments, and on Unix non-UTF-8 bytes. Windows sends
+    /// UTF-8 and refuses an argument with an unpaired surrogate.
     #[cfg(feature = "std")]
     pub fn encode(id: SessionName, args: &[OsString], seconds: u32) -> Result<(Self, Vec<u8>)> {
         Self::from_argv(id, Self::argv(args)?, seconds)
@@ -123,7 +125,19 @@ impl Command {
     /// Encode the exact argument bytes for a separately reserved job.
     #[cfg(feature = "std")]
     pub fn argv(args: &[OsString]) -> Result<Vec<u8>> {
-        Self::argv_iter(args.iter().map(|arg| arg.as_bytes()))
+        #[cfg(unix)]
+        return Self::argv_iter(args.iter().map(|arg| arg.as_bytes()));
+        #[cfg(windows)]
+        {
+            let args = args
+                .iter()
+                .map(|arg| arg.to_str().map(str::as_bytes))
+                .collect::<Option<Vec<_>>>();
+            Self::argv_iter(
+                args.ok_or_else(|| anyhow::anyhow!("argument is not valid Unicode"))?
+                    .into_iter(),
+            )
+        }
     }
 
     /// Construct the signed command and the exact prefix to send on stdin.
@@ -172,10 +186,19 @@ impl Command {
         (2..=MAX_ARGS as u32).contains(&self.length) && (1..=MAX_SECONDS).contains(&self.seconds)
     }
 
-    /// Verify the complete prefix and borrow the original Unix arguments.
+    /// Verify the complete prefix and borrow the original arguments. On
+    /// Windows they must also be valid UTF-8.
     #[cfg(feature = "std")]
     pub fn decode(self, bytes: &[u8]) -> Result<impl Iterator<Item = &OsStr>> {
-        Ok(self.decode_bytes(bytes)?.map(OsStr::from_bytes))
+        let args = self.decode_bytes(bytes)?;
+        #[cfg(unix)]
+        return Ok(args.map(OsStr::from_bytes));
+        #[cfg(windows)]
+        {
+            // NUL never splits a UTF-8 sequence, so each part is valid too.
+            core::str::from_utf8(bytes)?;
+            Ok(args.map(|arg| OsStr::new(core::str::from_utf8(arg).unwrap_or_default())))
+        }
     }
 
     /// Unix arguments may contain arbitrary bytes except NUL. Include the
@@ -491,11 +514,17 @@ mod tests {
         let id = "task".parse().unwrap();
         let args = [
             "printf".into(),
+            #[cfg(unix)]
             OsStr::from_bytes(b"a \xff").to_owned(),
+            #[cfg(windows)]
+            "a \u{e9}".into(),
             "".into(),
         ];
         let (spec, mut bytes) = Command::encode(id, &args, 1)?;
+        #[cfg(unix)]
         assert_eq!(Command::argv(&args)?, b"printf\0a \xff\0\0");
+        #[cfg(windows)]
+        assert_eq!(Command::argv(&args)?, "printf\0a \u{e9}\0\0".as_bytes());
         assert!(spec.decode(&bytes)?.eq(args.iter()));
         bytes[2] ^= 1;
         assert!(spec.decode(&bytes).is_err());

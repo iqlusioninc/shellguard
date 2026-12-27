@@ -27,6 +27,8 @@ use admission::Admitted;
 pub(crate) use jobs::{ObserverSlot, ReaderPolicy};
 use terminals::ResumePrograms;
 pub(crate) use terminals::configure;
+#[cfg(windows)]
+pub(crate) use terminals::{FINAL_OUTPUT, shell};
 
 use crate::{
     exec::Job,
@@ -90,17 +92,17 @@ impl Deadlines {
     fn arm(&mut self, wait: &mut Interests) -> Result<Option<Instant>> {
         if let Some(end) = self.worker {
             // Check for zero as well. An all-zero Linux timer disarms.
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
             let now = Instant::now();
             let clock = crate::pipe_worker::now()?;
             if end <= clock {
                 wait.again();
             } else {
-                // Linux charges suspend time to the command. A Tokio
-                // Instant alone could sleep through the original budget.
-                #[cfg(target_os = "linux")]
+                // Suspend time counts against the command. A Tokio Instant
+                // alone could sleep through the original budget.
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 wait.worker_timer(end)?;
-                #[cfg(not(target_os = "linux"))]
+                #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
                 self.add(now + (end - clock));
             }
         }
@@ -226,7 +228,7 @@ impl Sessions {
         out
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn handover_state(&self) -> Option<Active<'_>> {
         self.handover_states().into_iter().next()
     }
@@ -281,7 +283,7 @@ impl Sessions {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fn unconfirmed(&self) -> Option<Id> {
         self.active().filter(|a| !a.confirmed).map(|a| a.scope.id)
     }
@@ -350,7 +352,7 @@ impl Sessions {
         ))
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     pub fn split(subject: Owner, slot: crate::slot::Slot) -> Self {
         Self {
             subject: Some(subject),
@@ -383,7 +385,7 @@ impl Sessions {
                     return Ok(Admission::Reply(LoginReply::Denied));
                 }
                 let job = Job::new(owner, spec, self.reaper.clone())?;
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos", windows))]
                 if !job.fits_slot() {
                     return Ok(Admission::Reply(LoginReply::Unavailable));
                 }

@@ -7,7 +7,7 @@ An explicit `--workspace` builds the service library as a member. The
 commands still require the feature on their respective binaries.
 
 Use these commands in a dedicated, unprivileged test account with disposable
-keys. The [Unix adapter](../shellguard-network/src/service.rs) terminates private
+keys. The [host adapter](../shellguard-network/src/service.rs) terminates private
 TCP in smoltcp. It never creates a TUN device, installs routes, opens a PTY,
 spawns a command, or accepts a remote hostname or path.
 
@@ -189,6 +189,21 @@ Only readiness waits compete with other wakeups. A listener wake leaves
 the connection queued until the owner can accept under a live grant.
 A handover runs to completion or ends the service. No disk result or
 host wake can cancel an unfinished handover or renew the lease.
+
+### Windows
+
+Windows builds use the same service loop, with these differences.
+
+- Ctrl-C, Ctrl-Break and closing the console set the stop flag. The daemon
+  refuses SYSTEM and elevated administrators.
+- A listening port is exclusive. No other process can share it.
+- The selected directory and its parents must not be writable by other
+  ordinary accounts. Junctions, symlinks and other reparse points are
+  refused. This includes files that a cloud service keeps online only.
+- Nobody can write to a source file while it is being sent.
+- The staging file is marked for deletion from the start, so it disappears
+  even after a crash. Publication clears the mark and renames the file. It
+  never replaces an existing name.
 
 ## File operations
 

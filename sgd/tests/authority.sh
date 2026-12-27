@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-cp -R Cargo.toml Cargo.lock cap-async shellguard shellguard-client shellguard-network shellguard-protocol shellguard-server sgd "$work/"
+cp -R Cargo.toml Cargo.lock cap-async shellguard shellguard-client shellguard-network shellguard-protocol shellguard-server shellguard-winpal sgd "$work/"
 # The daemon needs the parser library, but none of its terminal recordings.
 mkdir "$work/iq-vt100"
 cp -R iq-vt100/Cargo.toml iq-vt100/src "$work/iq-vt100/"

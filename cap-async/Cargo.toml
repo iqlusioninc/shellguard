@@ -3,22 +3,27 @@ name = "cap-async"
 version = "0.1.0-pre"
 edition.workspace = true
 rust-version.workspace = true
-description = "Directory-relative, bounded Unix file transfers on Tokio"
+description = "Directory-relative, bounded file transfers on Tokio"
 keywords = ["async", "filesystem", "tokio", "cap-std"]
 categories = ["asynchronous", "filesystem"]
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/iqlusioninc/shellguard"
 
-[target.'cfg(unix)'.dependencies]
+[dependencies]
 anyhow = { workspace = true, features = ["std"] }
-cap-fs-ext = "4.0.3"
-cap-std = "4.0.3"
 rand.workspace = true
-rustix = { workspace = true, features = ["fs", "process"] }
 tokio = { workspace = true, features = ["rt"] }
 zeroize.workspace = true
 
-[target.'cfg(unix)'.dev-dependencies]
+[target.'cfg(unix)'.dependencies]
+cap-fs-ext = "4.0.3"
+cap-std = "4.0.3"
+rustix = { workspace = true, features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+shellguard-winpal.workspace = true
+
+[dev-dependencies]
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "sync"] }
 

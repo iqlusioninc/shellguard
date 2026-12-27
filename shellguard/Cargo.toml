@@ -19,6 +19,7 @@ required-features = ["cli"]
 default = ["cli"]
 cli = [
     "tokio", "dep:clap", "dep:crossterm", "dep:nix", "dep:rustix", "dep:serde_json",
+    "dep:shellguard-winpal",
     "shellguard-protocol/std",
 ]
 tokio = ["dep:tokio", "dep:shellguard-network", "dep:jiff", "dep:zeroize", "dep:getrandom"]
@@ -32,23 +33,33 @@ tokio = { workspace = true, optional = true, features = ["net", "time", "rt", "m
 shellguard-network = { workspace = true, optional = true }
 anyhow = { workspace = true, features = ["std"] }
 clap = { workspace = true, optional = true }
-crossterm = { workspace = true, optional = true }
-nix = { optional = true, workspace = true, features = ["poll", "signal", "term"] }
-rustix = { optional = true, workspace = true, features = ["stdio"] }
 serde_json = { workspace = true, optional = true }
 shellguard-client = { workspace = true, features = ["terminal"] }
 shellguard-protocol.workspace = true
 zeroize = { workspace = true, optional = true }
 
+[target.'cfg(unix)'.dependencies]
+crossterm = { workspace = true, optional = true }
+nix = { optional = true, workspace = true, features = ["poll", "signal", "term"] }
+rustix = { optional = true, workspace = true, features = ["stdio"] }
+
+[target.'cfg(windows)'.dependencies]
+shellguard-winpal = { workspace = true, optional = true }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time", "net"] }
 shellguard-protocol = { workspace = true, features = ["test-driver"] }
 base64ct.workspace = true
-nix = { workspace = true, features = ["fs", "pthread"] }
 portable-pty.workspace = true
 rand.workspace = true
 ssh-key.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+nix = { workspace = true, features = ["fs", "pthread"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+shellguard-winpal.workspace = true
 
 [lints]
 workspace = true
@@ -73,4 +84,8 @@ required-features = ["cli"]
 
 [[test]]
 name = "workflow"
+required-features = ["cli"]
+
+[[test]]
+name = "windows"
 required-features = ["cli"]

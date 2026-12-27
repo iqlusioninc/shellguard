@@ -17,8 +17,9 @@ packets to keep its output moving. Worker launch and the independent
 Linux deadline monitor retain their separate process boundaries.
 
 **Experimental.** Use disposable keys, a dedicated test CA, and an isolated
-Unix account. The daemon refuses to run as root. In the default mode the
-shell shares the daemon's UID and can read its keys.
+account. Start `sgd` from an ordinary terminal. It refuses to run as root,
+SYSTEM or an elevated Windows administrator. In the default mode the
+shell shares the daemon's account and can read its keys.
 
 Linux jobs run with `no_new_privs` by default. This prevents ordinary
 setuid `sudo` and file capability elevation through exec. An administrator
@@ -34,7 +35,10 @@ manager must supply two connected socket pairs, three fixed unprivileged
 accounts, service dependencies and a watchdog. The listener reports the
 mode and job `no_new_privs` policy at startup. Missing or mismatched
 services cannot trigger local execution. See the [VM test](tests/privsep.md)
-for the manager configuration and its limitations.
+for the manager configuration and its limitations. On macOS and Windows
+the optional [`sgd supervise`](../docs/PRIVSEP.md#macos-and-windows-privsep)
+takes the service manager's part. Only this supervisor requires root on
+macOS or SYSTEM on Windows.
 
 ## Install
 

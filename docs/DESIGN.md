@@ -151,14 +151,16 @@ deadline. For PTYs, pipes and the privsep status socket, one
 Closing its private cancellation socket wakes it even if no job produced
 data. The owner joins the wait before changing any job. Linux also arms
 an absolute boot-time timer for a command or staging deadline, so time
-asleep counts. The wait performs no job I/O. A verifier sends its
+asleep counts. macOS gets the same effect from a kqueue timer with
+`NOTE_MACH_CONTINUOUS_TIME`. On Windows the wait covers pipe events, process
+exits and an absolute timer instead of descriptors. The wait performs no job I/O. A verifier sends its
 evidence once and the listener checks that the original request can
 still take effect.
 
 PTY and command workers register for SIGCHLD before checking the child
 and wait for a notification or cancellation on the control socket.
 A signal can refer to another child or a stop. Only the child owner
-collects the exit status. Linux command workers and the independent
+collects the exit status. Command workers and the independent Linux
 monitor each arm their own absolute timer. The monitor also schedules
 the next systemd watchdog heartbeat.
 
@@ -185,6 +187,18 @@ An authorized shell can read daemon files accessible to that account, including
 the default WireGuard private key, and can affect sibling processes. The child
 environment allowlist reduces accidental inheritance. Session ownership rules
 control remote protocol operations. Unix credentials enforce host isolation.
+
+On Windows both programs replace mode bits with checks on open handles. The
+owner must be the user, SYSTEM, Administrators or TrustedInstaller, and
+the access list may not let anyone else change a pin or read a private
+key. Each parent directory stays open without delete sharing during the
+walk, so it cannot be renamed between checks. An administrator can still
+read every key, like root on Unix.
+
+macOS has no counterpart to `no_new_privs`. An ordinary job there can
+gain privileges through setuid programs such as `sudo` if the account
+may use them. `sgd` still refuses root or changed credentials and turns
+off core files for itself and, by default, its jobs.
 
 By default, Linux `sgd` sets and verifies [`no_new_privs`](PRIVSEP.md#privileges-of-retained-jobs)
 before handling any requests. The local `--no-new-privs=false` option
@@ -521,11 +535,14 @@ the exact instance and deadline. Both Linux paths use one absolute
 The command never inherits a control socket. Closing the worker's
 copies lets each stream reach EOF independently.
 
-On Linux the worker starts a private `sgd pipe-exec` in the command's
-process group. This single-threaded helper becomes the program by
-calling `execv`. It arms [parent-death SIGKILL](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html),
+The worker starts a private `sgd pipe-exec` in the command's process
+group. This single-threaded helper becomes the program by calling
+`execv`. On Linux it arms [parent-death SIGKILL](https://man7.org/linux/man-pages/man2/PR_SET_PDEATHSIG.2const.html),
 then checks its parent against the socket pair's original peer credentials.
 If the worker died before the signal was armed, the parent check fails.
+macOS checks the parent against `LOCAL_PEERPID` but has no parent-death
+signal. There a worker lost before the final go-ahead closes the socket
+and stops the launch.
 The helper validates the signed vector, installs the three standard
 streams received from the worker and reports readiness. The worker checks for
 listener cancellation again before authorizing exec. Each exec attempt
@@ -536,8 +553,7 @@ that `execvp` can perform on unrecognized executables.
 Before reporting startup, the worker requires the ready record and
 checks the private close-on-exec socket for a launch error. A fatal
 signal at the final exec boundary can look like a program terminated by
-that signal. Other Unix targets use the normal Rust spawn path and its
-exec-error reporting.
+that signal.
 
 The worker reports a failed spawn or explicit exec refusal separately
 from a successful startup. Only the latter can lead to a program exit
@@ -555,8 +571,7 @@ also bounds setup and output collection by the same deadline. A delayed
 listener can delay reporting the result. Scheduling and uninterruptible
 kernel operations can delay termination. Linux clears the parent-death
 setting on some credential changes and privileged execs. The command
-can also clear it itself. Other Unix targets have no equivalent guard
-here. In these cases worker death can leave even the direct command
+can also clear it itself. macOS has no equivalent guard here. In these cases worker death can leave even the direct command
 running. Descendants can escape the group or outlive its leader. A
 timeout never proves that a retry is safe.
 
@@ -578,6 +593,41 @@ Until the complete argument vector arrives, a reservation expires after
 Recovery cannot extend an incomplete reservation.
 The listener keeps no durable record of completed names. A fresh `Exec`
 after cleanup can therefore repeat side effects.
+
+### Windows jobs
+
+The Windows daemon starts shells and commands itself, without a worker
+process. A Unix worker exists to set up a controlling terminal, to confirm
+the launch and to clean up after the listener. Windows covers each case.
+
+- `CreateProcessW` fails before any code runs, so an error proves that the
+  program did not start. The grant is checked immediately before the call.
+- The program joins a [job object](https://learn.microsoft.com/windows/win32/procthread/job-objects)
+  at creation and cannot leave it. The listener holds the only handle. When
+  that closes, Windows kills the whole tree, even if the listener crashed.
+- A guard thread arms the command's deadline before the launch. It kills the
+  tree on time even if the listener is busy. The clock includes sleep.
+
+A child receives only the three pipe handles of its own streams. Each pipe
+has a random name, one instance, no remote access and an access list for
+this account. Input uses a nonblocking write, never a pending one. A pending
+write could reach the shell after its viewer lost access, and cancelling it
+would not reveal how much the shell had read. Windows cannot signal that a
+full pipe has room, so the listener retries every 10 ms while one is full.
+
+An interactive shell runs on a [pseudoconsole](https://learn.microsoft.com/windows/console/pseudoconsoles).
+`conhost.exe` turns its console calls into terminal bytes for the emulator.
+Closing the pseudoconsole can block, so a bounded set of helper threads does
+that. Windows has no foreground process group. A prompt counts as idle only
+while the shell is the only process in its job.
+
+There is no counterpart to `no_new_privs`. A program can still ask for
+elevation, but the prompt appears on the desktop and not in the session.
+Processes of the same account can open each other. As on Unix, the default
+mode does not protect the daemon's keys from the shell. [Privilege
+separation](PRIVSEP.md#macos-and-windows-privsep) moves the job to another
+account. There a worker process does start the program, inside a second job
+object that only the supervisor holds.
 
 ### Launch and terminal handoff
 

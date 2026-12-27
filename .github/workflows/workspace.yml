@@ -93,6 +93,51 @@ jobs:
           components: clippy
       - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
 
+  # Keep every native macOS check in this one job.
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: clippy
+      - run: cargo clippy --workspace --all-features --all-targets --locked -- -D warnings
+      - run: cargo build --workspace --all-features --bins --locked
+      - run: cargo test --workspace --all-features --locked
+        env:
+          SHELLGUARD_TEST_SGD: ${{ github.workspace }}/target/debug/sgd
+      - run: bash sgd/tests/authority.sh
+
+  # Privilege separation runs here under one account only. See
+  # sgd/tests/privsep-platforms.md for the test with separate accounts.
+  windows:
+    runs-on: windows-latest
+    env:
+      PORTED: --workspace --all-features --locked
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+        with:
+          toolchain: stable
+          components: clippy
+      - shell: bash
+        run: cargo clippy $PORTED --all-targets -- -D warnings
+      - shell: bash
+        run: scripts/cross-tests.sh x86_64-pc-windows-msvc /c/sg-tests
+      # These read recordings from the source tree and need no account.
+      - shell: bash
+        run: cargo test --locked -p iq-vt100
+      # The runner is an elevated administrator, which sgd refuses.
+      - name: Test as an ordinary user
+        shell: powershell
+        timeout-minutes: 12
+        run: scripts/windows-tests.ps1 C:\sg-tests
+
   rustfmt:
     runs-on: ubuntu-latest
     steps:

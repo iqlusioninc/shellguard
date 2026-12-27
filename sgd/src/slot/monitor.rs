@@ -3,31 +3,31 @@
 //! to this process and stops that unit when the monitor exits or stalls.
 //!
 //! Two failures need different clocks. A running monitor can observe the
-//! job's absolute deadline through a Linux timer descriptor. A stopped
+//! job's absolute deadline through a timer descriptor. A stopped
 //! monitor cannot observe anything. Its service manager has to notice
 //! the missing watchdog heartbeats and stop the associated worker.
 //! [`run`] sends those heartbeats from the same loop that polls the timer.
 
-use super::{Channel, Header, Id, VERSION, identity, local_user, now, readable};
+use super::{Channel, Header, Id, VERSION, now, readable};
+#[cfg(unix)]
+use super::{identity, local_user};
 use anyhow::{Context, Result, ensure};
+#[cfg(unix)]
 use nix::{
     poll::{PollFd, PollFlags, poll},
-    unistd::{Gid, User, getgroups},
+    unistd::{Gid, User},
 };
-use rustix::net::{Shutdown, shutdown};
+#[cfg(unix)]
+use rustix::{
+    net::{Shutdown, shutdown},
+    process::getgroups,
+};
+use std::time::Duration;
+#[cfg(unix)]
 use std::{
-    env,
     fs::File,
     io,
-    os::{
-        fd::{AsFd, OwnedFd},
-        linux::net::SocketAddrExt,
-        unix::{
-            ffi::OsStrExt,
-            net::{SocketAddr, UnixDatagram},
-        },
-    },
-    time::Duration,
+    os::fd::{AsFd, OwnedFd},
 };
 
 const READY: u8 = 7;
@@ -58,6 +58,7 @@ pub(super) struct Monitor {
     ceiling: Duration,
 }
 
+#[cfg(unix)]
 impl Drop for Monitor {
     fn drop(&mut self) {
         let _ = shutdown(&self.channel, Shutdown::Both);
@@ -65,6 +66,7 @@ impl Drop for Monitor {
 }
 
 impl Monitor {
+    #[cfg(unix)]
     pub(super) fn connect(
         name: &str,
         me: &User,
@@ -139,6 +141,7 @@ impl Monitor {
     }
 }
 
+#[cfg(unix)]
 /// A one-shot timer on the same suspend-aware clock the worker reads.
 /// Using an absolute deadline charges the exchange itself to the budget.
 fn timer(end: Duration, ceiling: Duration) -> Result<OwnedFd> {
@@ -151,7 +154,59 @@ fn timer(end: Duration, ceiling: Duration) -> Result<OwnedFd> {
 
 // Send watchdog heartbeats only while this very loop makes progress.
 // Keep manager-supplied notification state out of the listener and jobs.
-fn watchdog() -> Result<UnixDatagram> {
+#[cfg(target_os = "linux")]
+struct Heartbeat(std::os::unix::net::UnixDatagram);
+
+#[cfg(target_os = "linux")]
+impl Heartbeat {
+    fn new() -> Result<Self> {
+        watchdog().map(Self)
+    }
+
+    fn beat(&self) -> io::Result<()> {
+        self.0.send(b"WATCHDOG=1").map(|_| ())
+    }
+}
+
+/// The supervisor reads one byte per beat from a pipe on our stdout.
+#[cfg(target_os = "macos")]
+struct Heartbeat(File);
+
+#[cfg(target_os = "macos")]
+impl Heartbeat {
+    fn new() -> Result<Self> {
+        use rustix::fs::{FileType, OFlags, fcntl_getfl, fcntl_setfl, fstat};
+        let pipe = io::stdout().as_fd().try_clone_to_owned()?;
+        ensure!(
+            FileType::from_raw_mode(fstat(&pipe)?.st_mode) == FileType::Fifo,
+            "supervisor heartbeat pipe required"
+        );
+        fcntl_setfl(&pipe, fcntl_getfl(&pipe)? | OFlags::NONBLOCK)?;
+        rustix::stdio::dup2_stdout(File::options().write(true).open("/dev/null")?)?;
+        Ok(Self(pipe.into()))
+    }
+
+    fn beat(&self) -> io::Result<()> {
+        match io::Write::write(&mut &self.0, b".") {
+            // The supervisor has unread beats. It judges us by those.
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+            result => result.map(|_| ()),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn watchdog() -> Result<std::os::unix::net::UnixDatagram> {
+    use std::{
+        env,
+        os::{
+            linux::net::SocketAddrExt,
+            unix::{
+                ffi::OsStrExt,
+                net::{SocketAddr, UnixDatagram},
+            },
+        },
+    };
     let micros = env::var("WATCHDOG_USEC")
         .context("manager watchdog required")?
         .parse::<u64>()?;
@@ -171,6 +226,53 @@ fn watchdog() -> Result<UnixDatagram> {
     Ok(socket)
 }
 
+/// On Windows the supervisor passes the channel and a heartbeat pipe. Both
+/// the deadline and the next heartbeat bound the same wait. Read the clock
+/// again after each one, since a timeout does not count time asleep.
+#[cfg(windows)]
+pub(crate) fn run(seconds: u32) -> Result<()> {
+    use std::io::Write;
+    const HEARTBEAT: Duration = Duration::from_millis(250);
+    let [control, heartbeat] = shellguard_winpal::process::inherited()?;
+    let channel = Channel::new(control)?;
+    let mut heartbeat = std::fs::File::from(heartbeat);
+    let id = shellguard_protocol::keys::random()?;
+    let ceiling = now()?
+        .checked_add(Duration::from_secs(seconds.into()))
+        .context("deadline overflow")?;
+    let (mut end, mut armed) = (ceiling, false);
+    send(&channel, READY, id, ceiling)?;
+    loop {
+        // The supervisor reads far faster than we write.
+        heartbeat.write_all(b".")?;
+        let left = end.saturating_sub(now()?);
+        let ready = readable(&channel, Some(left.min(HEARTBEAT)))?;
+        // If the request and the deadline were due together, expiry wins.
+        if now()? >= end {
+            eprintln!("slot timer expired");
+            return Ok(());
+        }
+        if !ready {
+            continue;
+        }
+        // EOF or any second request stops the slot. It can never rearm it.
+        if armed {
+            return Ok(());
+        }
+        let Ok((requested, deadline)) = receive(&channel, ARM) else {
+            return Ok(());
+        };
+        ensure!(requested == id, "stale monitor request");
+        ensure!(
+            now()? < deadline && deadline <= ceiling,
+            "deadline outside site limit"
+        );
+        (end, armed) = (deadline, true);
+        send(&channel, ARMED, id, end)?;
+    }
+}
+
+#[cfg(unix)]
 pub(crate) fn run(listener: &str, seconds: u32) -> Result<()> {
     let me = local_user()?;
     let peer = identity(listener)?;
@@ -179,7 +281,7 @@ pub(crate) fn run(listener: &str, seconds: u32) -> Result<()> {
             && me.gid != peer.gid
             && me.gid == Gid::effective()
             && me.gid.as_raw() != 0
-            && getgroups()?.iter().all(|g| *g == me.gid),
+            && getgroups()?.iter().all(|g| g.as_raw() == me.gid.as_raw()),
         "expected dedicated monitor credentials"
     );
     super::harden()?;
@@ -189,7 +291,7 @@ pub(crate) fn run(listener: &str, seconds: u32) -> Result<()> {
         peer.gid.as_raw(),
     )?;
     rustix::stdio::dup2_stdin(File::open("/dev/null")?)?;
-    let heartbeat = watchdog()?;
+    let heartbeat = Heartbeat::new()?;
 
     // Bound even an idle slot. Start the timer before advertising the
     // instance and its ceiling to the listener.
@@ -202,7 +304,7 @@ pub(crate) fn run(listener: &str, seconds: u32) -> Result<()> {
 
     let mut armed = false;
     loop {
-        heartbeat.send(b"WATCHDOG=1")?;
+        heartbeat.beat()?;
         let mut fds = [
             PollFd::new(alarm.as_fd(), PollFlags::POLLIN),
             PollFd::new(channel.as_fd(), PollFlags::POLLIN),
@@ -240,13 +342,10 @@ pub(crate) fn run(listener: &str, seconds: u32) -> Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) mod tests {
     use super::*;
-    use crate::slot::{
-        STARTUP, Slot,
-        channel::tests::{command_status, pair},
-    };
+    use crate::slot::{STARTUP, Slot, channel::tests::pair, status::command_status};
     use rustix::net::{RecvFlags, recv};
     use std::thread::{self, JoinHandle};
 

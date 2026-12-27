@@ -131,7 +131,14 @@ fn expect(fd: &mut (impl AsFd + Read), marker: &str) -> Result<()> {
         if poll(&mut fds, 200_u16)? == 0 {
             continue;
         }
-        let n = fd.read(&mut buf)?;
+        // A terminal reports EIO once its last program has gone. Show what
+        // that program said.
+        let n = fd.read(&mut buf).with_context(|| {
+            format!(
+                "closed before {marker}: {:?}",
+                String::from_utf8_lossy(&seen)
+            )
+        })?;
         ensure!(
             n != 0,
             "EOF before {marker}: {:?}",

@@ -7,6 +7,22 @@ use std::{
     sync::OnceLock,
 };
 
+/// Tests cross-built on another machine set SHELLGUARD_TEST_SG as well as
+/// SHELLGUARD_TEST_SGD. Cargo's compiled path only exists on the build host.
+pub fn sg() -> &'static str {
+    static CLIENT: OnceLock<String> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        env::var("SHELLGUARD_TEST_SG").unwrap_or_else(|_| env!("CARGO_BIN_EXE_sg").into())
+    })
+}
+
+/// Keep strict symlink rejection in the product and give it a physical path.
+/// On macOS the default temporary directory lies below the /var symlink.
+#[allow(dead_code)]
+pub fn tempdir() -> Result<tempfile::TempDir> {
+    Ok(tempfile::tempdir_in(env::temp_dir().canonicalize()?)?)
+}
+
 /// Cargo only exports CARGO_BIN_EXE_* for binaries in the package under test.
 /// CI builds the daemon explicitly. For a standalone cargo test, build it
 /// once before spawning the test processes, using the test's target directory.
@@ -30,7 +46,9 @@ pub fn server() -> &'static Path {
             cargo.arg("--release");
         }
         assert!(cargo.status().expect("build sgd").success());
-        profile.join("sgd")
+        profile
+            .join("sgd")
+            .with_extension(env::consts::EXE_EXTENSION)
     })
 }
 
@@ -46,13 +64,14 @@ impl Drop for Process {
     }
 }
 
+#[allow(dead_code)]
 pub fn run(dir: &Path, program: &str, args: &[&str]) -> Result<String> {
-    let result = Command::new(program)
-        .args(args)
-        .env_clear()
-        .env("HOME", dir)
-        .current_dir(dir)
-        .output()?;
+    let mut cmd = Command::new(program);
+    cmd.args(args).env_clear().env("HOME", dir).current_dir(dir);
+    // Windows cannot load its networking or crypto libraries without this.
+    #[cfg(windows)]
+    cmd.env("SystemRoot", env::var_os("SystemRoot").unwrap_or_default());
+    let result = cmd.output()?;
     ensure!(result.status.success(), "{program} failed: {result:?}");
     Ok(String::from_utf8(result.stdout)?)
 }

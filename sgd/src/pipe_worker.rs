@@ -15,12 +15,11 @@
 //! stdin writer could leave a command like `cat` waiting forever.
 //!
 //! In ordinary mode the worker sends the three listener ends back with
-//! its startup reply. A Linux split listener creates all three pairs
+//! its startup reply. A split listener creates all three pairs
 //! itself, keeps the service ends, and sends the child ends with the
 //! one-use launch request. Both paths produce [`Pipes`], so the
 //! [stream adapter](crate::exec) can use the same I/O rules.
 
-#[cfg(target_os = "linux")]
 pub mod launch;
 
 use crate::{handshake::Validity, reactor::Descriptor, server::configure, worker};
@@ -73,7 +72,8 @@ pub(crate) enum Startup<T> {
 }
 
 /// All participants use the same clock and time namespace from reservation
-/// through exec and supervision. On Linux, suspend consumes the budget too.
+/// through exec and supervision. Suspend consumes the budget too, both for
+/// Linux `CLOCK_BOOTTIME` and for `CLOCK_MONOTONIC` on macOS.
 pub(crate) fn now() -> Result<Duration> {
     #[cfg(target_os = "linux")]
     let clock = DynamicClockId::Boottime;
@@ -108,7 +108,7 @@ pub(crate) fn timer(end: Duration) -> Result<OwnedFd> {
 
 enum Worker {
     Local(worker::Process),
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     Slot(crate::slot::Slot),
 }
 
@@ -117,14 +117,36 @@ impl Worker {
     fn pid(&self) -> Pid {
         match self {
             Self::Local(worker) => worker.pid(),
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Self::Slot(_) => panic!("only local worker tests own a PID"),
         }
     }
 }
 
+/// The same wake for macOS. An interval kqueue timer with this flag keeps
+/// ticking while the machine sleeps. The caller checks the clock again after
+/// every wake, so rounding here can never extend the budget.
+#[cfg(target_os = "macos")]
+pub(crate) fn timer(end: Duration) -> Result<OwnedFd> {
+    use nix::sys::event::{EventFilter, EventFlag, FilterFlag, KEvent, Kqueue};
+
+    let left = end.saturating_sub(now()?).as_nanos().max(1);
+    let continuous = FilterFlag::from_bits_retain(nix::libc::NOTE_MACH_CONTINUOUS_TIME);
+    let event = KEvent::new(
+        0,
+        EventFilter::EVFILT_TIMER,
+        EventFlag::EV_ADD | EventFlag::EV_ONESHOT,
+        FilterFlag::NOTE_NSECONDS | continuous,
+        left.try_into().unwrap_or(isize::MAX),
+        0,
+    );
+    let queue = Kqueue::new()?;
+    // Only register. Collecting here would consume an immediate expiry.
+    queue.kevent(&[event], &mut [], None)?;
+    Ok(queue.into())
+}
+
 /// Distinct child and service pipe ends in stdin, stdout, stderr order.
-#[cfg(target_os = "linux")]
 fn pipe_pairs() -> std::io::Result<([OwnedFd; 3], [OwnedFd; 3])> {
     let (input, stdin) = std::io::pipe()?;
     let (stdout, output) = std::io::pipe()?;
@@ -161,7 +183,7 @@ impl Pipes {
         grant: &Validity,
         deadline: Duration,
     ) -> Result<Startup<Self>> {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         if reaper.split() {
             let _ = spec.decode(argv)?;
             let (child, [stdin, stdout, stderr]) = pipe_pairs()?;
@@ -212,7 +234,7 @@ impl Pipes {
 
     /// A slot sends its result over IPC. Local worker exit wakes the
     /// listener via SIGCHLD instead.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn watch_slot(&self, wait: &mut crate::reactor::Interests) -> std::io::Result<()> {
         if let Worker::Slot(slot) = &self.worker {
             wait.slot(slot)?;
@@ -223,9 +245,13 @@ impl Pipes {
     /// Read the command's result on the control channel. The worker's
     /// own exit code cannot recover it. The pipes may still hold output.
     pub fn try_wait(&mut self) -> Result<Option<Exit>> {
+        #[cfg_attr(
+            not(any(target_os = "linux", target_os = "macos")),
+            allow(clippy::infallible_destructuring_match)
+        )]
         let worker = match &mut self.worker {
             Worker::Local(worker) => worker,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             Worker::Slot(slot) => return slot.try_wait(),
         };
         if !worker.exited()? {
@@ -253,50 +279,23 @@ pub fn run() -> Result<()> {
     let mut argv = Zeroizing::new(vec![0; spec.length as usize]);
     control.read_exact(&mut argv)?;
 
-    // Linux performs the final checks inside a helper that becomes the
-    // command on exec. Other Unix targets spawn the program directly.
-    #[cfg(target_os = "linux")]
-    let (cmd, launch) = {
-        let _ = spec.decode(&argv)?;
-        launch::command()?
-    };
-    #[cfg(not(target_os = "linux"))]
-    let cmd = {
-        let mut args = spec.decode(&argv)?;
-        let mut cmd = Command::new(args.next().context("empty command")?);
-        cmd.args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd
-    };
+    // A helper performs the final checks, then becomes the command on exec.
+    let _ = spec.decode(&argv)?;
+    let (cmd, launch) = launch::command()?;
 
     // The caller may have gone away while we were setting up. Only a
     // live grant with time left may reach the process boundary.
     ensure!(!cancelled(&control)?, "cancelled command");
     ensure!(Validity(validity).live() && now()? < end, "expired command");
     let outcome = run_child(cmd, |child| {
-        #[cfg(target_os = "linux")]
-        {
-            let (child_ends, pipes) = pipe_pairs()?;
-            if let Startup::Failed = launch::start(launch, &control, &header, &argv, child_ends)? {
-                return Ok(Exit::LaunchFailed);
-            }
-            send_pipes(&control, STARTED, pipes.each_ref().map(AsFd::as_fd))?;
+        let (child_ends, pipes) = pipe_pairs()?;
+        if let Startup::Failed = launch::start(launch, &control, &header, &argv, child_ends)? {
+            return Ok(Exit::LaunchFailed);
         }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let stdin = child.stdin.take().context("missing stdin")?;
-            let stdout = child.stdout.take().context("missing stdout")?;
-            let stderr = child.stderr.take().context("missing stderr")?;
-            send_pipes(
-                &control,
-                STARTED,
-                [stdin.as_fd(), stdout.as_fd(), stderr.as_fd()],
-            )?;
-        }
+        send_pipes(&control, STARTED, pipes.each_ref().map(AsFd::as_fd))?;
 
         // All the worker's pipe copies must be gone before we wait for EOF.
+        drop(pipes);
         drop(argv);
         supervise(&control, child, end)
     })?;
@@ -317,7 +316,7 @@ pub fn run() -> Result<()> {
 /// can have different numbers yet point at the same pipe. Compare the
 /// device and inode pair to catch aliases and check access flags for
 /// the direction of each stream.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_pipes(fds: &[OwnedFd; 3]) -> Result<()> {
     use rustix::fs::{FileType, fstat};
     let mut identities = [(0, 0); 3];
@@ -330,11 +329,18 @@ fn check_pipes(fds: &[OwnedFd; 3]) -> Result<()> {
             OFlags::WRONLY
         };
         let identity = (stat.st_dev, stat.st_ino);
+        #[cfg(target_os = "linux")]
+        let allowed = !flags.intersects(OFlags::PATH | OFlags::NONBLOCK);
+        #[cfg(target_os = "macos")]
+        let allowed = !flags.contains(OFlags::NONBLOCK);
+        // macOS can report no identity for a pipe. The directions still
+        // keep stdin apart from the outputs.
+        let anonymous = cfg!(target_os = "macos") && stat.st_ino == 0;
         ensure!(
             FileType::from_raw_mode(stat.st_mode) == FileType::Fifo
                 && flags & OFlags::ACCMODE == access
-                && !flags.intersects(OFlags::PATH | OFlags::NONBLOCK)
-                && !identities[..i].contains(&identity),
+                && allowed
+                && (anonymous || !identities[..i].contains(&identity)),
             "invalid child pipe"
         );
         identities[i] = identity;
@@ -344,7 +350,7 @@ fn check_pipes(fds: &[OwnedFd; 3]) -> Result<()> {
 
 /// The slot is already a session leader under the enrolled account. No
 /// listener-side descriptor or service environment goes to the command.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn run_slot(
     slot: &crate::slot::Slot,
     user: &nix::unistd::User,
@@ -381,8 +387,7 @@ pub fn run_slot(
 fn run_child(mut cmd: Command, run: impl FnOnce(&mut Child) -> Result<Exit>) -> Result<Exit> {
     // The worker is the session leader. The command leads a separate
     // process group so cancellation cannot kill the waiting worker.
-    // A failed spawn precedes the startup record. On Linux this is the
-    // exec helper, on other Unix targets it is the program itself.
+    // This spawns the exec helper. A failure precedes the startup record.
     let Ok(mut child) = cmd.process_group(0).spawn() else {
         return Ok(Exit::LaunchFailed);
     };
@@ -482,12 +487,12 @@ fn cancelled(control: &impl AsFd) -> Result<bool> {
     }
 }
 
-/// Linux wakes on the absolute reservation timer, including suspend.
+/// Linux and macOS wake on the reservation timer, including suspend.
 /// Elsewhere round the remaining time up to a poll interval. Always
 /// check the original deadline again after a wake.
 fn supervise(control: &impl AsFd, child: &mut Child, end: Duration) -> Result<Exit> {
     let events = worker::ChildEvents::new()?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let alarm = timer(end)?;
     loop {
         if now()? >= end {
@@ -501,9 +506,9 @@ fn supervise(control: &impl AsFd, child: &mut Child, end: Duration) -> Result<Ex
         }
         // Any incoming byte or EOF means cancellation, including listener
         // death. A child notification alone only triggers another check.
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let (timer, timeout) = (Some(alarm.as_fd()), nix::poll::PollTimeout::NONE);
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let (timer, timeout) = (None, worker::poll_timeout(end.saturating_sub(now()?)));
         ensure!(
             !events.wait(Some(control.as_fd()), timer, timeout)?,
@@ -541,7 +546,7 @@ pub(crate) mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn slot_rejects_wrong_directions_and_duplicate_pipes() -> Result<()> {
         let (mut ends, listener) = pipe_pairs()?;

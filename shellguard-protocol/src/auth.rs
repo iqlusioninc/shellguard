@@ -122,7 +122,7 @@ impl Identity {
     /// # Errors
     ///
     /// Returns an error on file or decoding failures, group or other access
-    /// to the private key on Unix, an encrypted key, an unsupported algorithm,
+    /// to the private key, an encrypted key, an unsupported algorithm,
     /// or a mismatch between the key and certificate.
     pub fn load(private_key: &Path, certificate: &Path) -> Result<Self> {
         // Check permissions on the open file so the check and the key
@@ -136,6 +136,10 @@ impl Identity {
                 "SSH private key must have owner-only permissions"
             );
         }
+
+        #[cfg(windows)]
+        shellguard_winpal::security::check(&file, shellguard_winpal::security::Rule::Private)
+            .context("SSH private key must have owner-only permissions")?;
 
         // Signing runs during a timed exchange. Require a usable key
         // before proceeding to the certificate.
@@ -557,6 +561,7 @@ mod tests {
     fn user_and_ca_can_migrate_independently() -> Result<()> {
         use crate::keys::tests::Scratch;
         use ssh_key::LineEnding;
+        #[cfg(unix)]
         use std::{fs, os::unix::fs::PermissionsExt};
 
         let algorithms = [
@@ -578,6 +583,7 @@ mod tests {
         for issuer in &algorithms {
             let ca = PrivateKey::random(&mut rng, issuer.clone())?;
             ca.public_key().write_openssh_file(&pin)?;
+            #[cfg(unix)]
             fs::set_permissions(&pin, fs::Permissions::from_mode(0o644))?;
             for subject in &algorithms {
                 let key = PrivateKey::random(&mut rng, subject.clone())?;

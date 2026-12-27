@@ -7,7 +7,7 @@ use std::{
 
 fn pair(dir: &Path, hybrid: bool, permission: &str) -> Result<(Command, Command)> {
     for side in ["a", "b"] {
-        run(dir, SG, &["--config-dir", side, "init"])?;
+        run(dir, sg(), &["--config-dir", side, "init"])?;
     }
     for path in ["a/sign", "ca"] {
         run(
@@ -43,7 +43,7 @@ fn pair(dir: &Path, hybrid: bool, permission: &str) -> Result<(Command, Command)
         fs::copy(dir.join(a).join("public.key"), dir.join(b).join("peer.pub"))?;
     }
     let mut server = Command::new(support::server());
-    let mut client = Command::new(SG);
+    let mut client = Command::new(sg());
     server.current_dir(dir).env_clear().args([
         "--config-dir",
         "b",
@@ -77,7 +77,7 @@ enum Upload {
 }
 
 fn copy(hybrid: bool, case: Upload) -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = support::tempdir()?;
     let dir = root.path();
     let permission = match case {
         Upload::DownloadOnly => "extension:permit-download@shellguard.sh",
@@ -180,7 +180,7 @@ fn terminate_wakes_a_quiet_handshake() -> Result<()> {
         unistd::Pid,
     };
 
-    let root = tempfile::tempdir()?;
+    let root = support::tempdir()?;
     let log = root.path().join("sgd.log");
     let (mut server, _) = pair(root.path(), false, "permit-port-forwarding")?;
     let child = server
@@ -211,7 +211,7 @@ fn terminate_wakes_a_quiet_handshake() -> Result<()> {
 
 #[test]
 fn reverse_forward_drains_host_input_across_private_windows() -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = support::tempdir()?;
     let log = root.path().join("sgd.log");
     let (mut server, mut client) = pair(root.path(), false, "permit-port-forwarding")?;
     let service = TcpListener::bind(LOCAL)?;
@@ -259,7 +259,7 @@ fn reverse_forward_drains_host_input_across_private_windows() -> Result<()> {
 }
 
 fn forward(periodic: bool, hybrid: bool) -> Result<()> {
-    let root = tempfile::tempdir()?;
+    let root = support::tempdir()?;
     let dir = root.path();
     let (mut server, mut client) = pair(dir, hybrid, "permit-port-forwarding")?;
     fs::rename(dir.join("a/sign-cert.pub"), dir.join("a/forward.pub"))?;

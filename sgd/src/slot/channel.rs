@@ -151,16 +151,13 @@ impl Channel {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::{slot, worker::Reaper};
     use rustix::{
         fs::{OFlags, fcntl_setfl},
         io::fcntl_getfd,
         net::{SocketFlags, socketpair, sockopt::set_socket_passcred},
         process::{getgid, getuid},
     };
-    use shellguard_protocol::pipe::Exit;
     use std::io::{self, Read};
-    use std::thread;
 
     pub(in crate::slot) fn pair() -> Result<(Channel, Channel)> {
         let (a, b) = socketpair(
@@ -217,117 +214,6 @@ pub(super) mod tests {
         assert!(rx.recv(&mut data, Some(0)).is_err());
         drop(tx);
         assert!(rx.recv(&mut data, Some(0)).is_err());
-        Ok(())
-    }
-
-    pub(in crate::slot) fn command_status(reaper: &Reaper, args: &[&str]) -> Result<Exit> {
-        use crate::{exec::Job, handshake::Validity};
-        use shellguard_protocol::{
-            auth::Owner,
-            pipe::{self, Message},
-        };
-        use std::time::Instant;
-
-        let args = args.iter().map(Into::into).collect::<Vec<_>>();
-        let (spec, argv) = pipe::Command::encode("test".parse().unwrap(), &args, 10)?;
-        let mut job = Job::new(Owner::Sha256([1; 32]), spec, reaper.clone())?;
-        job.receive(Message::Input(0, &argv));
-        let start = Instant::now();
-        loop {
-            job.poll(Some(&Validity(0..u64::MAX)));
-            let mut exit = None;
-            job.send(|msg| {
-                if let Message::Status(status) = msg {
-                    exit = status.exit;
-                }
-                Ok(true)
-            })?;
-            if let Some(exit) = exit {
-                return Ok(exit);
-            }
-            ensure!(
-                start.elapsed() < 2 * slot::STARTUP,
-                "missing command result"
-            );
-            thread::sleep(std::time::Duration::from_millis(5));
-        }
-    }
-
-    fn split_status(
-        args: &[&str],
-        run: impl FnOnce(slot::Slot, std::time::Duration) -> Result<()> + Send + 'static,
-    ) -> Result<Exit> {
-        let (provisioned, receiver) = slot::monitor::tests::monitored_pair(run)?;
-        let reaper = Reaper::with_slot(provisioned);
-        let exit = command_status(&reaper, args)?;
-        receiver.join().unwrap()?;
-        assert!(reaper.spent());
-        assert!(reaper.take_slot().is_err());
-        assert!(reaper.start(std::process::Command::new("true")).is_err());
-        Ok(exit)
-    }
-
-    #[test]
-    fn both_workers_distinguish_exec_failure_from_exit_127() -> Result<()> {
-        if getuid().is_root() {
-            return Ok(());
-        }
-        crate::worker::executable()?;
-        for (args, expected) in [
-            (&["/dev/null/missing"][..], Exit::LaunchFailed),
-            (&["/bin/sh", "-c", "exit 127"], Exit::Code(127)),
-        ] {
-            assert_eq!(command_status(&Reaper::default(), args)?, expected);
-            // Same UID for CI. Exercise the real slot request, pipe FDs
-            // and exec helper after the manager's registration step.
-            let user = slot::local_user()?;
-            let exit = split_status(args, move |slot, _| slot::run_job(slot, user))?;
-            assert_eq!(exit, expected);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn uncertain_startup_spends_the_slot_without_reporting_launch_failure() -> Result<()> {
-        #[derive(Clone, Copy, Debug)]
-        enum Fault {
-            Lost,
-            WrongId,
-            ExtraByte,
-            ExtraFd,
-            AfterStartup,
-        }
-        use Fault::*;
-        for fault in [Lost, WrongId, ExtraByte, ExtraFd, AfterStartup] {
-            let exit = split_status(&["true"], move |peer, armed_end| {
-                let mut buf = [0; 512];
-                let (n, fds) = peer.channel.recv(&mut buf, Some(3))?;
-                let (h, _, launch_by, command, _): slot::Request<'_> =
-                    postcard::from_bytes(&buf[..n])?;
-                assert_eq!(h, peer.header(slot::LAUNCH));
-                assert_eq!(command.unwrap().1, armed_end);
-                assert!(launch_by < armed_end);
-                let mut fail = peer.header(slot::LAUNCH_FAILED);
-                match fault {
-                    Lost => Ok(()),
-                    WrongId => {
-                        fail.2[0] ^= 1;
-                        peer.channel.send(postcard::to_slice(&fail, &mut buf)?, &[])
-                    }
-                    ExtraByte => peer
-                        .channel
-                        .send(postcard::to_slice(&(fail, 0u8), &mut buf)?, &[]),
-                    ExtraFd => peer
-                        .channel
-                        .send(postcard::to_slice(&fail, &mut buf)?, &[fds[0].as_fd()]),
-                    AfterStartup => {
-                        peer.started(1)?;
-                        peer.finished(Exit::LaunchFailed)
-                    }
-                }
-            })?;
-            assert_eq!(exit, Exit::IoError, "{fault:?}");
-        }
         Ok(())
     }
 

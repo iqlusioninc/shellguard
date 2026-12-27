@@ -60,22 +60,24 @@ pub(crate) struct Interests {
 }
 
 impl Interests {
-    pub fn readable(&mut self, fd: &Descriptor) {
+    pub fn readable(&mut self, fd: &Descriptor) -> io::Result<()> {
         self.entries.push((fd.0.clone(), PollFlags::POLLIN));
+        Ok(())
     }
 
-    pub fn writable(&mut self, fd: &Descriptor) {
+    pub fn writable(&mut self, fd: &Descriptor) -> io::Result<()> {
         self.entries.push((fd.0.clone(), PollFlags::POLLOUT));
+        Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn worker_timer(&mut self, at: std::time::Duration) -> anyhow::Result<()> {
         let timer = File::from(crate::pipe_worker::timer(at)?);
         self.entries.push((Arc::new(timer), PollFlags::POLLIN));
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub fn slot(&mut self, slot: &crate::slot::Slot) -> io::Result<()> {
         if slot.awaiting_exit() {
             // A CLOEXEC duplicate holds this exact channel for one wait.
@@ -196,7 +198,7 @@ mod tests {
         read.set_nonblocking(true)?;
         let mut reader = Descriptor::new(File::from(OwnedFd::from(read)))?;
         let mut wait = Interests::default();
-        wait.readable(&reader);
+        wait.readable(&reader)?;
         let limit = Duration::from_secs(5);
         timeout(limit, wait.wait(async { Ok(()) })).await??;
         assert_eq!(Arc::strong_count(&reader.0), 1);
@@ -204,14 +206,14 @@ mod tests {
         // An abandoned select must also interrupt a poll which has not
         // started yet. The following wait still needs its own notification.
         let mut wait = Interests::default();
-        wait.readable(&reader);
+        wait.readable(&reader)?;
         tokio::select! {
             biased;
             _ = wait.wait(pending()) => panic!("empty job unexpectedly ready"),
             () = std::future::ready(()) => {}
         }
         let mut wait = Interests::default();
-        wait.readable(&reader);
+        wait.readable(&reader)?;
         write.write_all(b"z")?;
         timeout(limit, wait.wait(pending())).await??;
         let mut byte = [0];
@@ -220,7 +222,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn absolute_worker_expiry_wakes_without_udp_or_pipe_traffic() -> anyhow::Result<()> {
         let end = crate::pipe_worker::now()? + Duration::from_millis(25);
