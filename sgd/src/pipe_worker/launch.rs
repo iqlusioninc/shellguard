@@ -111,6 +111,7 @@ pub fn exec() -> Result<()> {
     // default on exec just as it does for the worker's SIGCHLD handler.
     static PIPE: AtomicBool = AtomicBool::new(false);
     signal_hook::flag::register(nix::libc::SIGPIPE, &PIPE)?;
+    worker::default_signals()?;
     let Startup::Started([input, output, errors]) = recv_pipes(&launch, PIPES)? else {
         anyhow::bail!("missing child pipes");
     };

@@ -35,7 +35,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, ExitStatus},
     rc::Rc,
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 
@@ -61,6 +61,33 @@ pub fn keep_exit_status() -> io::Result<()> {
     // only after installing the handler, before spawning any threads.
     let mut mask = SigSet::empty();
     mask.add(Signal::SIGCHLD);
+    mask.thread_unblock()?;
+    Ok(())
+}
+
+/// Give the next program the default response to terminal and stop signals.
+///
+/// A shell script starts `sgd &` with SIGINT and SIGQUIT ignored, and nohup
+/// ignores SIGHUP. Exec would pass both on, leaving Ctrl-C dead in every
+/// shell. A caught handler resets to the default on exec. Until then it acts
+/// as the default would. Call this in a worker just before the launch, never
+/// in the listener, whose own dispositions belong to whoever started it.
+pub fn default_signals() -> io::Result<()> {
+    let mut mask = SigSet::empty();
+    for signal in [
+        Signal::SIGHUP,
+        Signal::SIGINT,
+        Signal::SIGQUIT,
+        Signal::SIGTERM,
+        Signal::SIGTSTP,
+        Signal::SIGTTIN,
+        Signal::SIGTTOU,
+    ] {
+        let always = Arc::new(AtomicBool::new(true));
+        signal_hook::flag::register_conditional_default(signal as i32, always)?;
+        mask.add(signal);
+    }
+    // Exec also preserves an inherited blocked mask.
     mask.thread_unblock()?;
     Ok(())
 }
@@ -469,6 +496,7 @@ pub fn run(interactive: bool, grant: crate::handshake::Validity) -> Result<()> {
     }
     cmd.stdin(tty.as_fd().try_clone_to_owned()?)
         .stderr(tty.as_fd().try_clone_to_owned()?);
+    default_signals()?;
     ensure!(grant.live(), "expired shell grant");
     let mut child = cmd.spawn().context("exec shell")?;
 

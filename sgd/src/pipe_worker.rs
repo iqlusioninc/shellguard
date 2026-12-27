@@ -268,6 +268,7 @@ pub fn run() -> Result<()> {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        worker::default_signals()?;
         cmd
     };
 

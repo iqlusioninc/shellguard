@@ -604,6 +604,12 @@ process waits for that child. A failed wait never authorizes a numeric
 signal. An `ECHILD` result releases a stale reaper slot. Timed startup
 socket operations retry interruption by a child's exit.
 
+Workers also reset the terminal and stop signals just before starting a
+shell or command. A script that runs `sgd &` starts it with `SIGINT` and
+`SIGQUIT` ignored, and `nohup` ignores `SIGHUP`. Exec preserves both an
+ignore and a blocked mask, so Ctrl-C would otherwise do nothing in every
+shell. The listener keeps the dispositions it was started with.
+
 Local teardown closes the private socket and sends `SIGCONT` to a live worker
 so a stopped worker can process EOF and clean up its job. The listener
 never resumes the command group. It defers unfinished workers to a

@@ -421,6 +421,7 @@ fn run_shell(
         .stdin(slave.try_clone()?)
         .stdout(slave.try_clone()?)
         .stderr(slave);
+    worker::default_signals()?;
     ensure!(
         grant.live() && now()? < end && !readable(slot, Some(Duration::ZERO))?,
         "stale shell request"
