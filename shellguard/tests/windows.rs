@@ -428,6 +428,46 @@ fn killing_the_listener_kills_its_commands() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn killing_serve_kills_the_listener() -> Result<()> {
+    let Some(pair) = Pair::new()? else {
+        return Ok(());
+    };
+    // `sg serve` looks for sgd next to itself.
+    let dir = support::tempdir()?;
+    let program = dir.path().join("sg.exe");
+    fs::copy(sg(), &program)?;
+    fs::copy(support::server(), dir.path().join("sgd.exe"))?;
+    let mut serve = Command::new(program)
+        .arg("--config-dir")
+        .arg(&pair.server)
+        .args(["serve", "--listen", "127.0.0.1:0"])
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let mut log = BufReader::new(serve.stderr.take().unwrap());
+    let guard = Process(Box::new(serve));
+    let mut line = String::new();
+    while !line.starts_with("Listening on ") {
+        line.clear();
+        ensure!(log.read_line(&mut line)? > 0, "listener exited");
+    }
+    let addr = line["Listening on ".len()..]
+        .split_once(" for ")
+        .context("address")?
+        .0
+        .to_owned();
+    // The listener holds its address exclusively for as long as it lives.
+    assert!(std::net::UdpSocket::bind(&addr).is_err());
+    drop(guard);
+    wait_until("the listener outlived sg serve", || {
+        std::net::UdpSocket::bind(&addr).is_ok()
+    })?;
+    // Windows may keep a program file open for a moment after its process.
+    wait_until("the programs stayed in use", || {
+        fs::remove_file(dir.path().join("sgd.exe")).is_ok()
+    })
+}
+
 fn wait_until(message: &str, mut done: impl FnMut() -> bool) -> Result<()> {
     let end = Instant::now() + LIMIT;
     while !done() {

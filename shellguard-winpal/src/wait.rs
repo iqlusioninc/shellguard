@@ -20,7 +20,7 @@ use windows_sys::Win32::{
             EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent, SetWaitableTimer, TIMER_ALL_ACCESS,
             WaitForMultipleObjects,
         },
-        WindowsProgramming::QueryInterruptTime,
+        WindowsProgramming::{QueryInterruptTime, QueryUnbiasedInterruptTime},
     },
 };
 
@@ -147,6 +147,14 @@ pub fn now() -> Duration {
     Duration::from_nanos(ticks.saturating_mul(100))
 }
 
+/// Time that the system has been awake. `Instant` also counts sleep here.
+pub fn awake() -> Duration {
+    let mut ticks = 0;
+    // SAFETY: the output is writable. The call fails only for a null one.
+    unsafe { QueryUnbiasedInterruptTime(&mut ticks) };
+    Duration::from_nanos(ticks.saturating_mul(100))
+}
+
 /// Signaled once after `left`, counting time asleep.
 ///
 /// This follows the wall clock, the only timer that expires on resume. The
@@ -188,10 +196,11 @@ mod tests {
         assert!(!a.is_set()? && b.is_set()?);
         assert_eq!(any(&both, None)?, Some(1));
 
-        let start = now();
+        let (start, start_awake) = (now(), awake());
         let timer = alarm(Duration::from_millis(30))?;
         assert_eq!(any(&[&timer], Some(Duration::from_secs(5)))?, Some(0));
         assert!(now() - start >= Duration::from_millis(15));
+        assert!(awake() - start_awake >= Duration::from_millis(15));
         Ok(())
     }
 

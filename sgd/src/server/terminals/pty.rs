@@ -314,6 +314,10 @@ impl Terminal {
             Ok(0) => bail!("PTY stopped accepting input"),
             Ok(n) => Ok(n),
             Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => Ok(0),
+            // A Windows console closes its input when the shell ends, with
+            // output still to come. Drop the input and keep that output.
+            #[cfg(windows)]
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => Ok(bytes.len()),
             Err(e) => Err(e.into()),
         }
     }

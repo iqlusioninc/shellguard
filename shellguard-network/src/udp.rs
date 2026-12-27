@@ -64,6 +64,10 @@ pub fn transient(error: &io::Error) -> bool {
     if matches!(error.raw_os_error(), Some(EMSGSIZE | ENOBUFS)) {
         return true;
     }
+    // WSAENETRESET, an ICMP time-exceeded reply. It has no ErrorKind.
+    if cfg!(windows) && error.raw_os_error() == Some(10052) {
+        return true;
+    }
     matches!(
         error.kind(),
         ErrorKind::WouldBlock

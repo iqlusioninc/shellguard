@@ -734,7 +734,7 @@ impl Link {
     ) -> Result<Self> {
         socket.set_nonblocking(true)?;
         #[cfg(windows)]
-        shellguard_winpal::net::ignore_port_unreachable(&socket)?;
+        shellguard_winpal::net::ignore_icmp_errors(&socket)?;
         let now = Timestamp::now();
         let mut seed = Zeroizing::new([0u8; 32]);
         SysRng
@@ -885,6 +885,10 @@ fn transient(error: &io::Error) -> bool {
     // A smaller path MTU can invalidate a datagram already in flight.
     // Keep the listener alive. The protocol still uses a fixed payload cap.
     if matches!(error.raw_os_error(), Some(EMSGSIZE | ENOBUFS)) {
+        return true;
+    }
+    // WSAENETRESET, an ICMP time-exceeded reply. It has no ErrorKind.
+    if cfg!(windows) && error.raw_os_error() == Some(10052) {
         return true;
     }
     matches!(
@@ -1040,6 +1044,8 @@ mod tests {
         for code in [EMSGSIZE, ENOBUFS] {
             assert!(transient(&io::Error::from_raw_os_error(code)));
         }
+        #[cfg(windows)]
+        assert!(transient(&io::Error::from_raw_os_error(10052)));
         // EBADF and WSAEBADF. A broken socket must not look like loss.
         let closed = if cfg!(windows) { 10009 } else { 9 };
         assert!(!transient(&io::Error::from_raw_os_error(closed)));

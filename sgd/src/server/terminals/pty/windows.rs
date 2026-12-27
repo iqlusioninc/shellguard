@@ -265,8 +265,14 @@ mod tests {
             term.exited()?;
             Ok(term.shell_in_foreground() == Some(true))
         })?;
+        // Late input must not cut off the last output.
         term.input(b"exit\r")?;
-        wait("no exit", || term.exited())
+        wait("no exit", || {
+            term.input(b"x")?;
+            term.exited()
+        })?;
+        term.input(b"x")?;
+        Ok(())
     }
 
     #[test]

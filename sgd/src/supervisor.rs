@@ -242,7 +242,7 @@ struct Roles {
 impl Roles {
     fn stop_worker(&mut self) {
         if let Some(pid) = self.worker.pid() {
-            if let Err(e) = Tree(pid).kill() {
+            if let Err(e) = Tree::new(pid).kill() {
                 eprintln!("sgd supervise: incomplete worker cleanup, {e:#}");
             }
             self.worker.stop();
@@ -335,9 +335,23 @@ fn supervise(commands: [Command; 3], heartbeat: OwnedFd, limits: Limits) -> Resu
 
 /// The worker's session and all descendants. The caller keeps the worker
 /// itself unreaped, which reserves its process and session ID.
-struct Tree(Pid);
+struct Tree {
+    root: Pid,
+    list: fn() -> Result<BTreeMap<i32, i32>>,
+}
 
 impl Tree {
+    /// A job can exhaust the very resources that a lookup needs.
+    const RETRIES: u32 = 20;
+    const PAUSE: Duration = Duration::from_millis(50);
+
+    fn new(root: Pid) -> Self {
+        Self {
+            root,
+            list: Self::table,
+        }
+    }
+
     /// Process IDs with their parents, straight from the kernel.
     fn table() -> Result<BTreeMap<i32, i32>> {
         let output = Command::new("/bin/ps")
@@ -361,11 +375,11 @@ impl Tree {
     }
 
     fn members(&self) -> Result<BTreeSet<i32>> {
-        let root = self.0.as_raw();
-        let table = Self::table()?;
+        let root = self.root.as_raw();
+        let table = (self.list)()?;
         let mut found = BTreeSet::from([root]);
         for &pid in table.keys() {
-            if pid > 1 && getsid(Some(Pid::from_raw(pid))) == Ok(self.0) {
+            if pid > 1 && getsid(Some(Pid::from_raw(pid))) == Ok(self.root) {
                 found.insert(pid);
             }
         }
@@ -382,13 +396,31 @@ impl Tree {
         }
     }
 
-    /// Stop every member until no new one appears. A stopped process cannot
-    /// fork, so the list is then complete. Kill them all together.
+    /// Retry a failed lookup while the known members stay stopped. As a last
+    /// resort kill those, which can free what the lookup needs, and try once
+    /// more. The unreaped root still identifies the rest of its session.
     fn kill(&self) -> Result<()> {
         let mut stopped = BTreeSet::new();
+        for _ in 0..Self::RETRIES {
+            if self.sweep(&mut stopped).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(Self::PAUSE);
+        }
+        stopped.insert(self.root.as_raw());
+        for &pid in &stopped {
+            let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        }
+        std::thread::sleep(Self::PAUSE);
+        self.sweep(&mut BTreeSet::new())
+    }
+
+    /// Stop every member until no new one appears. A stopped process cannot
+    /// fork, so the list is then complete. Kill them all together.
+    fn sweep(&self, stopped: &mut BTreeSet<i32>) -> Result<()> {
         for _ in 0..50 {
             let members = self.members()?;
-            let new: Vec<_> = members.difference(&stopped).copied().collect();
+            let new: Vec<_> = members.difference(stopped).copied().collect();
             if new.is_empty() {
                 break;
             }
@@ -398,7 +430,7 @@ impl Tree {
             }
         }
         // Look up membership again right before the signals.
-        for pid in self.members()?.union(&BTreeSet::from([self.0.as_raw()])) {
+        for pid in self.members()?.union(&BTreeSet::from([self.root.as_raw()])) {
             let _ = kill(Pid::from_raw(*pid), Signal::SIGKILL);
         }
         Ok(())
@@ -491,6 +523,66 @@ mod tests {
 
         let took = case("sleep 3", "kill -STOP $$; sleep 60", 1)?;
         assert!(took >= Duration::from_secs(2) && took < Duration::from_secs(15));
+        Ok(())
+    }
+
+    /// Lookups fail at first, after the first stop, or until members die.
+    #[test]
+    fn a_failed_process_list_does_not_spare_the_job() -> Result<()> {
+        use std::{cell::Cell, os::unix::process::CommandExt};
+        thread_local! {
+            static CALLS: Cell<u32> = const { Cell::new(0) };
+            static FAIL: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
+        }
+        fn list() -> Result<BTreeMap<i32, i32>> {
+            let call = CALLS.replace(CALLS.get() + 1);
+            let (from, to) = FAIL.get();
+            ensure!(!(from..to).contains(&call), "no process list");
+            Tree::table()
+        }
+        for (fail, works) in [
+            ((0, 3), true),
+            ((1, 4), true),
+            ((1, 1 + Tree::RETRIES), true),
+            ((0, u32::MAX), false),
+        ] {
+            CALLS.set(0);
+            FAIL.set(fail);
+            let temp = tempfile::tempdir()?;
+            let log = temp.path().join("pid");
+            let mut root = sh("set -m; sleep 60 & echo $! > \"$1\"; wait");
+            // Signals must not reach the test runner's own group.
+            root.arg("sh").arg(&log).process_group(0);
+            let root = root.spawn()?;
+            let pid = Pid::from_raw(root.id() as i32);
+            let mut root = Role {
+                name: "worker",
+                child: Some(root),
+            };
+            let end = Instant::now() + Duration::from_secs(5);
+            let child = loop {
+                let text = std::fs::read_to_string(&log).unwrap_or_default();
+                if text.ends_with('\n') {
+                    break text.trim().to_owned();
+                }
+                ensure!(Instant::now() < end, "the job did not start");
+                thread::sleep(Duration::from_millis(5));
+            };
+            let result = Tree { root: pid, list }.kill();
+            assert_eq!(result.is_ok(), works, "{fail:?}: {result:?}");
+            while !root.exited()? {
+                ensure!(Instant::now() < end, "{fail:?}: the root survived");
+                thread::sleep(Duration::from_millis(5));
+            }
+            root.stop();
+            if !works {
+                kill(Pid::from_raw(child.parse()?), Signal::SIGKILL)?;
+            }
+            while running(&child)? {
+                ensure!(Instant::now() < end, "{fail:?}: a descendant survived");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
         Ok(())
     }
 

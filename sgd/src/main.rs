@@ -669,7 +669,7 @@ fn main() -> Result<()> {
                 .await
                 .with_context(|| format!("bind {}", cli.listen))?;
             #[cfg(windows)]
-            shellguard_winpal::net::ignore_port_unreachable(&socket)?;
+            shellguard_winpal::net::ignore_icmp_errors(&socket)?;
             socket.writable().await?;
             let bound = socket.local_addr()?;
             let link = reply::ServerLink::new(socket, peer);

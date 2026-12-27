@@ -248,17 +248,17 @@ fn supervise(
     // The lifetime counts sleep. The watchdog must not, or every monitor
     // would look stalled right after the machine wakes.
     let end = now()? + limits.lifetime;
-    let mut last_beat = Instant::now();
+    let mut last_beat = wait::awake();
     loop {
         loop {
             match heartbeat.read(&mut [0; 64]) {
                 Ok(0) => break,
-                Ok(_) => last_beat = Instant::now(),
+                Ok(_) => last_beat = wait::awake(),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => break,
                 Err(e) => return Err(e.into()),
             }
         }
-        let stalled = last_beat.elapsed() >= limits.watchdog;
+        let stalled = wait::awake().saturating_sub(last_beat) >= limits.watchdog;
         let over = now()? >= end || listener.exited()?;
         let unguarded = over || stalled || monitor.exited()?;
         if unguarded || worker.exited()? {

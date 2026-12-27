@@ -320,7 +320,7 @@ impl Run {
         };
         clock.check()?;
         #[cfg(windows)]
-        shellguard_winpal::net::ignore_port_unreachable(&udp)?;
+        shellguard_winpal::net::ignore_icmp_errors(&udp)?;
         let mut peer = Box::new(Peer::new_with_protocol(
             remote,
             keys::secret(dir)?,

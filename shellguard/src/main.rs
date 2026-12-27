@@ -401,7 +401,7 @@ impl Transport {
         })
         .await?;
         #[cfg(windows)]
-        shellguard_winpal::net::ignore_port_unreachable(&socket)?;
+        shellguard_winpal::net::ignore_icmp_errors(&socket)?;
         let mut link = Link::initiator(
             socket,
             addr,
@@ -507,9 +507,18 @@ fn main() -> Result<()> {
             let hint = "install sgd alongside sg to use sg serve";
             #[cfg(unix)]
             return Err(std::os::unix::process::CommandExt::exec(&mut daemon)).context(hint);
-            // Windows cannot replace a process. Pass on the exit status.
+            // Windows cannot replace a process. Pass on the exit status, and
+            // let the daemon end with us even if we are killed.
             #[cfg(windows)]
-            process::exit(daemon.status().context(hint)?.code().unwrap_or(1));
+            {
+                let job = shellguard_winpal::process::Job::new()?;
+                let mut daemon = daemon.spawn().context(hint)?;
+                if let Err(e) = job.adopt(&daemon) {
+                    daemon.kill()?;
+                    return Err(e).context("tie sgd to this process");
+                }
+                process::exit(daemon.wait()?.code().unwrap_or(1));
+            }
         }
     }
 }

@@ -211,6 +211,8 @@ fn udp_route_errors_are_loss_and_bad_configuration_is_fatal() {
     ] {
         assert!(transient(&kind.into()));
     }
+    #[cfg(windows)]
+    assert!(transient(&std::io::Error::from_raw_os_error(10052)));
     for kind in [ErrorKind::PermissionDenied, ErrorKind::InvalidInput] {
         assert!(!transient(&kind.into()));
     }
