@@ -1125,9 +1125,9 @@ rejection of late or uncertain replies match Linux. The rest differs.
 
 CI runs the [account tests](../sgd/tests/privsep-platforms.md) on GitHub-hosted
 macOS and Windows runners. Both check the login account, access to the
-listener's key, and cleanup after losing the monitor or the listener. Only
-macOS checks an interactive shell and the idle ceiling, and only Windows
-checks the loss of the supervisor.
+listener's key, an interactive shell, the idle ceiling, and cleanup after
+losing the monitor or the listener. Only Windows checks the loss of the
+supervisor.
 
 ## Acceptance tests
 

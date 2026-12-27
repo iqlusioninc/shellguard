@@ -1,6 +1,7 @@
 # Exercise `sgd supervise` with three real accounts on Windows.
 #   powershell -ExecutionPolicy Bypass -File privsep-windows.ps1 -Programs DIR
-# Run from an elevated prompt. DIR holds sg.exe and sgd.exe. This creates the
+# Run from an elevated prompt. DIR holds sg.exe, sgd.exe and console.exe, an
+# example of the shellguard crate. This creates the
 # local accounts sglab-guard, sglab-timer and sglab-job, a scheduled task
 # named sglab and two directories, and removes them again at the end.
 # Prefer a disposable VM. See privsep-platforms.md.
@@ -87,7 +88,7 @@ try {
         $created += $name
     }
     New-Item -ItemType Directory $bin, $data | Out-Null
-    Copy-Item "$Programs\sg.exe", "$Programs\sgd.exe" $bin
+    Copy-Item "$Programs\sg.exe", "$Programs\sgd.exe", "$Programs\console.exe" $bin
     Run "$bin\sg.exe" '--config-dir', $client, 'init' | Out-Null
     Run "$bin\sg.exe" '--config-dir', "$data\server", 'init' | Out-Null
     Copy-Item "$client\public.key" "$data\server\peer.pub"
@@ -116,9 +117,12 @@ try {
         Set-Acl -LiteralPath $item.FullName -AclObject $acl
     }
 
-    $command = "`"$bin\sgd.exe`" supervise --listener sglab-guard --monitor sglab-timer --login sglab-job " +
-        "--subject $subject --max-seconds 120 --repeat -- --config-dir `"$data\server`" --listen $address"
-    $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/d /c `"$command 2>> `"$log`"`""
+    function Action([string]$limits) {
+        $command = "`"$bin\sgd.exe`" supervise --listener sglab-guard --monitor sglab-timer --login sglab-job " +
+            "--subject $subject $limits -- --config-dir `"$data\server`" --listen $address"
+        New-ScheduledTaskAction -Execute 'cmd.exe' -Argument "/d /c `"$command 2>> `"$log`"`""
+    }
+    $action = Action '--max-seconds 120 --repeat'
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask sglab -Action $action -Settings $settings -User 'S-1-5-18' -RunLevel Highest | Out-Null
     $task = $true
@@ -145,6 +149,18 @@ try {
     if ($result.Code -ne 3) { throw "expected exit code 3: $($result | Out-String)" }
     Until 'background processes outlived the slot' 15 { @(JobProcesses 'ping.exe').Count -eq 0 }
     'ok - background processes end with the slot'
+
+    NextSlot
+    # Every wanted text differs from what is typed, so an echo cannot match.
+    # The prompt shows the account's name too. Match whoami's whole answer.
+    $steps = 'want', '>', 'send', 'whoami', 'want', "$env:COMPUTERNAME\sglab-job".ToLower(),
+        'send', 'mode con', 'want', 'Lines: 40', 'want', 'Columns: 120',
+        'size', '45x132', 'send', 'cls& mode con', 'want', 'Lines: 45', 'want', 'Columns: 132',
+        'send', 'start /b ping -n 600 127.0.0.1 >nul', 'send', 'set /a 1200+34', 'want', '1234',
+        'send', 'exit'
+    Run "$bin\console.exe" ($steps + '--', "$bin\sg.exe", '--config-dir', $client, '-i', "$client\id", $login) | Out-Null
+    Until 'the shell left processes' 15 { @(JobProcesses 'ping.exe').Count -eq 0 }
+    'ok - an interactive shell runs on a resizable console of the login account'
 
     foreach ($role in 'slot-monitor', 'privsep') {
         NextSlot
@@ -183,11 +199,27 @@ try {
         "ok - the job ends with its $role"
     }
 
+    # The supervisor waits before it repeats. Stop it while a slot is live.
+    NextSlot
     Stop-ScheduledTask sglab
-    Until 'a role survived the supervisor' 15 {
-        @(Get-CimInstance Win32_Process | Where-Object ExecutablePath -eq "$bin\sgd.exe").Count -eq 0
-    }
+    $gone = { @(Get-CimInstance Win32_Process | Where-Object ExecutablePath -eq "$bin\sgd.exe").Count -eq 0 }
+    Until 'a role survived the supervisor' 15 $gone
     'ok - every role ends with the supervisor'
+
+    # Nobody logs in to this slot. Only its ceiling can end the worker.
+    $expired = { @(Select-String -Path $log -SimpleMatch 'slot timer expired').Count }
+    if ((& $expired) -ne 0) { throw 'an earlier slot reached its ceiling' }
+    Set-ScheduledTask sglab -Action (Action '--max-seconds 20') | Out-Null
+    Start-ScheduledTask sglab
+    NextSlot
+    $worker = @(JobProcesses 'sgd.exe')
+    if ($worker.Count -ne 1) { throw 'expected one idle worker' }
+    if ((& $expired) -ne 0) { throw 'the ceiling came too early to observe' }
+    Until 'an idle worker outlived its ceiling' 35 { @(JobProcesses 'sgd.exe').Count -eq 0 }
+    if ((& $expired) -ne 1) { throw 'something other than the ceiling ended the worker' }
+    'ok - the ceiling ends an idle worker'
+    Stop-ScheduledTask sglab
+    Until 'a role survived the last slot' 15 $gone
     $passed = $true
 } finally {
     if (-not $passed -and (Test-Path $log)) { Get-Content $log }

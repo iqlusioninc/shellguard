@@ -21,7 +21,8 @@ group `sglab-tty` and `/Library/ShellGuardLab`.
 
 ## Windows
 
-From an elevated prompt, with `sg.exe` and `sgd.exe` in one directory:
+From an elevated prompt, with `sg.exe`, `sgd.exe` and `console.exe` in one
+directory. The last is the `console` example of the `shellguard` crate.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File sgd\tests\privsep-windows.ps1 -Programs C:\path\to\bin
@@ -40,6 +41,6 @@ runs as SYSTEM, and a `ShellGuardLab` directory under each of
 | Background processes end with the slot | yes | yes |
 | The job ends when the monitor is lost | stopped with `SIGSTOP` | killed |
 | The job ends when the listener is killed | yes | yes |
-| An interactive shell gets a usable terminal | yes | try it by hand |
-| The ceiling ends an idle worker | yes | no |
+| An interactive shell gets a usable terminal | yes | yes, and resizes it |
+| The ceiling ends an idle worker | yes | yes |
 | Every role ends with the supervisor | no | yes |
