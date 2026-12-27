@@ -1120,6 +1120,10 @@ rejection of late or uncertain replies match Linux. The rest differs.
   OpenSSH does. Such a session has no network credentials. Domain accounts
   are not supported. An administrator would log on with full rights, so the
   supervisor refuses one.
+- The Windows supervisor loads the login account's profile for each slot and
+  unloads it afterwards. If the supervisor itself is killed, which includes
+  stopping its scheduled task, the jobs still end but Windows keeps the
+  profile loaded until a restart. That profile cannot be deleted meanwhile.
 - The Windows worker cannot write to the supervisor's log. Its exit code
   appears there instead.
 

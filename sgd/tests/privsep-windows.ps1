@@ -73,6 +73,49 @@ function Finish($process) {
     [pscustomobject]@{ Code = $process.ExitCode; Output = $output.Result.Trim(); Errors = $errors.Result }
 }
 
+# reg.exe refuses while Windows itself still has the registry of an account
+# open. This call does not. Use it only on the accounts created here.
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class Hive {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Text { public ushort Length; public ushort Size; public IntPtr Buffer; }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct Key {
+        public int Length; public IntPtr Root; public IntPtr Name;
+        public uint Attributes; public IntPtr Security; public IntPtr Quality;
+    }
+    [DllImport("ntdll.dll")]
+    static extern int RtlAdjustPrivilege(int privilege, byte enable, byte thread, out byte before);
+    [DllImport("ntdll.dll")]
+    static extern int NtUnloadKey2(ref Key key, uint flags);
+    // Returns an NTSTATUS. Zero is success.
+    public static int Unload(string name) {
+        byte before;
+        const int Restore = 18, Force = 1, IgnoreCase = 0x40;
+        int status = RtlAdjustPrivilege(Restore, 1, 0, out before);
+        if (status != 0) return status;
+        string path = "\\Registry\\User\\" + name;
+        Text text = new Text();
+        text.Length = text.Size = (ushort)(path.Length * 2);
+        text.Buffer = Marshal.StringToHGlobalUni(path);
+        IntPtr pointer = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(Text)));
+        try {
+            Marshal.StructureToPtr(text, pointer, false);
+            Key key = new Key();
+            key.Length = Marshal.SizeOf(typeof(Key));
+            key.Name = pointer;
+            key.Attributes = IgnoreCase;
+            return NtUnloadKey2(ref key, Force);
+        } finally {
+            Marshal.FreeHGlobal(pointer);
+            Marshal.FreeHGlobal(text.Buffer);
+        }
+    }
+}
+'@
+
 $created = @()
 $left = $null
 $unload = 'not tried'
@@ -202,8 +245,6 @@ try {
     }
 
     # The supervisor waits before it repeats. Stop it while a slot is live.
-    $hive = "Registry::HKEY_USERS\$((Get-LocalUser sglab-job).SID.Value)"
-    "note - login profile loaded between slots: $(Test-Path $hive)"
     NextSlot
     Stop-ScheduledTask sglab
     $gone = { @(Get-CimInstance Win32_Process | Where-Object ExecutablePath -eq "$bin\sgd.exe").Count -eq 0 }
@@ -239,19 +280,20 @@ try {
         for ($try = 1; $try -le 20; $try++) {
             $profiles = @(Get-CimInstance Win32_UserProfile | Where-Object SID -eq $sid)
             if ($profiles.Count -eq 0) { break }
-            # A supervisor that is killed cannot unload the login profile.
-            # Every process of the account is gone, so do that here.
-            foreach ($hive in "${sid}_Classes", $sid) {
-                if (Test-Path "Registry::HKEY_USERS\$hive") { $unload = cmd /d /c "reg unload `"HKU\$hive`" 2>&1" }
+            # A supervisor that is killed cannot unload the login profile, and
+            # Windows would keep it until a restart. Unload it here, but only
+            # once no process of the account is left.
+            if ($try -ge 5 -and @(JobProcesses).Count -eq 0) {
+                $unload = foreach ($hive in "${sid}_Classes", $sid) {
+                    if (Test-Path "Registry::HKEY_USERS\$hive") { '0x{0:x8}' -f [Hive]::Unload($hive) }
+                }
             }
             try { $profiles | Remove-CimInstance -ErrorAction Stop } catch {
                 if ($try -eq 20) {
                     $reason = "$_"
                     $loaded = Test-Path "Registry::HKEY_USERS\$sid"
-                    $list = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList'
-                    $entry = Get-ItemProperty "$list\$sid" -ErrorAction SilentlyContinue | Format-List | Out-String
                     $owned = @(JobProcesses | ForEach-Object { $_.Name }) -join ', '
-                    $left = "the profile of $name was not removed: $reason loaded: $loaded, unload: $unload, processes: $owned, $entry"
+                    $left = "the profile of $name was not removed: $reason loaded: $loaded, unload: $unload, processes: $owned"
                 }
                 Start-Sleep 1
             }
