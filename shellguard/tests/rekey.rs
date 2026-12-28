@@ -359,7 +359,7 @@ async fn welcome_boundary(target: Target) -> Result<()> {
         },
     )
     .await?;
-    let error = client::login(first, &user, identity()?, SessionRequest::New(None))
+    let error = client::login(first, &user, identity()?, SessionRequest::New(None), None)
         .await
         .unwrap_err();
     ensure!(
@@ -378,7 +378,7 @@ async fn welcome_boundary(target: Target) -> Result<()> {
         Pass
     })
     .await?;
-    client::login(list, &user, identity()?, SessionRequest::List).await?;
+    client::login(list, &user, identity()?, SessionRequest::List, None).await?;
 
     let mut grant = None;
     let mut approved = None;
@@ -424,6 +424,7 @@ async fn welcome_boundary(target: Target) -> Result<()> {
         &user,
         identity()?,
         SessionRequest::Resume(Some("1".parse().expect("valid slot"))),
+        None,
     )
     .await
 }
@@ -515,7 +516,7 @@ async fn interactive(target: Target, run: Run) -> Result<()> {
     let identity = Identity::load(Path::new("subject"), Path::new("subject-cert.pub"))?;
     let user = account()?;
     tokio::select! {
-        result = client::login(link, &user, identity, SessionRequest::New(None)) => result?,
+        result = client::login(link, &user, identity, SessionRequest::New(None), None) => result?,
         result = relay(front, target.addr, &trace) => return result,
     }
     let t = trace.lock().unwrap();

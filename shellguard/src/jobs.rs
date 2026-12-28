@@ -155,7 +155,7 @@ impl Jobs {
             Action::Attach { job } => {
                 return self
                     .destination
-                    .run(dir, SessionRequest::Jobs(Request::Attach(job)))
+                    .run(dir, SessionRequest::Jobs(Request::Attach(job)), None)
                     .await;
             }
             Action::Recover {

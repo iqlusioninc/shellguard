@@ -56,8 +56,8 @@ use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand};
 use shellguard::tokio::Link;
 use shellguard_protocol::{
-    HandshakeProtocol, PORT, Selector, SessionName, SessionRequest, account, auth::Identity,
-    config_dir, keys, pipe,
+    HandshakeProtocol, MAX_COLS, MAX_ROWS, PORT, Selector, SessionName, SessionRequest, account,
+    auth::Identity, config_dir, keys, pipe,
 };
 
 /// ShellGuard, interactive terminals and piped commands over WireGuard.
@@ -91,6 +91,15 @@ struct Login {
     /// Name a new shell, or select an existing name or number with -r.
     #[arg(short = 'S', long, value_name = "NAME")]
     session: Option<Selector>,
+    /// Drive the shell with JSON lines on stdin and stdout, without a terminal.
+    #[arg(long, conflicts_with_all = ["argv", "recover"])]
+    json: bool,
+    /// Initial terminal size with --json (default 80x24).
+    #[arg(long, requires = "json", value_name = "COLSxROWS", value_parser = dimensions)]
+    size: Option<(u16, u16)>,
+    /// Report up to N rows of history with --json (default 0).
+    #[arg(long, requires = "json", value_name = "N", value_parser = clap::value_parser!(u16).range(0..=4096))]
+    scrollback_lines: Option<u16>,
     /// Run an exact argument vector with pipes, without a PTY or implicit shell.
     #[arg(num_args = 1.., value_name = "PROGRAM", conflicts_with_all = ["session", "resume", "recover"])]
     argv: Vec<OsString>,
@@ -184,7 +193,11 @@ impl Login {
                 "--log-file requires a command or --recover"
             );
             let request = self.request()?;
-            return self.destination.run(dir, request).await;
+            let json = self.json.then(|| client::json::Options {
+                size: self.size.unwrap_or((80, 24)),
+                scrollback: self.scrollback_lines.unwrap_or(0),
+            });
+            return self.destination.run(dir, request, json).await;
         };
 
         self.destination
@@ -248,9 +261,14 @@ impl Destination {
         }
     }
 
-    async fn run(self, dir: &Path, request: SessionRequest) -> Result<()> {
+    async fn run(
+        self,
+        dir: &Path,
+        request: SessionRequest,
+        json: Option<client::json::Options>,
+    ) -> Result<()> {
         let (link, user, identity) = self.open(dir).await?;
-        client::login(link, &user, identity, request).await
+        client::login(link, &user, identity, request, json).await
     }
 
     /// Load the user's SSH signing identity and initiate the device handshake.
@@ -270,6 +288,16 @@ impl Destination {
 
         Ok((self.transport.connect(dir, addr).await?, user, identity))
     }
+}
+
+fn dimensions(value: &str) -> Result<(u16, u16)> {
+    let (cols, rows) = value.split_once('x').context("expected COLSxROWS")?;
+    let (cols, rows) = (cols.parse()?, rows.parse()?);
+    ensure!(
+        (1..=MAX_COLS).contains(&cols) && (1..=MAX_ROWS).contains(&rows),
+        "the limit is {MAX_COLS}x{MAX_ROWS}"
+    );
+    Ok((cols, rows))
 }
 
 // Append the OpenSSH suffix without replacing extensions or converting
@@ -481,7 +509,7 @@ fn main() -> Result<()> {
         None => drive(cli.login.run(&dir()?)),
         Some(Command::Ssh(login)) => drive(login.run(&dir()?)),
         Some(Command::Sessions(destination)) => {
-            drive(destination.run(&dir()?, SessionRequest::List))
+            drive(destination.run(&dir()?, SessionRequest::List, None))
         }
         Some(Command::Jobs(jobs)) => drive(jobs.run(&dir()?)),
         #[cfg(feature = "network")]
@@ -598,6 +626,29 @@ mod tests {
             Cli::try_parse_from(["sg", "ssh", "host"]).unwrap().command,
             Some(Command::Ssh(_))
         ));
+    }
+
+    #[test]
+    fn json_options() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from([&["sg"], args, &["host"]].concat()).map(|cli| cli.login)
+        };
+        let login = parse(&["-r", "--json", "--size", "200x80"]).unwrap();
+        assert!(login.json && login.resume);
+        assert_eq!(login.size, Some((200, 80)));
+        assert!(parse(&["--json", "--scrollback-lines", "4096"]).is_ok());
+        for args in [
+            &["--size", "80x24"][..],
+            &["--scrollback-lines", "10"],
+            &["--json", "--scrollback-lines", "4097"],
+            &["--json", "--size", "201x24"],
+            &["--json", "--size", "80x0"],
+            &["--json", "--size", "80"],
+            &["--json", "--recover", "build"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+        assert!(Cli::try_parse_from(["sg", "--json", "host", "--", "true"]).is_err());
     }
 
     #[test]

@@ -262,6 +262,7 @@ ssh-keygen -q -s "$demo/ca" -I loopback -n "$(id -un)" -V -1m:+10m \
 | `sg -S NAME HOST` | Start a named shell. An existing name is an error. |
 | `sg -r HOST` | Resume the sole detached shell. If several are detached, list the choices and exit with an error. |
 | `sg -r -S NAME HOST` | Resume a detached shell by exact name or number. A missing session is an error. |
+| `sg --json [-r] [-S NAME] HOST` | Drive a shell [from another program](#drive-a-shell-from-another-program) without a local terminal. |
 | `sg sessions [-i KEY] [-p PORT] [USER@]HOST[:PORT]` | Authenticate and list sessions without opening a PTY. |
 | `sg jobs HOST ACTION` | [Submit, inspect or recover one operation](#recover-one-operation) on a dedicated listener. |
 | `sg jobs -i KEY HOST status JOB [--json]` | [Read lifecycle status](#grant-status-access) with a separately enrolled key. |
@@ -624,6 +625,46 @@ carries `ready`. Both include `remaining_ms`.
 See the [security limits](docs/DESIGN.md#one-operation-per-listener) and
 [experimental encoding](docs/PROTOCOL.md#experimental-job-operations).
 
+### Drive a shell from another program
+
+`sg --json` opens or resumes a shell for a frontend that draws its own
+terminal. It reads and writes one JSON object per line and needs no
+pseudo-terminal. `-r`, `-S` and the login options work as usual. Set the
+first size with `--size 100x30` (default `80x24`).
+
+```console
+$ sg --json -S build --scrollback-lines 1000 alice@host
+{"cols":80,"resumed":false,"rows":24,"session":1,"type":"attached","version":1}
+{"data":"\u001b[?25h...$ ...","type":"screen"}
+```
+
+| Input line | Effect |
+| --- | --- |
+| `{"type":"keys","data":"ls\r"}` | Send text or escape sequences to the program. Ctrl-] has no special meaning. |
+| `{"type":"resize","cols":100,"rows":30}` | Resize, in order with the keys around it. Larger sizes are reduced to 200 by 80. |
+| `{"type":"detach"}` | Detach once the server has confirmed all earlier input. Closing stdin does the same. |
+
+| Output line | Meaning |
+| --- | --- |
+| `attached` | The first line. It carries `version`, the `session` number, `resumed` and the size. |
+| `screen` | `data` is one complete, validated image that replaces the previous one. A frontend can skip to the newest. |
+| `resized` | The server has applied this size. A `screen` line of that size can arrive just before or after it. |
+| `scrollback` | The retained range `[first, end)` and any `rows` not reported before, each with `id`, `text` and `wrapped`. |
+| `ended` | The last line. `reason` is `closed` when the shell ended, or `detached`. |
+
+Ignore output types you do not know. Input is strict, and an invalid line
+ends the attachment with an error. Input lines are limited to 64 KiB. A
+last line without a newline is discarded, because it may be incomplete.
+Refusals and link failures exit nonzero with a message on stderr and no
+`ended` line.
+
+History requires [`sgd --scrollback-lines`](#synchronized-scrollback).
+Rows are plain text without colors. Discard them when `generation` changes,
+which a resize, a clear or a full-screen program can cause. A missing `id`
+inside the range has not arrived yet. Screen and history text is untrusted
+program output. Every process that can write to `sg`'s stdin can type into
+the shell, so keep that pipe private.
+
 ## Detach, resume, and expiry
 
 An ordinary listener keeps up to four shells for its Unix account and
@@ -694,6 +735,7 @@ the depth it needs with `Host::scrollback_depth`. Wake the driver when the
 user scrolls. The `Host::scrollback` callback borrows complete plain-text
 rows and their soft-wrap flags. Drop cached copies when the generation
 changes or the attachment ends. See the [wire rules](docs/PROTOCOL.md#scrollback).
+`sg --json --scrollback-lines N` reports the same rows to another program.
 The interactive `sg` client continues to request live repaints only.
 
 ### Program resume hints

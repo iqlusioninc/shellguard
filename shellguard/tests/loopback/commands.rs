@@ -6,6 +6,8 @@ use std::process::Output;
 
 #[path = "jobs.rs"]
 mod jobs;
+#[path = "json.rs"]
+mod json;
 
 struct Pair {
     _root: tempfile::TempDir,
