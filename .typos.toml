@@ -11,3 +11,5 @@ extend-ignore-re = ['"ba\\x(07|1b)', '\\x1b\[3[123]mone\b', '" worl", "d"']
 # Linux open flags and /proc status fields.
 WRONLY = "WRONLY"
 CapInh = "CapInh"
+# setpriv --inh-caps
+inh = "inh"
