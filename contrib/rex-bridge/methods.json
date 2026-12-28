@@ -1,0 +1,448 @@
+{
+ "methods": {
+  "format": {
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "area": {
+      "additionalProperties": false,
+      "properties": {
+       "from": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "properties": {
+           "tag": {
+            "type": "string"
+           },
+           "x": {
+            "minimum": 0,
+            "type": "integer"
+           },
+           "y": {
+            "minimum": 0,
+            "type": "integer"
+           }
+          },
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "type": [
+         "null",
+         "string",
+         "object"
+        ]
+       },
+       "rectangle": {
+        "type": "boolean"
+       },
+       "to": {
+        "anyOf": [
+         {
+          "type": "string"
+         },
+         {
+          "properties": {
+           "tag": {
+            "type": "string"
+           },
+           "x": {
+            "minimum": 0,
+            "type": "integer"
+           },
+           "y": {
+            "minimum": 0,
+            "type": "integer"
+           }
+          },
+          "type": "object"
+         },
+         {
+          "type": "null"
+         }
+        ],
+        "type": [
+         "null",
+         "string",
+         "object"
+        ]
+       }
+      },
+      "type": [
+       "null",
+       "object"
+      ]
+     },
+     "extra_charsets": {
+      "type": "boolean"
+     },
+     "extra_cursor": {
+      "type": "boolean"
+     },
+     "extra_hyperlink": {
+      "type": "boolean"
+     },
+     "extra_keyboard": {
+      "type": "boolean"
+     },
+     "extra_kitty_keyboard": {
+      "type": "boolean"
+     },
+     "extra_modes": {
+      "type": "boolean"
+     },
+     "extra_palette": {
+      "type": "boolean"
+     },
+     "extra_protection": {
+      "type": "boolean"
+     },
+     "extra_pwd": {
+      "type": "boolean"
+     },
+     "extra_scrolling_region": {
+      "type": "boolean"
+     },
+     "extra_style": {
+      "type": "boolean"
+     },
+     "extra_tabstops": {
+      "type": "boolean"
+     },
+     "format": {
+      "type": "string"
+     },
+     "max_bytes": {
+      "type": "integer"
+     },
+     "trim": {
+      "type": "boolean"
+     },
+     "unwrap": {
+      "type": "boolean"
+     }
+    },
+    "type": "object"
+   },
+   "output_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "content": {
+      "type": "string"
+     },
+     "eof": {
+      "type": "boolean"
+     },
+     "id": {
+      "minimum": 0,
+      "type": "integer"
+     },
+     "total": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "content"
+    ],
+    "type": "object"
+   }
+  },
+  "input": {
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "parts": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "key": {
+         "type": [
+          "null",
+          "string"
+         ]
+        },
+        "paste": {
+         "type": [
+          "null",
+          "string"
+         ]
+        },
+        "text": {
+         "type": [
+          "null",
+          "string"
+         ]
+        }
+       },
+       "type": "object"
+      },
+      "type": [
+       "null",
+       "array"
+      ]
+     }
+    },
+    "required": [
+     "parts"
+    ],
+    "type": "object"
+   },
+   "output_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "bytes_written": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "bytes_written"
+    ],
+    "type": "object"
+   }
+  },
+  "modes": {
+   "input_schema": {
+    "additionalProperties": false,
+    "type": "object"
+   },
+   "output_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "modes": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "ansi": {
+         "type": "boolean"
+        },
+        "default": {
+         "type": "boolean"
+        },
+        "name": {
+         "type": "string"
+        },
+        "number": {
+         "maximum": 65535,
+         "minimum": 0,
+         "type": "integer"
+        },
+        "set": {
+         "type": "boolean"
+        }
+       },
+       "required": [
+        "name",
+        "number",
+        "set"
+       ],
+       "type": "object"
+      },
+      "type": [
+       "null",
+       "array"
+      ]
+     },
+     "screen": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "screen",
+     "modes"
+    ],
+    "type": "object"
+   }
+  },
+  "resize": {
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "cell_height_px": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": [
+       "null",
+       "integer"
+      ]
+     },
+     "cell_width_px": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": [
+       "null",
+       "integer"
+      ]
+     },
+     "columns": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "rows": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "columns",
+     "rows"
+    ],
+    "type": "object"
+   },
+   "output_schema": {
+    "additionalProperties": false,
+    "type": "object"
+   }
+  },
+  "size": {
+   "input_schema": {
+    "additionalProperties": false,
+    "type": "object"
+   },
+   "output_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "cell_height_px": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "cell_width_px": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "columns": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+     },
+     "desired": {
+      "items": {
+       "additionalProperties": false,
+       "properties": {
+        "client_id": {
+         "type": [
+          "string",
+          "null"
+         ]
+        },
+        "columns": {
+         "maximum": 4294967295,
+         "minimum": 0,
+         "type": "integer"
+        },
+        "rows": {
+         "maximum": 4294967295,
+         "minimum": 0,
+         "type": "integer"
+        },
+        "updated_at": {
+         "format": "date-time",
+         "type": "string"
+        }
+       },
+       "required": [
+        "client_id",
+        "columns",
+        "rows",
+        "updated_at"
+       ],
+       "type": "object"
+      },
+      "type": "array"
+     },
+     "owner": {
+      "type": [
+       "string",
+       "null"
+      ]
+     },
+     "rows": {
+      "maximum": 4294967295,
+      "minimum": 0,
+      "type": "integer"
+     }
+    },
+    "required": [
+     "columns",
+     "rows",
+     "cell_width_px",
+     "cell_height_px",
+     "owner",
+     "desired"
+    ],
+    "type": "object"
+   }
+  },
+  "title": {
+   "input_schema": {
+    "additionalProperties": false,
+    "type": "object"
+   },
+   "output_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "owner": {
+      "additionalProperties": false,
+      "properties": {
+       "name": {
+        "type": "string"
+       },
+       "pid": {
+        "type": "integer"
+       }
+      },
+      "required": [
+       "pid",
+       "name"
+      ],
+      "type": [
+       "null",
+       "object"
+      ]
+     },
+     "title": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "title"
+    ],
+    "type": "object"
+   }
+  },
+  "write": {
+   "input_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "data": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "data"
+    ],
+    "type": "object"
+   },
+   "output_schema": {
+    "additionalProperties": false,
+    "properties": {
+     "bytes_written": {
+      "type": "integer"
+     }
+    },
+    "required": [
+     "bytes_written"
+    ],
+    "type": "object"
+   }
+  }
+ }
+}
