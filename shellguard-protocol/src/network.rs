@@ -11,7 +11,9 @@ pub const SERVICE: u16 = 9001;
 pub const FIRST: u16 = 49152;
 /// Lifetime connection budget for ordinary services.
 pub const LIMIT: u16 = 8;
-const MAX_CONNECTIONS: u16 = 256;
+const MAX_AGENT: u16 = 256;
+const MAX_REX: u16 = 1024;
+const MAX_REX_ACTIVE: u8 = 64;
 
 /// Select the certificate permission required by one pending operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,9 +161,7 @@ impl Default for Connections {
 impl Connections {
     /// Use an explicit budget of 1 through 256 ports for an agent socket.
     pub fn new(count: u16) -> Option<Self> {
-        (1..=MAX_CONNECTIONS)
-            .contains(&count)
-            .then_some(Self(count))
+        (1..=MAX_AGENT).contains(&count).then_some(Self(count))
     }
 
     /// Number of ports starting at [`FIRST`].
@@ -205,12 +205,45 @@ impl Connections {
     }
 }
 
+/// Signed limits for a Rex forward. A Rex client keeps one control
+/// connection and one more for each open terminal, and spends another
+/// each time one of them reconnects.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RexLimits {
+    total: Connections,
+    active: u8,
+}
+
+impl RexLimits {
+    /// Accept 1 through 1024 connections over the lifetime, of which 1
+    /// through 64 may be active. More active than total is never canonical.
+    pub fn new(total: u16, active: u8) -> Option<Self> {
+        ((1..=MAX_REX).contains(&total)
+            && (1..=MAX_REX_ACTIVE).contains(&active)
+            && u16::from(active) <= total)
+            .then_some(Self {
+                total: Connections(total),
+                active,
+            })
+    }
+
+    /// Distinct source ports for the lifetime of the forward.
+    pub fn total(self) -> Connections {
+        self.total
+    }
+
+    /// Relays that may run at once.
+    pub fn active(self) -> u8 {
+        self.active
+    }
+}
+
 /// Backend dial budget for a single forward. Keep this until teardown,
 /// including across failed connects and closed private sockets.
 #[derive(Default)]
 pub struct Dials {
     connections: Connections,
-    spent: [u64; MAX_CONNECTIONS as usize / 64],
+    spent: [u64; MAX_REX as usize / 64],
 }
 
 impl Dials {

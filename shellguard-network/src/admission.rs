@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use shellguard_protocol::{
     Hash, Id,
     auth::service::{ServiceChallenge, UnixOperation, UnixServiceChallenge},
-    network::{Connections, Effect, Endpoint},
+    network::{Connections, Effect, Endpoint, RexLimits},
     proof::MAX_PROOF,
 };
 use std::path::{Path, PathBuf};
@@ -160,6 +160,9 @@ impl Run {
                             UnixOperation::Agent(_) => {
                                 authority.verify_agent(ctx, &proof)?.into_parts()
                             }
+                            UnixOperation::Rex(_) => {
+                                authority.verify_rex(ctx, &proof)?.into_parts()
+                            }
                         };
                         let confirmation = approved.request.operation_bytes();
                         (Authenticated::Unix(approved), validity, confirmation)
@@ -232,6 +235,7 @@ impl Run {
             args.unix_local
                 .or(args.unix_remote)
                 .or(args.agent)
+                .or(args.rex)
                 .or(args.unix_path),
         ) {
             (ApprovedOp::Tcp(effect), file, None) => match (effect, file) {
@@ -241,20 +245,21 @@ impl Run {
                 _ => anyhow::bail!("local selection differs from approved service"),
             },
             (ApprovedOp::Unix(op), None, Some(path)) => {
-                let is_agent = matches!(op, UnixOperation::Agent(_));
+                let private = matches!(op, UnixOperation::Agent(_) | UnixOperation::Rex(_));
                 let endpoint = if op.is_listener(client) {
                     UnixEndpoint::Listen {
                         path,
-                        owner_only_dir: is_agent,
+                        owner_only_dir: private,
                     }
                 } else {
                     UnixEndpoint::Connect {
                         path,
-                        require_same_uid: is_agent,
+                        require_same_uid: private,
                     }
                 };
                 match op {
                     UnixOperation::Agent(connections) => Action::Agent(endpoint, connections),
+                    UnixOperation::Rex(limits) => Action::Rex(endpoint, limits),
                     UnixOperation::Local
                     | UnixOperation::Remote
                     | UnixOperation::TcpToUnix { .. }
@@ -273,6 +278,7 @@ pub(super) enum Action {
     Forward(Endpoint),
     UnixForward(UnixEndpoint),
     Agent(UnixEndpoint, Connections),
+    Rex(UnixEndpoint, RexLimits),
     Send(PathBuf, u64),
     Publish(PathBuf, u64),
 }
@@ -297,10 +303,17 @@ impl Grant {
                 forward::serve(&mut run, endpoint, |addr| eprintln!("Listening on {addr}")).await
             }
             Action::UnixForward(endpoint) => {
-                unix_forward::serve(&mut run, endpoint, Connections::default(), listening).await
+                unix_forward::serve(&mut run, endpoint, Connections::default().into(), listening)
+                    .await
             }
             Action::Agent(endpoint, connections) => {
-                unix_forward::serve(&mut run, endpoint, connections, listening).await
+                unix_forward::serve(&mut run, endpoint, connections.into(), listening).await
+            }
+            Action::Rex(endpoint, limits) => {
+                let result =
+                    unix_forward::serve(&mut run, endpoint, limits.into(), listening).await;
+                eprintln!("Rex access ended. Programs started in Rex keep running on the server.");
+                result
             }
             Action::Send(src, size) => transfer::send(&mut run, &src, size)
                 .await

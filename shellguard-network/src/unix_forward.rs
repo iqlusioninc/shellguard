@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use cap_std::fs::MetadataExt;
 use nix::unistd::Uid;
 use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
-use shellguard_protocol::network::{Connections, Dials};
+use shellguard_protocol::network::{Connections, Dials, RexLimits};
 use smoltcp::{iface::SocketHandle, socket::tcp::Socket};
 use std::{
     fs::{self, Permissions},
@@ -84,6 +84,35 @@ impl ShellAgentSocket {
             ),
         }
         Ok(dir)
+    }
+}
+
+/// Limits on one Unix forward. Closing sockets keep their buffers until TCP
+/// finishes, so `sockets` bounds them together with the active relays.
+pub(super) struct Budget {
+    connections: Connections,
+    active: u16,
+    sockets: usize,
+}
+
+impl From<Connections> for Budget {
+    fn from(connections: Connections) -> Self {
+        Self {
+            connections,
+            active: LIMIT,
+            sockets: usize::from(connections.get()),
+        }
+    }
+}
+
+impl From<RexLimits> for Budget {
+    fn from(limits: RexLimits) -> Self {
+        let active = u16::from(limits.active());
+        Self {
+            connections: limits.total(),
+            active,
+            sockets: 2 * usize::from(active),
+        }
     }
 }
 
@@ -319,20 +348,20 @@ impl Wake for AcceptReady {
 
 #[derive(Default)]
 struct HostWait<'a> {
-    reads: [Option<&'a UnixStream>; LIMIT as usize],
-    writes: [Option<&'a UnixStream>; LIMIT as usize],
+    reads: Vec<&'a UnixStream>,
+    writes: Vec<&'a UnixStream>,
     until: Option<Instant>,
 }
 
 impl HostWait<'_> {
     async fn ready(&self) -> io::Result<()> {
         poll_fn(|cx| {
-            for stream in self.reads.iter().flatten() {
+            for stream in &self.reads {
                 if let Poll::Ready(result) = stream.poll_read_ready(cx) {
                     return Poll::Ready(result);
                 }
             }
-            for stream in self.writes.iter().flatten() {
+            for stream in &self.writes {
                 if let Poll::Ready(result) = stream.poll_write_ready(cx) {
                     return Poll::Ready(result);
                 }
@@ -346,7 +375,7 @@ impl HostWait<'_> {
 pub(super) async fn serve(
     run: &mut Run,
     endpoint: UnixEndpoint,
-    connections: Connections,
+    budget: Budget,
     ready_at: impl FnOnce(&Path),
 ) -> Result<()> {
     run.check()?;
@@ -367,12 +396,18 @@ pub(super) async fn serve(
     ensure!(&ready == b"ready", "setup failed");
     forward::live(run)?;
 
-    let mut relays = Vec::with_capacity(usize::from(LIMIT));
+    let Budget {
+        connections,
+        active,
+        sockets,
+    } = budget;
+    let mut relays = Vec::with_capacity(usize::from(active));
     // A slot is reusable, but a source port never is. Each endpoint
     // allocates at most the signed number of private TCP sockets in all.
     let mut allocated = 0;
     let mut closing = Vec::new();
-    run.stack.start_unix(listen_spec.is_some(), connections)?;
+    run.stack
+        .start_unix(listen_spec.is_some(), connections, active)?;
     let mut _guard = None;
     let mut host = if let Some((path, owner_only_dir)) = listen_spec {
         forward::live(run)?;
@@ -395,7 +430,8 @@ pub(super) async fn serve(
             !relay.retired
         });
         while connect_spec.is_some()
-            && relays.len() < usize::from(LIMIT)
+            && relays.len() < usize::from(active)
+            && relays.len() + closing.len() < sockets
             && allocated < connections.get()
         {
             relays.push(Relay::new(run.stack.forward(allocated)?, None));
@@ -405,7 +441,8 @@ pub(super) async fn serve(
         forward::live(run)?;
         closing.retain(|&h| !run.stack.reap(h));
         if let Some(socket) = &host
-            && relays.len() < usize::from(LIMIT)
+            && relays.len() < usize::from(active)
+            && relays.len() + closing.len() < sockets
             && let Poll::Ready(result) = socket.poll_accept(&mut TaskContext::from_waker(&waker))
         {
             accept.0.notify_one();
@@ -433,7 +470,7 @@ pub(super) async fn serve(
             }
         }
         let mut wait = HostWait::default();
-        for (slot, relay) in relays.iter_mut().enumerate() {
+        for relay in &mut relays {
             forward::live(run)?;
             let (sock, dials) = run.stack.relay(relay.handle);
             let connector = connect_spec
@@ -452,13 +489,13 @@ pub(super) async fn serve(
             }
             if let Some(deadline) = relay.pending {
                 wait.until = Some(wait.until.map_or(deadline, |at| at.min(deadline)));
-                wait.writes[slot] = relay.host.as_ref();
+                wait.writes.extend(&relay.host);
             } else {
                 if !relay.read_closed && sock.can_send() {
-                    wait.reads[slot] = relay.host.as_ref();
+                    wait.reads.extend(&relay.host);
                 }
                 if sock.can_recv() {
-                    wait.writes[slot] = relay.host.as_ref();
+                    wait.writes.extend(&relay.host);
                 }
             }
         }

@@ -68,7 +68,7 @@ async fn pair_until(
                 .chain(operation.iter().copied()),
         )?;
         if mismatch {
-            args.lease_seconds = 5;
+            args.lease_seconds = Some(5);
             if connect.is_some() {
                 args.name.push('x');
             }
@@ -87,7 +87,7 @@ async fn pair_until(
             connect,
             HandshakeProtocol::WireGuard,
             Stop::new()?,
-            Duration::from_secs(args.lease_seconds),
+            Duration::from_secs(args.lease_seconds.unwrap_or(90)),
         )
         .await?;
         configure(&mut run.peer);
@@ -765,10 +765,10 @@ fn only_one_operation_and_exact_signed_intent() -> Result<()> {
     for lease in ["0", "86401"] {
         assert!(parse(&["-L", spec, "--lease-seconds", lease]).is_err());
     }
-    assert_eq!(parse(&["-L", spec])?.lease_seconds, 90);
+    assert_eq!(parse(&["-L", spec])?.lease_seconds, None);
     assert_eq!(
         parse(&["-L", spec, "--lease-seconds", "86400"])?.lease_seconds,
-        86400
+        Some(86400)
     );
     for (args, expected) in [
         (&["-L", spec][..], &b"L\x1f\x90\x0b\xb8abc"[..]),
@@ -1121,7 +1121,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: listen_path.clone(),
                 owner_only_dir: false,
             },
-            network::Connections::default(),
+            network::Connections::default().into(),
             |_| {
                 let _ = ready_tx.send(());
             },
@@ -1135,7 +1135,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: backend_path.clone(),
                 require_same_uid: false,
             },
-            network::Connections::default(),
+            network::Connections::default().into(),
             |_| {},
         )
         .await
@@ -1179,7 +1179,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: remote_backend_path.clone(),
                 require_same_uid: false,
             },
-            network::Connections::default(),
+            network::Connections::default().into(),
             |_| {},
         )
         .await
@@ -1191,7 +1191,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: remote_listen_path.clone(),
                 owner_only_dir: false,
             },
-            network::Connections::default(),
+            network::Connections::default().into(),
             |_| {
                 let _ = ready_tx.send(());
             },
@@ -1241,7 +1241,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: real_agent_path.clone(),
                 require_same_uid: true,
             },
-            network::Connections::default(),
+            network::Connections::default().into(),
             |_| {},
         )
         .await
@@ -1253,7 +1253,7 @@ async fn unix_local_remote_and_agent_relay_over_private_tcp() -> Result<()> {
                 path: fwd_agent_path.clone(),
                 owner_only_dir: true,
             },
-            network::Connections::default(),
+            network::Connections::default().into(),
             |_| {
                 let _ = ready_tx.send(());
             },
@@ -1308,8 +1308,8 @@ async fn agent_handover_preserves_the_approved_window_and_spent_ports() -> Resul
     let (mut client, mut server) =
         pair(&["--agent", "sock", "--agent-connections", "10"], false).await?;
     let approved = network::Connections::new(10).unwrap();
-    client.stack.start_unix(false, approved)?;
-    server.stack.start_unix(true, approved)?;
+    client.stack.start_unix(false, approved, network::LIMIT)?;
+    server.stack.start_unix(true, approved, network::LIMIT)?;
     let connector = client.stack.forward(0)?;
     let listener = server.stack.forward(8)?;
     let old = client.stack.binding;
@@ -1346,5 +1346,56 @@ async fn agent_handover_preserves_the_approved_window_and_spent_ports() -> Resul
     assert_eq!(client.stack.binding, server.stack.binding);
     assert_eq!(client.clock.start, start);
     assert!(server.stack.forward(10).is_err());
+    Ok(())
+}
+
+#[test]
+fn rex_requires_a_lease_and_signs_both_limits() -> Result<()> {
+    let parse = |args: &[&str]| {
+        Service::try_parse_from(
+            ["network", "--user", "alice", "--name", "abc"]
+                .iter()
+                .chain(args),
+        )
+    };
+    let rex = ["--rex", "r", "--lease-seconds", "3600"];
+    for (extra, selection) in [
+        (&[][..], &b"M\x04\0\x20abc"[..]),
+        (&["--rex-connections", "9"], b"M\0\x09\x09abc"),
+        (&["--rex-connections", "300"], b"M\x01\x2c\x20abc"),
+        (&["--rex-active", "64"], b"M\x04\0\x40abc"),
+    ] {
+        let args = parse(&[&rex, extra].concat())?;
+        for client in [false, true] {
+            assert_eq!(args.request(client)?.operation_bytes(), selection);
+        }
+    }
+    for bad in [
+        &["--rex", "r"][..],
+        &["--unix-local", "u", "--rex-connections", "9"],
+        &["--unix-local", "u", "--rex-active", "9"],
+        &["--rex", "r", "--lease-seconds", "9", "--agent", "a"],
+        &["--rex", "r", "--lease-seconds", "9", "--bytes", "1"],
+        &["--rex", "r", "--lease-seconds", "9", "--unix-path", "u"],
+    ] {
+        assert!(parse(bad).is_err(), "{bad:?}");
+    }
+    for bad in [
+        &["--rex-connections", "0"][..],
+        &["--rex-connections", "1025"],
+        &["--rex-active", "0"],
+        &["--rex-active", "65"],
+        &["--rex-connections", "8", "--rex-active", "9"],
+    ] {
+        let args = parse(&[&rex, bad].concat())?;
+        assert!(args.request(true).is_err(), "{bad:?}");
+    }
+    // The public update API can combine options that one parse refuses.
+    let mut changed = parse(&rex)?;
+    changed.lease_seconds = None;
+    assert!(changed.request(true).is_err());
+    let mut changed = parse(&["--unix-local", "u"])?;
+    changed.rex_active = Some(8);
+    assert!(changed.request(true).is_err());
     Ok(())
 }

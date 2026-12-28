@@ -55,6 +55,14 @@ authorization. The signed request binds that limit to the operation.
 A higher limit allows more connections from processes sharing the socket.
 One connection can already carry multiple signature requests. The agent
 and its key policies control which requests succeed.
+
+A [Rex forward](NETWORK.md#forward-to-a-rex-server) is the one network
+service that can start programs. Rex sees the `sgd` account, so ShellGuard
+requires the same principal and `permit-pty` as a login, plus a separate
+extension. It controls who reaches the Rex socket and for how long. It does
+not control programs started there. They outlive the lease, and the idle
+timeout, job teardown and `no_new_privs` do not cover them.
+
 The V0.1 login and handover rules below describe ordinary endpoints.
 
 ## Security goal and deployment

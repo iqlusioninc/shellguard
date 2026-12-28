@@ -38,7 +38,7 @@ const DEFAULT_LEASE: u64 = 90;
 /// Locally selected service and account. Both ends must explicitly agree.
 #[derive(Parser)]
 #[command(group(clap::ArgGroup::new("operation").required(true).args([
-    "local", "remote", "upload", "download", "unix_local", "unix_remote", "agent",
+    "local", "remote", "upload", "download", "unix_local", "unix_remote", "agent", "rex",
     "local_tcp_to_unix", "remote_tcp_to_unix", "local_unix_to_tcp", "remote_unix_to_tcp",
 ])))]
 pub struct Service {
@@ -48,9 +48,10 @@ pub struct Service {
     /// Both operators must name the same service or file.
     #[arg(long)]
     name: String,
-    /// Local lifetime including setup and handovers. The peer cannot extend it.
-    #[arg(long, default_value_t = DEFAULT_LEASE, value_parser = clap::value_parser!(u64).range(1..=86400))]
-    lease_seconds: u64,
+    /// Local lifetime including setup and handovers (default 90, required with
+    /// --rex). The peer cannot extend it.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+    lease_seconds: Option<u64>,
     /// Client listens. Both ends specify 127.0.0.1:PORT:127.0.0.1:PORT.
     #[arg(short='L', value_parser=forward::ports)]
     local: Option<forward::Ports>,
@@ -83,7 +84,7 @@ pub struct Service {
     remote_unix_to_tcp: Option<u16>,
     /// Supply only at the Unix end of a mixed forward. Both ends specify the TCP address.
     #[arg(long, value_name = "PATH", requires = "mixed", conflicts_with_all = [
-        "local", "remote", "upload", "download", "unix_local", "unix_remote", "agent",
+        "local", "remote", "upload", "download", "unix_local", "unix_remote", "agent", "rex",
     ])]
     unix_path: Option<PathBuf>,
     /// Local SSH agent socket path. Server listens (0700 dir, 0600 socket), client connects.
@@ -93,8 +94,18 @@ pub struct Service {
     #[arg(long, requires = "agent", value_name = "COUNT", value_parser = agent_connections,
         conflicts_with_all = ["local", "remote", "upload", "download", "unix_local", "unix_remote", "mixed"])]
     agent_connections: Option<network::Connections>,
+    /// Local Rex server socket path. Client listens (0700 dir, 0600 socket), server
+    /// connects. Rex can run programs, so this needs a login certificate.
+    #[arg(long, value_name = "PATH", requires = "lease_seconds")]
+    rex: Option<PathBuf>,
+    /// Lifetime Rex connection limit agreed by both ends (1 to 1024, default 1024).
+    #[arg(long, requires = "rex", value_name = "COUNT")]
+    rex_connections: Option<u16>,
+    /// Rex connections open at once, agreed by both ends (1 to 64, default 32).
+    #[arg(long, requires = "rex", value_name = "COUNT")]
+    rex_active: Option<u8>,
     /// Exact file length agreed in advance.
-    #[arg(long, conflicts_with_all = ["local", "remote", "unix_local", "unix_remote", "agent", "mixed"])]
+    #[arg(long, conflicts_with_all = ["local", "remote", "unix_local", "unix_remote", "agent", "rex", "mixed"])]
     bytes: Option<u64>,
 }
 
@@ -127,6 +138,23 @@ impl Service {
             self.agent_connections.is_none() || self.agent.is_some(),
             "--agent-connections requires --agent"
         );
+        ensure!(
+            self.rex.is_some() || (self.rex_connections.is_none() && self.rex_active.is_none()),
+            "--rex-connections and --rex-active require --rex"
+        );
+        ensure!(
+            self.rex.is_none() || self.lease_seconds.is_some(),
+            "--rex requires an explicit --lease-seconds"
+        );
+        let rex = network::RexLimits::new(
+            self.rex_connections.unwrap_or(1024),
+            self.rex_active.unwrap_or_else(|| {
+                // Lowering the total alone must still give a valid pair.
+                self.rex_connections
+                    .map_or(32, |n| u8::try_from(n).unwrap_or(32).min(32))
+            }),
+        )
+        .context("expected 1 to 1024 Rex connections with 1 to 64 of them active")?;
         ensure!(
             self.bytes.is_some() == (self.upload.is_some() || self.download.is_some()),
             "--bytes requires a transfer and every transfer requires --bytes"
@@ -197,6 +225,7 @@ impl Service {
                     self.agent_connections.unwrap_or_default(),
                 ))
             }),
+            self.rex.as_ref().map(|_| unix(UnixOperation::Rex(rex))),
             mixed.map(unix),
         ]
         .into_iter()
@@ -304,7 +333,7 @@ impl Service {
                 remote,
                 protocol,
                 Stop::signals()?,
-                Duration::from_secs(self.lease_seconds),
+                Duration::from_secs(self.lease_seconds.unwrap_or(DEFAULT_LEASE)),
             )
             .await?;
             run.authorize(self, credential).await?.execute().await

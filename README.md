@@ -35,8 +35,11 @@ For repeated Git or SSH use, both operators can set
 [`--agent-connections COUNT`](docs/NETWORK.md#agent-connection-limits)
 on the agent forward. The default is eight connections over the service
 lifetime. At most eight streams run at once.
+To reach a Rex server, use [`--rex`](docs/NETWORK.md#forward-to-a-rex-server).
+That access can start programs, so it needs a login certificate with its
+own extension.
 The user certificate grants forwarding, upload, and download independently
-of shell access. Both operators must also approve the exact operation.
+of shell access, except for Rex. Both operators must also approve the exact operation.
 For [service-only access](docs/NETWORK.md#service-only-certificates), issue
 a dedicated network principal, especially if OpenSSH trusts the same CA.
 Established TCP connections can survive UDP roaming and

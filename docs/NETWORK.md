@@ -35,6 +35,7 @@ The daemon runs as its existing Unix identity throughout.
 | Unix socket forward (`--unix-local`, `--unix-remote`) | `permit-unix-forwarding@shellguard.sh` | Direction and local Unix socket path on each host (paths never cross the wire) |
 | [TCP to Unix socket or Unix socket to TCP](#forward-between-tcp-and-a-unix-socket) | Both `permit-port-forwarding` and `permit-unix-forwarding@shellguard.sh` | Listening side, endpoint kinds, TCP port and the local path if the server owns the Unix socket |
 | Gated SSH agent forward (`--agent`) | `permit-agent-forwarding` | Server listens in an owner-only `0700` directory with a `0600` socket; client dials its own agent socket with `SO_PEERCRED` same-UID checks |
+| [Rex server (`--rex`)](#forward-to-a-rex-server) | Both `permit-pty` and `permit-rex@shellguard.sh`, on a certificate naming the account itself | Server dials its own Rex socket with same-UID checks; client listens in an owner-only `0700` directory with a `0600` socket |
 | Upload | `permit-upload@shellguard.sh` | Receiving a named file of the agreed size at a local destination |
 | Download | `permit-download@shellguard.sh` | Sending a named file of the agreed size from a local source |
 
@@ -43,7 +44,8 @@ include port forwarding. Start with `-O clear` and add only the intended
 extensions. Each permission must have a zero-byte payload. Even with
 `permit-port-forwarding`, both operators must
 select the exact forward. A PTY permission grants no network
-operation. Upload permission grants no download.
+operation, and the Rex extension grants nothing without it. Upload
+permission grants no download.
 
 Each process serves one operation. Each host enforces its own lease of
 1 to 86,400 seconds including setup, with a default of 90 seconds.
@@ -332,6 +334,63 @@ The backend sees the connector's credentials. Choose a service that
 authenticates its own callers. Keep SSH agents on the
 [dedicated agent forward](#select-an-agent-socket-for-interactive-shells).
 
+## Forward to a Rex server
+
+Rex is a terminal multiplexer whose clients talk to a server over a Unix
+socket. This forward carries that socket and leaves Rex's own protocol
+alone. Run it beside a Rex server that is already listening.
+
+```sh
+ssh-keygen -q -s ca -I rex -n alice -V +8h \
+  -O clear -O permit-pty -O extension:permit-rex@shellguard.sh a/sign.pub
+"$bin/sgd" --config-dir b --user-ca b/ca.pub --listen 127.0.0.1:51822 \
+  network --user alice --name rex --lease-seconds 28800 \
+  --rex "$XDG_RUNTIME_DIR/rex/server.sock" &
+"$bin/sg" --config-dir a network --connect 127.0.0.1:51822 \
+  --user alice -i a/sign --name rex --lease-seconds 28800 \
+  --rex files/rex.sock
+```
+
+Wait for `sg` to report the listener. Then point a Rex client at it, for
+example `rex -S unix://$PWD/files/rex.sock ls`. Give `files` mode `0700`.
+
+**Treat this permission as a shell login.** Anyone who reaches a Rex server
+can start programs as its account, forward ports and copy files. Require a
+certificate that names the account itself. The `shellguard-network:alice`
+principal never works here, even with both extensions. An OpenSSH server
+that trusts the same CA can also accept this certificate for login.
+
+**Ending access does not end programs.** Expiry, a signal or revocation
+closes every stream. Programs started in Rex belong to the Rex server and
+keep running. ShellGuard's idle timeout, job controls and `no_new_privs`
+do not apply to them. Stop them in Rex.
+
+ShellGuard cannot tell what listens on a socket. An operator who points
+`--unix-local` or a mixed forward at a Rex socket gives the same access
+to a holder of the weaker extension. Use `--rex` for Rex alone, and never
+select its socket for another forward.
+
+There is no reverse form. Only the server side can offer a Rex server.
+
+### Rex connection limits
+
+A Rex client keeps one control connection and opens another for each
+visible terminal. Each reconnect and each `rex` command uses a new one.
+Both ends must choose the same two limits, and the client signs them.
+
+| Option | Range | Default |
+| --- | --- | --- |
+| `--rex-connections`, over the whole lease | 1 to 1,024 | 1,024 |
+| `--rex-active`, open at once | 1 to 64, and at most the total | 32, or the total if that is lower |
+
+Closing a stream frees its place among the active ones and never restores
+the total. When the total is spent, open terminals keep working and new
+connections are refused. Start a new approved forward to continue. Rekeys
+and roaming change neither the counts nor the deadline.
+
+Pass `--lease-seconds` on both hosts. The ordinary 90-second default would
+cut off an interactive session, so `--rex` has no default.
+
 ## How the service waits
 
 The [host library](../shellguard/README.md#embed-a-client) and the
@@ -444,7 +503,10 @@ to the sender. Check the destination after an uncertain result.
    Each takes one big-endian u16 TCP port. Zero is valid only for T and t.
    A selects SSH agent forwarding with exactly eight connections.
    B selects SSH agent forwarding with a big-endian u16 count in 1 to 256
-   excluding 8. X, Y and A have no numeric field. The remaining 1 to 128
+   excluding 8. M selects a Rex forward with a big-endian u16 total in
+   1 to 1,024 and then a u8 active count in 1 to 64 that is no larger than
+   the total. The client listens for M. X, Y and A have no numeric field.
+   The remaining 1 to 128
    bytes are the UTF-8 service name. Paths stay local.
 
    The following selection vectors omit the enclosing SSH string length.
@@ -462,11 +524,16 @@ to the sender. Check the destination after an uncertain result.
    | Agent `sock`, 1 connection | `42 00 01 73 6f 63 6b` |
    | Agent `sock`, 16 connections | `42 00 10 73 6f 63 6b` |
    | Agent `sock`, 256 connections | `42 01 00 73 6f 63 6b` |
+   | Rex `sock`, 1 connection, 1 active | `4d 00 01 01 73 6f 63 6b` |
+   | Rex `sock`, 1,024 connections, 32 active | `4d 04 00 20 73 6f 63 6b` |
+   | Rex `sock`, 1,024 connections, 64 active | `4d 04 00 40 73 6f 63 6b` |
 
    Both endpoints construct this selection locally. The server verifies
    the proof against its own selection and checks the required empty
    certificate extensions. For T, t, S and s require both
    `permit-port-forwarding` and `permit-unix-forwarding@shellguard.sh`.
+   For M require `permit-pty`, `permit-rex@shellguard.sh` and the account
+   itself as a principal. The network principal does not satisfy M.
    The server returns the exact selection on success.
    The client compares the expected number of bytes before enrollment.
    Its trust in this response comes from the pinned WireGuard responder.
@@ -488,15 +555,17 @@ to the sender. Check the destination after an uncertain result.
    An early private SYN can be lost and retried. Each host
    accept uses a fresh private source port to connect to port 9001. Allocate
    ports in order from 49152 through 49151 + N. N is eight for all forwards
-   except B, which uses its signed count. Spend each source port before
+   except B and M, which use their signed count or total. Spend each source port before
    attempting the backend dial, even on refusal. Never reuse a source port.
    The connector can receive these ports out of order.
 
-   Keep at most eight host relays active. When N exceeds eight, drop a
+   Keep at most eight host relays active, or the signed active count for
+   M. When N exceeds that number, drop a
    duplicate SYN or a new SYN with no free slot and allow TCP to retry.
    Keep closing sockets for final acknowledgments or resets. There is a
    five-second limit on a pending host connect, two 16 KiB buffers per
-   private socket (at most N service sockets including those closing),
+   private socket (at most N service sockets including those closing,
+   and for M also at most twice the active count),
    and at most 32 queued packets per direction. TCP owns retransmission,
    congestion control, and half-close. A reset requests an abortive host
    close if the write half is still open. Listener readiness gives no

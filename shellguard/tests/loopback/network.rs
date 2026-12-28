@@ -17,6 +17,15 @@ fn pair_with_permissions(
     hybrid: bool,
     permissions: &[&str],
 ) -> Result<(Command, Command)> {
+    pair_as("shellguard-network:alice", dir, hybrid, permissions)
+}
+
+fn pair_as(
+    principal: &str,
+    dir: &Path,
+    hybrid: bool,
+    permissions: &[&str],
+) -> Result<(Command, Command)> {
     for side in ["a", "b"] {
         run(dir, SG, &["--config-dir", side, "init"])?;
     }
@@ -37,7 +46,7 @@ fn pair_with_permissions(
         "-I",
         "network-test",
         "-n",
-        "shellguard-network:alice",
+        principal,
         "-V",
         "-1m:+10m",
         "-O",
@@ -751,6 +760,155 @@ fn agent_round_trips(server_count: Option<u16>, client_count: u16) -> Result<()>
         caller.read_exact(&mut got_resp)?;
         ensure!(got_resp == resp);
     }
+    Ok(())
+}
+
+/// Start both ends of a Rex forward. The client listens at `fwd.sock` and
+/// the server dials `real.sock`. Return once the client listens or fails.
+fn rex(
+    dir: &Path,
+    principal: &str,
+    permissions: &[&str],
+    server_args: &[&str],
+    client_args: &[&str],
+) -> Result<(Process, Process, bool)> {
+    let (mut server, mut client) = pair_as(principal, dir, false, permissions)?;
+    let logs = [dir.join("sgd.log"), dir.join("sg.log")];
+    let daemon = Process(Box::new(
+        server
+            .args(["--name", "rex", "--rex", "socks/real.sock"])
+            .args(server_args)
+            .stderr(fs::File::create(&logs[0])?)
+            .spawn()?,
+    ));
+    let target = wait(|| reported(&logs[0], "UDP bound ")).context("daemon startup")?;
+    let mut caller = Process(Box::new(
+        client
+            .args(["--connect", &target.to_string()])
+            .args(["--name", "rex", "--rex", "socks/fwd.sock"])
+            .args(client_args)
+            .stderr(fs::File::create(&logs[1])?)
+            .spawn()?,
+    ));
+    let up = wait(|| {
+        if caller.0.try_wait()?.is_some() {
+            return Ok(Some(false));
+        }
+        let log = fs::read_to_string(&logs[1])?;
+        Ok(log.contains("Listening on unix:").then_some(true))
+    })?;
+    Ok((daemon, caller, up))
+}
+
+fn rex_root() -> Result<(tempfile::TempDir, std::os::unix::net::UnixListener)> {
+    use std::os::unix::fs::DirBuilderExt;
+    let root = tempfile::tempdir()?;
+    let socks = root.path().join("socks");
+    fs::DirBuilder::new().mode(0o700).create(&socks)?;
+    let backend = std::os::unix::net::UnixListener::bind(socks.join("real.sock"))?;
+    backend.set_nonblocking(true)?;
+    Ok((root, backend))
+}
+
+const REX: [&str; 2] = ["permit-pty", "extension:permit-rex@shellguard.sh"];
+
+#[test]
+fn rex_requires_a_login_certificate_and_matching_limits() -> Result<()> {
+    let lease = ["--lease-seconds", "20"];
+    let fewer = [&lease[..], &["--rex-connections", "9"]].concat();
+    let narrower = [&lease[..], &["--rex-active", "8"]].concat();
+    let unix = [
+        "permit-pty",
+        "extension:permit-unix-forwarding@shellguard.sh",
+    ];
+    for (principal, permissions, client) in [
+        ("shellguard-network:alice", &REX[..], &lease[..]),
+        ("alice", &REX[1..], &lease),
+        ("alice", &unix, &lease),
+        ("alice", &REX, &fewer),
+        ("alice", &REX, &narrower),
+    ] {
+        let (root, backend) = rex_root()?;
+        let (mut daemon, _caller, up) = rex(root.path(), principal, permissions, &lease, client)?;
+        ensure!(
+            !up,
+            "Rex opened with {principal} {permissions:?} {client:?}"
+        );
+        ensure!(!wait(|| Ok(daemon.0.try_wait()?))?.success());
+        ensure!(!root.path().join("socks/fwd.sock").exists());
+        ensure!(available(backend.accept())?.is_none());
+    }
+    Ok(())
+}
+
+#[test]
+fn rex_carries_many_live_streams_and_reconnects_then_ends_with_the_lease() -> Result<()> {
+    use std::os::unix::net::UnixStream;
+
+    let (root, backend) = rex_root()?;
+    let options = [
+        "--lease-seconds",
+        "12",
+        "--rex-connections",
+        "40",
+        "--rex-active",
+        "20",
+    ];
+    let (mut daemon, mut caller, up) = rex(root.path(), "alice", &REX, &options, &options)?;
+    ensure!(up, "{}", fs::read_to_string(root.path().join("sg.log"))?);
+    let path = root.path().join("socks/fwd.sock");
+    ensure!(fs::symlink_metadata(&path)?.permissions().mode() & 0o777 == 0o600);
+    let connect = || -> Result<_> {
+        let stream = UnixStream::connect(&path)?;
+        stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        Ok(stream)
+    };
+    let accept = || -> Result<_> {
+        let (stream, _) = wait(|| available(backend.accept())).context("Rex accept")?;
+        stream.set_read_timeout(Some(Duration::from_secs(20)))?;
+        Ok(stream)
+    };
+    // More than the ordinary limit of eight, all live together.
+    let mut held = Vec::new();
+    for _ in 0..20 {
+        held.push((connect()?, accept()?));
+    }
+    // The next caller queues until a stream closes. Reconnect repeatedly
+    // to spend the rest of the lifetime allowance.
+    let mut waiting = connect()?;
+    ensure!(available(backend.accept())?.is_none());
+    for i in 20..40u8 {
+        drop(held.pop());
+        let mut server = accept()?;
+        server.write_all(&[i])?;
+        let mut byte = [0];
+        waiting.read_exact(&mut byte)?;
+        ensure!(byte == [i]);
+        held.push((waiting, server));
+        if i == 39 {
+            break;
+        }
+        waiting = connect()?;
+    }
+    ensure!(
+        UnixStream::connect(&path).is_err(),
+        "allowance was exceeded"
+    );
+    for (i, (client, server)) in held.iter_mut().enumerate() {
+        client.write_all(&[i as u8])?;
+        let mut byte = [0];
+        server.read_exact(&mut byte)?;
+        ensure!(byte == [i as u8]);
+    }
+    // Expiry closes every stream on both hosts and leaves the backend alone.
+    for (client, server) in &mut held {
+        ensure!(matches!(client.read(&mut [0]), Ok(0) | Err(_)));
+        ensure!(matches!(server.read(&mut [0]), Ok(0) | Err(_)));
+    }
+    ensure!(!wait(|| Ok(daemon.0.try_wait()?))?.success());
+    ensure!(!wait(|| Ok(caller.0.try_wait()?))?.success());
+    ensure!(!path.exists() && root.path().join("socks/real.sock").exists());
+    ensure!(fs::read_to_string(root.path().join("sg.log"))?.contains("keep running"));
     Ok(())
 }
 

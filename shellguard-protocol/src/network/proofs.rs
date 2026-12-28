@@ -5,7 +5,7 @@ use super::{
     Endpoint::{Connect, Listen},
     Operation,
     Operation::{Download, Local, Remote, Upload},
-    Permission, Permissions, admits, confirmed, live,
+    Permission, Permissions, RexLimits, admits, confirmed, live,
 };
 use shikaku::{Facts, Program};
 
@@ -421,6 +421,11 @@ fn delivery_rechecks_the_complete_binding_and_lease() {
     }
 }
 
+// Rex accepts every budget that an agent does, and larger ones.
+fn window(count: u16) -> Option<Connections> {
+    RexLimits::new(count, 1).map(RexLimits::total)
+}
+
 fn compare(client: bool, active: bool, listener: bool, src: u16, dst: u16, count: u16) -> bool {
     let bytes: &[u8; 94] = include_bytes!("../../tests/shikaku/network.shkc");
     let allowed = Program::validate(bytes)
@@ -444,7 +449,7 @@ fn compare(client: bool, active: bool, listener: bool, src: u16, dst: u16, count
         .unwrap();
     let sender = active.then_some(listener);
     let receiver = active.then_some(!listener);
-    let connections = Connections::new(count).unwrap();
+    let connections = window(count).unwrap();
     assert!(connections.admits(client, true, sender, src, dst) == allowed);
     assert!(connections.admits(!client, false, receiver, src, dst) == allowed);
     if count == 8 {
@@ -461,7 +466,7 @@ fn tuples_match_shikaku() {
     let [client, active, listener] = kani::any();
     let [src, dst] = kani::any();
     let count = kani::any();
-    kani::assume((1..=256).contains(&count));
+    kani::assume((1..=1024).contains(&count));
     let ok = compare(client, active, listener, src, dst, count);
     kani::cover!(ok && client && !active, "setup request");
     kani::cover!(ok && !client && !active, "setup response");
@@ -481,6 +486,10 @@ fn tuples_match_shikaku() {
         "last agent port"
     );
     kani::cover!(
+        ok && client && count == 1024 && src == 50175,
+        "last Rex port"
+    );
+    kani::cover!(
         !ok && active && listener && count == 1 && src == 49153 && dst == 9001,
         "second port excluded"
     );
@@ -488,14 +497,17 @@ fn tuples_match_shikaku() {
 
 #[cfg(kani)]
 #[kani::proof]
-#[kani::unwind(5)]
+#[kani::unwind(17)]
 fn dial_claims_are_permanent_and_independent() {
     let count: u16 = kani::any();
-    let Some(connections) = Connections::new(count) else {
-        assert!(count == 0 || count > 256);
+    let agent = Connections::new(count);
+    assert!(agent.is_some() == (1..=256).contains(&count));
+    let Some(connections) = window(count) else {
+        assert!(count == 0 || count > 1024);
         return;
     };
-    assert!((1..=256).contains(&count));
+    assert!((1..=1024).contains(&count));
+    assert!(agent.is_none_or(|n| n == connections));
     assert!(connections.get() == count);
     assert!(Dials::default().connections.get() == 8);
     let empty = Dials::new(connections);
@@ -503,7 +515,7 @@ fn dial_claims_are_permanent_and_independent() {
 
     // Start with arbitrary prior claims. Check the complete successor
     // state so the step also applies after an arbitrary number of retries.
-    let before: [u64; 4] = kani::any();
+    let before: [u64; 16] = kani::any();
     let mut dials = Dials {
         connections,
         spent: before,
@@ -550,6 +562,7 @@ fn dial_claims_are_permanent_and_independent() {
         !granted && count == 255 && source == 49407 && before[3] == 0,
         "outside approved budget"
     );
+    kani::cover!(granted && count == 1024 && source == 50175, "last Rex port");
 }
 
 #[test]
@@ -583,8 +596,8 @@ fn both_ends_match_the_sender_policy() {
 }
 
 #[test]
-fn agent_window_checks_both_edges_in_each_direction() {
-    for count in 1..=256 {
+fn window_checks_both_edges_in_each_direction() {
+    for count in 1..=1024 {
         for port in [49151, 49152, 49151 + count, 49152 + count] {
             let expected = (49152..49152 + count).contains(&port);
             assert_eq!(compare(false, true, true, port, 9001, count), expected);
@@ -619,8 +632,8 @@ fn only_an_explicit_budget_can_exceed_eight_ports() {
 
 #[test]
 fn dial_history_cannot_wrap_or_spill_past_the_approved_budget() {
-    for count in [1, 7, 8, 9, 64, 65, 255, 256] {
-        let mut dials = Dials::new(Connections::new(count).unwrap());
+    for count in [1, 7, 8, 9, 64, 65, 255, 256, 257, 1023, 1024] {
+        let mut dials = Dials::new(window(count).unwrap());
         for port in 0..=u16::MAX {
             assert!(!dials.spent(port));
             assert_eq!(dials.claim(port), (49152..49152 + count).contains(&port));
@@ -629,5 +642,25 @@ fn dial_history_cannot_wrap_or_spill_past_the_approved_budget() {
             assert_eq!(dials.spent(port), (49152..49152 + count).contains(&port));
             assert!(!dials.claim(port));
         }
+    }
+}
+
+#[test]
+fn rex_limits_are_bounded_and_have_one_encoding() {
+    for (total, active) in [(1, 1), (8, 8), (64, 64), (1024, 1), (1024, 64)] {
+        let limits = RexLimits::new(total, active).unwrap();
+        assert_eq!((limits.total().get(), limits.active()), (total, active));
+    }
+    for (total, active) in [
+        (0, 0),
+        (0, 1),
+        (1, 0),
+        (7, 8),
+        (1024, 65),
+        (1024, u8::MAX),
+        (1025, 1),
+        (u16::MAX, 1),
+    ] {
+        assert_eq!(RexLimits::new(total, active), None);
     }
 }

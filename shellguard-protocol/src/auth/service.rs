@@ -8,7 +8,7 @@
 use super::{Authority, CertType, Certificate, CertificateFlags, Encode, Identity, Owner};
 use crate::{
     Hash, Id, keys,
-    network::{Connections, Endpoint, Permission, Permissions},
+    network::{Connections, Endpoint, Permission, Permissions, RexLimits},
 };
 use anyhow::{Result, ensure};
 use std::{
@@ -314,6 +314,15 @@ impl Authority {
         self.verify_unix_service(ctx, proof)
     }
 
+    /// Verify access to the listener's Rex server, which can start programs.
+    pub fn verify_rex<'a>(
+        &self,
+        ctx: UnixServiceChallenge<'a>,
+        proof: &[u8],
+    ) -> Result<RexGrant<'a>> {
+        self.verify_unix_service(ctx, proof)
+    }
+
     fn verify_unix_service<'a, T: UnixKind>(
         &self,
         context: UnixServiceChallenge<'a>,
@@ -366,13 +375,16 @@ pub enum UnixOperation {
     /// The server listens on an owner-only socket and the client connects
     /// to its locally selected agent socket.
     Agent(Connections),
+    /// The client listens on an owner-only socket and the server connects to
+    /// its locally selected Rex server. This is equivalent to a shell login.
+    Rex(RexLimits),
 }
 
 impl UnixOperation {
     /// Return whether `client` (the WireGuard initiator) listens for this operation.
     pub fn is_listener(self, client: bool) -> bool {
         match self {
-            Self::Local => client,
+            Self::Local | Self::Rex(_) => client,
             Self::Remote | Self::Agent(_) => !client,
             Self::TcpToUnix { client_listens, .. } | Self::UnixToTcp { client_listens, .. } => {
                 client == client_listens
@@ -409,7 +421,7 @@ pub struct UnixServiceRequest<'a> {
 impl UnixServiceRequest<'_> {
     /// Canonical selection bytes with tags disjoint from [`Operation`] (`b'L'`, `b'R'`, `b'U'`, `b'D'`).
     pub fn operation_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(3 + self.name.len());
+        let mut bytes = Vec::with_capacity(4 + self.name.len());
         match self.operation {
             UnixOperation::Local => bytes.push(b'X'),
             UnixOperation::Remote => bytes.push(b'Y'),
@@ -434,6 +446,11 @@ impl UnixServiceRequest<'_> {
                 bytes.push(b'B');
                 bytes.extend(n.get().to_be_bytes());
             }
+            UnixOperation::Rex(limits) => {
+                bytes.push(b'M');
+                bytes.extend(limits.total().get().to_be_bytes());
+                bytes.push(limits.active());
+            }
         }
         bytes.extend(self.name.as_bytes());
         bytes
@@ -453,12 +470,18 @@ impl UnixServiceRequest<'_> {
             "expected an SSH user certificate without critical options"
         );
         let flags = CertificateFlags::read(cert)?;
-        let (account, _) = flags.account_facts(self.user);
+        let (account, pty) = flags.account_facts(self.user);
         let dedicated = cert.valid_principals() == [format!("shellguard-network:{}", self.user)];
         let unix = flags.empty.contains("permit-unix-forwarding@shellguard.sh");
         let permitted = match self.operation {
             UnixOperation::Local | UnixOperation::Remote => unix,
             UnixOperation::Agent(_) => flags.empty.contains("permit-agent-forwarding"),
+            // Rex starts programs as this account. A service-only principal
+            // must never reach it, whatever extensions the issuer added.
+            UnixOperation::Rex(_) => {
+                crate::proof::permits_shell(account, pty)
+                    && flags.empty.contains("permit-rex@shellguard.sh")
+            }
             UnixOperation::UnixToTcp { port: 0, .. } => false,
             UnixOperation::TcpToUnix { .. } | UnixOperation::UnixToTcp { .. } => {
                 unix && flags.empty.contains("permit-port-forwarding")
@@ -538,6 +561,11 @@ impl Identity {
 /// ```
 ///
 /// ```compile_fail,E0308
+/// use shellguard_protocol::auth::service::{RexGrant, UnixForwardGrant};
+/// fn substitute(grant: UnixForwardGrant<'_>) -> RexGrant<'_> { grant }
+/// ```
+///
+/// ```compile_fail,E0308
 /// use shellguard_protocol::auth::service::{ForwardGrant, UnixForwardGrant};
 /// fn substitute(grant: UnixForwardGrant<'_>) -> ForwardGrant<'_> { grant }
 /// ```
@@ -579,12 +607,16 @@ pub enum UnixForward {}
 pub enum MixedForward {}
 /// Marker for a gated SSH agent forward.
 pub enum AgentForward {}
+/// Marker for access to a Rex server.
+pub enum RexForward {}
 /// Evidence for one local or remote Unix domain socket forward.
 pub type UnixForwardGrant<'a> = UnixServiceGrant<'a, UnixForward>;
 /// Evidence for one mixed forward requiring both forwarding extensions.
 pub type MixedForwardGrant<'a> = UnixServiceGrant<'a, MixedForward>;
 /// Evidence for one gated SSH agent forward.
 pub type AgentGrant<'a> = UnixServiceGrant<'a, AgentForward>;
+/// Evidence for one Rex forward.
+pub type RexGrant<'a> = UnixServiceGrant<'a, RexForward>;
 
 trait UnixKind {
     fn accepts(operation: UnixOperation) -> bool;
@@ -608,6 +640,12 @@ impl UnixKind for MixedForward {
 impl UnixKind for AgentForward {
     fn accepts(operation: UnixOperation) -> bool {
         matches!(operation, UnixOperation::Agent(_))
+    }
+}
+
+impl UnixKind for RexForward {
+    fn accepts(operation: UnixOperation) -> bool {
+        matches!(operation, UnixOperation::Rex(_))
     }
 }
 
@@ -954,6 +992,7 @@ mod tests {
                     UnixOperation::TcpToUnix { .. } | UnixOperation::UnixToTcp { .. } => {
                         ca.verify_mixed_forward(ctx, &proof).is_ok()
                     }
+                    UnixOperation::Rex(_) => ca.verify_rex(ctx, &proof).is_ok(),
                 };
                 assert_eq!(accepted, expected, "{nested}, {op:?}");
             }
@@ -970,6 +1009,10 @@ mod tests {
             (agent(1), b"\0\0\0\x07B\0\x01sock"),
             (agent(16), b"\0\0\0\x07B\0\x10sock"),
             (agent(256), b"\0\0\0\x07B\x01\0sock"),
+            (rex(1, 1), b"\0\0\0\x08M\0\x01\x01sock"),
+            (rex(256, 16), b"\0\0\0\x08M\x01\0\x10sock"),
+            (rex(1024, 32), b"\0\0\0\x08M\x04\0\x20sock"),
+            (rex(1024, 64), b"\0\0\0\x08M\x04\0\x40sock"),
         ] {
             let bytes = unix_challenge(op).transcript(b"cert")?;
             let mut expected = vec![1; 32];
@@ -979,8 +1022,9 @@ mod tests {
             expected.extend(b"\0\0\0\x05alice\0\0\0\x04cert");
             expected.extend(selection);
             assert_eq!(bytes, expected);
-            assert_eq!(op.is_listener(true), op == UnixOperation::Local);
-            assert_eq!(op.is_listener(false), op != UnixOperation::Local);
+            let client = matches!(op, UnixOperation::Local | UnixOperation::Rex(_));
+            assert_eq!(op.is_listener(true), client);
+            assert_eq!(op.is_listener(false), !client);
         }
         Ok(())
     }
@@ -1139,6 +1183,77 @@ mod tests {
             let mut legacy = unix_challenge(agent(8));
             legacy.request.name = "\0\x10sock";
             assert!(ca.verify_agent(legacy, &proof).is_err());
+        }
+        Ok(())
+    }
+
+    fn rex(total: u16, active: u8) -> UnixOperation {
+        UnixOperation::Rex(RexLimits::new(total, active).unwrap())
+    }
+
+    #[test]
+    fn rex_needs_a_login_certificate_and_its_own_extension() -> Result<()> {
+        const REX: (&str, &str) = ("permit-rex@shellguard.sh", "");
+        const PTY: (&str, &str) = ("permit-pty", "");
+        let others = [
+            ("permit-unix-forwarding@shellguard.sh", ""),
+            ("permit-agent-forwarding", ""),
+            ("permit-port-forwarding", ""),
+            ("permit-upload@shellguard.sh", ""),
+            ("permit-download@shellguard.sh", ""),
+        ];
+        let ctx = unix_challenge(rex(1024, 32));
+        for principal in ["alice", "shellguard-network:alice", "bob"] {
+            for mask in 0..8 {
+                let mut extensions = Vec::new();
+                if mask & 1 != 0 {
+                    extensions.push(REX);
+                }
+                if mask & 2 != 0 {
+                    extensions.push(PTY);
+                }
+                if mask & 4 != 0 {
+                    extensions.extend(others);
+                }
+                let allowed = principal == "alice" && mask & 3 == 3;
+                let (id, ca) = issue(principal, &extensions)?;
+                assert_eq!(id.sign_unix_service(&ctx).is_ok(), allowed);
+                // The server must refuse even if the client skips its check.
+                let raw = id.sign_transcript(NAMESPACE, &ctx.transcript(&id.certificate)?)?;
+                assert_eq!(
+                    ca.verify_rex(ctx, &raw).is_ok(),
+                    allowed,
+                    "{principal} {mask}"
+                );
+            }
+        }
+        let (id, ca) = issue("alice", &[("permit-rex@shellguard.sh", "x"), PTY])?;
+        let raw = id.sign_transcript(NAMESPACE, &ctx.transcript(&id.certificate)?)?;
+        assert!(ca.verify_rex(ctx, &raw).is_err(), "nonempty extension");
+        Ok(())
+    }
+
+    #[test]
+    fn rex_proof_binds_both_limits_and_no_other_service() -> Result<()> {
+        let (id, ca) = issue(
+            "alice",
+            &[("permit-rex@shellguard.sh", ""), ("permit-pty", "")],
+        )?;
+        let ctx = unix_challenge(rex(1024, 32));
+        let (proof, _) = id.sign_unix_service(&ctx)?;
+        assert_eq!(
+            ca.verify_rex(ctx, &proof)?.context().request.operation,
+            rex(1024, 32)
+        );
+        for other in [rex(1023, 32), rex(1024, 31), rex(1024, 64)] {
+            assert!(ca.verify_rex(unix_challenge(other), &proof).is_err());
+        }
+        assert!(ca.verify_agent(ctx, &proof).is_err());
+        assert!(ca.verify_unix_forward(ctx, &proof).is_err());
+        assert!(ca.verify_mixed_forward(ctx, &proof).is_err());
+        // Rex permission opens no ordinary forward.
+        for op in [UnixOperation::Local, UnixOperation::Remote, agent(8)] {
+            assert!(id.sign_unix_service(&unix_challenge(op)).is_err());
         }
         Ok(())
     }

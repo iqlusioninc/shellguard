@@ -27,6 +27,7 @@ pub struct Stack {
     pub binding: [u8; 32],
     pub listener: Option<bool>,
     connections: Connections,
+    active: u16,
     dials: Dials,
     iface: Interface,
     sockets: SocketSet<'static>,
@@ -68,6 +69,7 @@ impl Stack {
             binding,
             listener: None,
             connections: Connections::default(),
+            active: LIMIT,
             dials: Dials::default(),
             iface,
             sockets,
@@ -80,10 +82,16 @@ impl Stack {
         self.sockets.get_mut(h)
     }
 
-    pub fn start_unix(&mut self, listener: bool, connections: Connections) -> Result<()> {
+    pub fn start_unix(
+        &mut self,
+        listener: bool,
+        connections: Connections,
+        active: u16,
+    ) -> Result<()> {
         ensure!(self.listener.is_none(), "forward already installed");
         self.listener = Some(listener);
         self.connections = connections;
+        self.active = active;
         self.dials = Dials::new(connections);
         Ok(())
     }
@@ -165,7 +173,7 @@ impl Stack {
 
     // A new LISTEN socket can precede a live connection in the socket
     // set. Don't let a duplicate SYN consume it, or send a reset when
-    // all eight relays are busy. TCP will retry a dropped fresh SYN.
+    // every relay is busy. TCP will retry a dropped fresh SYN.
     fn defer_syn(&self, packet: &[u8]) -> bool {
         let Ok(ip) = Ipv4Packet::new_checked(packet) else {
             return true;
@@ -195,7 +203,7 @@ impl Stack {
     }
 
     pub fn poll(&mut self, now: Instant) {
-        if self.connections.get() <= LIMIT || self.listener != Some(false) {
+        if self.connections.get() <= self.active || self.listener != Some(false) {
             self.iface.poll(now, &mut self.dev, &mut self.sockets);
             return;
         }
@@ -375,8 +383,8 @@ fn duplicate_syn_cannot_consume_a_slot_and_fresh_syn_can_retry() -> Result<()> {
     let mut listener = Stack::new(false, [1; 32])?;
     let mut connector = Stack::new(true, [1; 32])?;
     let budget = Connections::new(10).unwrap();
-    listener.start_unix(true, budget)?;
-    connector.start_unix(false, budget)?;
+    listener.start_unix(true, budget, LIMIT)?;
+    connector.start_unix(false, budget, LIMIT)?;
     let first = connector.forward(0)?;
     let second = connector.forward(1)?;
     for index in 7..10 {
@@ -423,7 +431,7 @@ fn duplicate_syn_cannot_consume_a_slot_and_fresh_syn_can_retry() -> Result<()> {
     connector.discard_packets();
     connector.binding = [2; 32];
     let replacement = connector.forward(2)?;
-    assert!(connector.start_unix(false, budget).is_err());
+    assert!(connector.start_unix(false, budget, LIMIT).is_err());
     assert!(!connector.dials.claim(FIRST + 8));
     assert!(burst(&mut connector, &[0, 1]).is_empty());
     assert_eq!(connector.tcp(replacement).state(), State::Listen);
