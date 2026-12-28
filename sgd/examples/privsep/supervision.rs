@@ -2,7 +2,10 @@
 //! This measures independent deadlines and teardown under a single UID.
 
 use anyhow::{Context, Result, bail, ensure};
-use rustix::fs::{Mode, OFlags, openat};
+use rustix::{
+    fs::{Mode, OFlags, openat},
+    io::Errno,
+};
 use shellguard_protocol::keys::random;
 use std::{
     env,
@@ -108,6 +111,24 @@ fn populated(events: &str) -> Result<bool> {
     }
 }
 
+// Interpret a read through the original directory descriptor. The caller has
+// already read cgroup.events there while the unit was running.
+fn emptied(events: std::io::Result<String>) -> Result<bool> {
+    match events {
+        Ok(events) => Ok(!populated(&events)?),
+        // A removed cgroup loses this kernel-provided file. Opening it then
+        // fails with ENOENT. If the removal falls between the open and the
+        // read, the read fails with ENODEV instead.
+        Err(e)
+            if e.kind() == ErrorKind::NotFound
+                || e.raw_os_error() == Some(Errno::NODEV.raw_os_error()) =>
+        {
+            Ok(true)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(super) struct Slot {
     name: String,
     scope: &'static str,
@@ -170,13 +191,7 @@ impl Slot {
     }
 
     pub(super) fn retired(&self) -> Result<bool> {
-        match self.read("cgroup.events") {
-            Ok(events) => Ok(!populated(&events)?),
-            // The original cgroup.events was readable while both tasks ran.
-            // A removed cgroup loses this kernel-provided file.
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(true),
-            Err(e) => Err(e.into()),
-        }
+        emptied(self.read("cgroup.events"))
     }
 
     fn expired(&self) -> Result<bool> {
@@ -298,5 +313,19 @@ mod tests {
         }
         assert_eq!(field("Result=timeout\n", "Result").unwrap(), "timeout");
         assert!(field("ExecStart=Result=timeout\nResult=\n", "Result").is_err());
+    }
+
+    #[test]
+    fn only_a_removed_or_empty_cgroup_counts_as_retired() {
+        let events = |n| Ok(format!("populated {n}\nfrozen 0\n"));
+        assert!(emptied(events(0)).unwrap());
+        assert!(!emptied(events(1)).unwrap());
+        for gone in [Errno::NOENT, Errno::NODEV] {
+            assert!(emptied(Err(gone.into())).unwrap());
+        }
+        for unknown in [Errno::IO, Errno::ACCESS] {
+            assert!(emptied(Err(unknown.into())).is_err());
+        }
+        assert!(emptied(Ok(String::new())).is_err());
     }
 }
