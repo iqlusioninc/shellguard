@@ -4,6 +4,8 @@
 
 #[path = "client/input.rs"]
 pub(crate) mod input;
+#[path = "client/json.rs"]
+pub(crate) mod json;
 
 use anyhow::{Result, bail, ensure};
 use crossterm::terminal;
@@ -278,10 +280,13 @@ pub async fn login(
     user: &str,
     identity: Identity,
     request: SessionRequest,
+    json: Option<json::Options>,
 ) -> Result<()> {
     let interactive = request != SessionRequest::List;
     let input = io::stdin();
-    let dimensions = if interactive {
+    let dimensions = if let Some(options) = json {
+        options.size
+    } else if interactive {
         ensure!(
             input.is_terminal() && io::stdout().is_terminal(),
             "sg requires an interactive terminal"
@@ -294,7 +299,9 @@ pub async fn login(
     // Install the signal guard first. On early return Rust drops the
     // terminal guard before restoring the previous signal mask.
     let shutdown = interactive.then(Shutdown::listen).transpose()?;
-    let tty = interactive.then(|| Tty::enter(input.as_fd())).transpose()?;
+    let tty = (interactive && json.is_none())
+        .then(|| Tty::enter(input.as_fd()))
+        .transpose()?;
 
     let sign =
         move |binding: &_, nonce: &_, operation| identity.sign(binding, nonce, user, operation);
@@ -339,16 +346,17 @@ pub async fn login(
         },
     };
 
+    let resumed = !matches!(request, SessionRequest::New(_));
+    if let (Some(shutdown), Some(options)) = (&shutdown, json) {
+        shutdown.check()?;
+        return json::run(shell, options, resumed).await;
+    }
     let (Some(shutdown), Some(tty)) = (shutdown.as_ref(), tty) else {
         bail!("unexpected attachment while listing sessions");
     };
     shutdown.check()?;
     let number = shell.number();
-    let action = if matches!(request, SessionRequest::New(_)) {
-        "started"
-    } else {
-        "resumed"
-    };
+    let action = if resumed { "resumed" } else { "started" };
     eprintln!("sg: {action} session {number} (Ctrl-] to detach)");
 
     // Install the screen guard before the first write. Even a partial
