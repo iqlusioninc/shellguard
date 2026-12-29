@@ -1,10 +1,8 @@
-use alloc::vec::Vec;
-
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 const CLIPBOARD_SELECTOR: &[u8] = b"cpqs01234567";
 
-impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
-    fn print(&mut self, c: char) {
+impl<CB: crate::Callbacks> crate::screen::WrappedScreen<CB> {
+    pub(crate) fn print(&mut self, c: char) {
         if c == '\u{fffd}' || ('\u{80}'..'\u{a0}').contains(&c) {
             self.callbacks.unhandled_char(&mut self.screen, c);
         } else {
@@ -12,7 +10,7 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
         }
     }
 
-    fn execute(&mut self, b: u8) {
+    pub(crate) fn execute(&mut self, b: u8) {
         match b {
             7 => self.callbacks.audible_bell(&mut self.screen),
             8 => self.bs(),
@@ -28,7 +26,7 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
         }
     }
 
-    fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, b: u8) {
+    pub(crate) fn esc_dispatch(&mut self, intermediates: &[u8], b: u8) {
         if let Some(i) = intermediates.first() {
             self.callbacks.unhandled_escape(
                 &mut self.screen,
@@ -53,18 +51,33 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
         }
     }
 
-    fn csi_dispatch(&mut self, params: &vte::Params, intermediates: &[u8], _ignore: bool, c: char) {
+    pub(crate) fn csi_dispatch(&mut self, params: &[&[u16]], intermediates: &[u8], c: char) {
         let unhandled = |screen: &mut Self| {
             screen.callbacks.unhandled_csi(
                 &mut screen.screen,
                 intermediates.first().copied(),
                 intermediates.get(1).copied(),
-                &params.iter().collect::<Vec<_>>(),
+                params,
                 c,
             );
         };
-        match intermediates.first() {
-            None => match c {
+
+        // Only SGR accepts colon-separated subparameters. DECSET and
+        // DECRST may change several modes together. Validate the entire
+        // list before applying even the first change.
+        if !matches!((intermediates, c), (b"", 'm')) {
+            let max = match (intermediates, c) {
+                (b"?", 'h' | 'l') => usize::MAX,
+                (b"", 'H' | 'f' | 'r') => 2,
+                (b"", 't') => 3,
+                _ => 1,
+            };
+            if params.len() > max || params.iter().any(|p| p.len() != 1) {
+                return unhandled(self);
+            }
+        }
+        match intermediates {
+            b"" => match c {
                 '@' => self.ich(canonicalize_params_1(params, 1)),
                 'A' => self.cuu(canonicalize_params_1(params, 1)),
                 'B' => self.cud(canonicalize_params_1(params, 1)),
@@ -107,67 +120,24 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                             .unwrap_or_else(|| screen_cols.get());
                         self.callbacks.resize(&mut self.screen, (rows, cols));
                     } else {
-                        self.callbacks.unhandled_csi(
-                            &mut self.screen,
-                            None,
-                            None,
-                            &params.iter().collect::<Vec<_>>(),
-                            c,
-                        );
+                        unhandled(self);
                     }
                 }
-                _ => {
-                    self.callbacks.unhandled_csi(
-                        &mut self.screen,
-                        None,
-                        None,
-                        &params.iter().collect::<Vec<_>>(),
-                        c,
-                    );
-                }
+                _ => unhandled(self),
             },
-            Some(b' ') => match c {
-                'q' => {
-                    self.decscusr(canonicalize_params_1(params, 0), unhandled);
-                }
-                _ => {
-                    self.callbacks.unhandled_csi(
-                        &mut self.screen,
-                        None,
-                        None,
-                        &params.iter().collect::<Vec<_>>(),
-                        c,
-                    );
-                }
-            },
-            Some(b'?') => match c {
+            b" " if c == 'q' => self.decscusr(canonicalize_params_1(params, 0), unhandled),
+            b"?" => match c {
                 'J' => self.decsed(canonicalize_params_1(params, 0), unhandled),
                 'K' => self.decsel(canonicalize_params_1(params, 0), unhandled),
                 'h' => self.decset(params, unhandled),
                 'l' => self.decrst(params, unhandled),
-                _ => {
-                    self.callbacks.unhandled_csi(
-                        &mut self.screen,
-                        Some(b'?'),
-                        intermediates.get(1).copied(),
-                        &params.iter().collect::<Vec<_>>(),
-                        c,
-                    );
-                }
+                _ => unhandled(self),
             },
-            Some(i) => {
-                self.callbacks.unhandled_csi(
-                    &mut self.screen,
-                    Some(*i),
-                    intermediates.get(1).copied(),
-                    &params.iter().collect::<Vec<_>>(),
-                    c,
-                );
-            }
+            _ => unhandled(self),
         }
     }
 
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bel_terminated: bool) {
+    pub(crate) fn osc_dispatch(&mut self, params: &[&[u8]]) {
         match params {
             [b"0", s] => {
                 self.callbacks.set_window_icon_name(&mut self.screen, s);
@@ -197,12 +167,12 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
     }
 }
 
-fn canonicalize_params_1(params: &vte::Params, default: u16) -> u16 {
-    let first = params.iter().next().map_or(0, |x| *x.first().unwrap_or(&0));
+fn canonicalize_params_1(params: &[&[u16]], default: u16) -> u16 {
+    let first = params.first().map_or(0, |x| *x.first().unwrap_or(&0));
     if first == 0 { default } else { first }
 }
 
-fn canonicalize_params_2(params: &vte::Params, default1: u16, default2: u16) -> (u16, u16) {
+fn canonicalize_params_2(params: &[&[u16]], default1: u16, default2: u16) -> (u16, u16) {
     let mut iter = params.iter();
     let first = iter.next().map_or(0, |x| *x.first().unwrap_or(&0));
     let first = if first == 0 { default1 } else { first };
@@ -213,7 +183,7 @@ fn canonicalize_params_2(params: &vte::Params, default1: u16, default2: u16) -> 
     (first, second)
 }
 
-fn canonicalize_params_decstbm(params: &vte::Params, size: crate::grid::Size) -> (u16, u16) {
+fn canonicalize_params_decstbm(params: &[&[u16]], size: crate::grid::Size) -> (u16, u16) {
     let mut iter = params.iter();
     let top = iter.next().map_or(0, |x| *x.first().unwrap_or(&0));
     let top = if top == 0 { 1 } else { top };

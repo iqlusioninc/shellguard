@@ -1,5 +1,12 @@
 use crate::term::BufWrite as _;
 use alloc::{string::String, vec::Vec};
+use core::ops::Range;
+
+/// Intersect a request for `width` columns starting at `start` with a row.
+/// An exclusive end beyond `u16::MAX` is past every possible last column.
+fn columns(start: u16, width: u16, cols: u16) -> Range<u16> {
+    start.min(cols)..start.saturating_add(width).min(cols)
+}
 
 #[derive(Clone, Debug)]
 pub struct Row {
@@ -16,11 +23,8 @@ impl Row {
     }
 
     fn cols(&self) -> u16 {
-        self.cells
-            .len()
-            .try_into()
-            // we limit the number of cols to a u16 (see Size)
-            .unwrap()
+        // Both construction and resizing take a u16 column count.
+        u16::try_from(self.cells.len()).unwrap_or(u16::MAX)
     }
 
     pub fn clear(&mut self, attrs: crate::attrs::Attrs) {
@@ -51,29 +55,27 @@ impl Row {
     ///
     /// Cells at the end are dropped.
     pub fn insert(&mut self, i: u16, count: u16) {
-        let count = usize::from(count).min(self.cells.len() - usize::from(i));
+        self.wrapped = false;
+        let Some(tail) = self.cells.get_mut(usize::from(i)..) else {
+            return;
+        };
+        let count = usize::from(count).min(tail.len());
         if count == 0 {
-            // Always "truncate", even when `count` is 0. However, because we
-            // didn't actually insert any cells, we don't need to follow the
-            // whole truncation procedure in `Self::set_truncated`; we can just
-            // clear the `wrapped` flag.
-            self.wrapped = false;
             return;
         }
 
-        let is_wide_continuation = self.get_mut(i).is_some_and(|cell| {
-            let is_wc = cell.is_wide_continuation();
-            if is_wc {
-                cell.set_wide_continuation(false);
+        // Inserting between halves of a glyph leaves its base in place.
+        // Keep the continuation next to it instead of shifting it away.
+        let continuation = tail.first().is_some_and(crate::Cell::is_wide_continuation);
+        if let Some(first) = tail.first_mut() {
+            first.set_wide_continuation(false);
+        }
+        tail.rotate_right(count);
+        if let Some(inserted) = tail.get_mut(..count) {
+            inserted.fill(crate::Cell::new());
+            if let Some(first) = inserted.first_mut() {
+                first.set_wide_continuation(continuation);
             }
-            is_wc
-        });
-
-        let slice = &mut self.cells[usize::from(i)..];
-        slice.rotate_right(count);
-        slice[..count].fill(crate::Cell::new());
-        if is_wide_continuation {
-            self.get_mut(i).unwrap().set_wide_continuation(true);
         }
         self.set_truncated();
     }
@@ -81,28 +83,35 @@ impl Row {
     /// Removes cells without changing the size of the row.
     ///
     /// Empty cells are added to the end.
-    pub fn remove(&mut self, range: core::ops::Range<u16>) {
+    pub fn remove(&mut self, range: Range<u16>) {
         self.wrapped = false;
-        if range.start >= range.end {
+        let end = range.end.min(self.cols());
+        if range.start >= end {
             return;
         }
 
         self.clear_wide(range.start);
-        let last = range.end - 1;
+        let last = end - 1;
         if last != range.start {
             self.clear_wide(last);
         }
 
-        let count = usize::from(range.end - range.start);
-        let slice = &mut self.cells[usize::from(range.start)..];
-        slice[..count].fill(crate::Cell::new());
-        slice.rotate_left(count);
+        let count = usize::from(end - range.start);
+        if let Some(tail) = self.cells.get_mut(usize::from(range.start)..) {
+            if let Some(removed) = tail.get_mut(..count) {
+                removed.fill(crate::Cell::new());
+                tail.rotate_left(count);
+            }
+        }
     }
 
     pub fn erase(&mut self, i: u16, attrs: crate::attrs::Attrs) {
-        let wide = self.cells[usize::from(i)].is_wide();
+        let wide = self.get(i).is_some_and(crate::Cell::is_wide);
         self.clear_wide(i);
-        self.cells[usize::from(i)].clear(attrs);
+        let Some(cell) = self.get_mut(i) else {
+            return;
+        };
+        cell.clear(attrs);
         // `wide` is captured pre-erase on purpose: a 2-wide char occupies the
         // logical last column at cols() - 2. saturating_sub guards the
         // degenerate case of an orphaned wide cell in a one-column row, where
@@ -126,28 +135,19 @@ impl Row {
         }
     }
 
-    fn grow_unchecked(&mut self, len: u16, cell: crate::Cell) {
-        debug_assert!(self.cells.len() < usize::from(len));
-        self.cells.resize(len.into(), cell);
-        self.wrapped = false;
-    }
-
     /// Like [`Self::resize`], but never decreases the size of the row.
     pub fn grow(&mut self, len: u16, cell: crate::Cell) {
         if self.cells.len() < usize::from(len) {
-            self.grow_unchecked(len, cell);
+            self.cells.resize(len.into(), cell);
+            self.wrapped = false;
         }
     }
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
-        match usize::from(len).cmp(&self.cells.len()) {
-            core::cmp::Ordering::Equal => {}
-            core::cmp::Ordering::Less => {
-                self.truncate(len);
-            }
-            core::cmp::Ordering::Greater => {
-                self.grow_unchecked(len, cell);
-            }
+        if usize::from(len) < self.cells.len() {
+            self.truncate(len);
+        } else {
+            self.grow(len, cell);
         }
     }
 
@@ -159,7 +159,7 @@ impl Row {
             .rev()
             .take_while(|c| **c == crate::cell::Cell::DEFAULT)
             .count();
-        self.cells.truncate(self.cells.len() - excess);
+        self.cells.truncate(self.cells.len().saturating_sub(excess));
         self.cells.shrink_to_fit();
     }
 
@@ -172,55 +172,44 @@ impl Row {
     }
 
     pub fn clear_wide(&mut self, col: u16) {
-        let col_idx = usize::from(col);
-        let cell = &self.cells[col_idx];
+        let Some(cell) = self.get(col) else {
+            return;
+        };
+        // If a pair was split at an edge, clear the orphan itself.
         let other = if cell.is_wide() {
-            let next = col_idx + 1;
-            if next >= self.cells.len() {
-                // Wide char at the last column with no continuation
-                // (e.g. a shrinking resize that split the pair).
-                // Clear the cell in place instead of indexing past
-                // the end.
-                let attrs = *self.cells[col_idx].attrs();
-                self.cells[col_idx].clear(attrs);
-                return;
-            }
-            &mut self.cells[next]
+            col.saturating_add(1).min(self.cols().saturating_sub(1))
         } else if cell.is_wide_continuation() {
-            &mut self.cells[usize::from(col - 1)]
+            col.saturating_sub(1)
         } else {
             return;
         };
-        other.clear(*other.attrs());
+        if let Some(cell) = self.get_mut(other) {
+            cell.clear(*cell.attrs());
+        }
+    }
+
+    // A wide glyph belongs to a selection only if both columns fit. Treat
+    // either clipped half as a blank so subsequent text keeps its position.
+    fn selected_cell(&self, col: u16, span: &Range<u16>) -> &crate::Cell {
+        self.get(col)
+            .filter(|cell| {
+                !(col == span.start && cell.is_wide_continuation()
+                    || col.saturating_add(1) == span.end && cell.is_wide())
+            })
+            .unwrap_or(&crate::Cell::DEFAULT)
     }
 
     pub fn write_contents(&self, contents: &mut String, start: u16, width: u16, wrapping: bool) {
-        let mut prev_was_wide = false;
-
+        let span = columns(start, width, self.cols());
         let mut prev_col = start;
-        for (col, cell) in self
-            .cells()
-            .iter()
-            .enumerate()
-            .skip(usize::from(start))
-            .take(usize::from(width))
-        {
-            if prev_was_wide {
-                prev_was_wide = false;
-                continue;
-            }
-            prev_was_wide = cell.is_wide();
-
-            // we limit the number of cols to a u16 (see Size)
-            let col: u16 = col.try_into().unwrap();
+        for col in span.clone() {
+            let cell = self.selected_cell(col, &span);
             if cell.has_contents() {
-                for _ in 0..(col - prev_col) {
+                for _ in prev_col..col {
                     contents.push(' ');
                 }
-                prev_col += col - prev_col;
-
                 contents.push_str(cell.contents());
-                prev_col += if cell.is_wide() { 2 } else { 1 };
+                prev_col = col.saturating_add(if cell.is_wide() { 2 } else { 1 });
             }
         }
         if prev_col == start && wrapping {
@@ -238,140 +227,47 @@ impl Row {
         prev_pos: Option<crate::grid::Pos>,
         prev_attrs: Option<crate::attrs::Attrs>,
     ) -> (crate::grid::Pos, crate::attrs::Attrs) {
-        let mut prev_was_wide = false;
-
-        let mut prev_pos = prev_pos.unwrap_or_else(|| {
+        let prev_pos = prev_pos.unwrap_or_else(|| {
             if wrapping {
                 crate::grid::Pos {
-                    row: row - 1,
+                    row: row.saturating_sub(1),
                     col: self.cols(),
                 }
             } else {
                 crate::grid::Pos { row, col: start }
             }
         });
-        let mut prev_attrs = prev_attrs.unwrap_or_default();
-
-        let first_cell = &self.cells[usize::from(start)];
-        if wrapping && first_cell == &crate::cell::Cell::DEFAULT {
-            let default_attrs = crate::cell::Cell::DEFAULT.attrs();
-            if prev_attrs != *default_attrs {
-                default_attrs.write_escape_code_diff(contents, &prev_attrs);
-                prev_attrs = *default_attrs;
-            }
-            contents.push(' ');
-            crate::term::Backspace.write_buf(contents);
-            crate::term::EraseChar::new(1).write_buf(contents);
-            prev_pos = crate::grid::Pos { row, col: 0 };
-        }
-
-        let mut erase: Option<(u16, &crate::attrs::Attrs)> = None;
-        for (col, cell) in self
-            .cells()
-            .iter()
-            .enumerate()
-            .skip(usize::from(start))
-            .take(usize::from(width))
-        {
-            if prev_was_wide {
-                prev_was_wide = false;
-                continue;
-            }
-            prev_was_wide = cell.is_wide();
-
-            // we limit the number of cols to a u16 (see Size)
-            let col: u16 = col.try_into().unwrap();
-            let pos = crate::grid::Pos { row, col };
-
-            if let Some((prev_col, attrs)) = erase {
-                if cell.has_contents() || cell.attrs() != attrs {
-                    let new_pos = crate::grid::Pos { row, col: prev_col };
-                    if wrapping && prev_pos.row + 1 == new_pos.row && prev_pos.col >= self.cols() {
-                        if new_pos.col > 0 {
-                            contents.push_str(&" ".repeat(usize::from(new_pos.col)));
-                        } else {
-                            contents.push(' ');
-                            crate::term::Backspace.write_buf(contents);
-                        }
-                    } else {
-                        crate::term::MoveFromTo::new(prev_pos, new_pos).write_buf(contents);
-                    }
-                    prev_pos = new_pos;
-                    if &prev_attrs != attrs {
-                        attrs.write_escape_code_diff(contents, &prev_attrs);
-                        prev_attrs = *attrs;
-                    }
-                    crate::term::EraseChar::new(pos.col - prev_col).write_buf(contents);
-                    erase = None;
-                }
-            }
-
-            if *cell != crate::cell::Cell::DEFAULT {
-                let attrs = cell.attrs();
-                if cell.has_contents() {
-                    if pos != prev_pos {
-                        if !wrapping
-                            || prev_pos.row + 1 != pos.row
-                            || prev_pos.col < self.cols() - u16::from(cell.is_wide())
-                            || pos.col != 0
-                        {
-                            crate::term::MoveFromTo::new(prev_pos, pos).write_buf(contents);
-                        }
-                        prev_pos = pos;
-                    }
-
-                    if &prev_attrs != attrs {
-                        attrs.write_escape_code_diff(contents, &prev_attrs);
-                        prev_attrs = *attrs;
-                    }
-
-                    prev_pos.col += if cell.is_wide() { 2 } else { 1 };
-                    let cell_contents = cell.contents();
-                    contents.push_str(cell_contents);
-                } else if erase.is_none() {
-                    erase = Some((pos.col, attrs));
-                }
-            }
-        }
-        if let Some((prev_col, attrs)) = erase {
-            let new_pos = crate::grid::Pos { row, col: prev_col };
-            if wrapping && prev_pos.row + 1 == new_pos.row && prev_pos.col >= self.cols() {
-                if new_pos.col > 0 {
-                    contents.push_str(&" ".repeat(usize::from(new_pos.col)));
-                } else {
-                    contents.push(' ');
-                    crate::term::Backspace.write_buf(contents);
-                }
-            } else {
-                crate::term::MoveFromTo::new(prev_pos, new_pos).write_buf(contents);
-            }
-            prev_pos = new_pos;
-            if &prev_attrs != attrs {
-                attrs.write_escape_code_diff(contents, &prev_attrs);
-                prev_attrs = *attrs;
-            }
-            crate::term::ClearRowForward.write_buf(contents);
-        }
-
-        (prev_pos, prev_attrs)
+        self.write_cells(
+            contents,
+            None,
+            columns(start, width, self.cols()),
+            row,
+            wrapping,
+            false,
+            prev_pos,
+            prev_attrs.unwrap_or_default(),
+        )
     }
 
     pub fn write_contents_formatted_basic(
         &self,
         writer: &mut impl alloc::fmt::Write,
         current_attrs: &mut crate::attrs::Attrs,
+        width: u16,
     ) -> alloc::fmt::Result {
         let mut prev_was_wide = false;
-        let mut num_empty = 0;
+        let mut num_empty = 0_u16;
 
-        for cell in self.cells() {
+        let span = columns(0, width, self.cols());
+        for col in span.clone() {
             if core::mem::take(&mut prev_was_wide) {
                 continue;
             }
+            let cell = self.selected_cell(col, &span);
             prev_was_wide = cell.is_wide();
 
             if *cell == crate::cell::Cell::DEFAULT {
-                num_empty += 1;
+                num_empty = num_empty.saturating_add(1);
                 continue;
             }
 
@@ -391,9 +287,6 @@ impl Row {
         Ok(())
     }
 
-    // while it's true that most of the logic in this is identical to
-    // write_contents_formatted, i can't figure out how to break out the
-    // common parts without making things noticeably slower.
     pub fn write_contents_diff(
         &self,
         contents: &mut String,
@@ -403,25 +296,58 @@ impl Row {
         row: u16,
         wrapping: bool,
         prev_wrapping: bool,
+        prev_pos: crate::grid::Pos,
+        prev_attrs: crate::attrs::Attrs,
+    ) -> (crate::grid::Pos, crate::attrs::Attrs) {
+        self.write_cells(
+            contents,
+            Some(prev),
+            columns(start, width, self.cols().min(prev.cols())),
+            row,
+            wrapping,
+            prev_wrapping,
+            prev_pos,
+            prev_attrs,
+        )
+    }
+
+    // Repaints start from a blank row. Diffs compare the same selected
+    // columns of both rows, even if a history row predates a resize.
+    fn write_cells(
+        &self,
+        contents: &mut String,
+        prev: Option<&Self>,
+        span: Range<u16>,
+        row: u16,
+        wrapping: bool,
+        prev_wrapping: bool,
         mut prev_pos: crate::grid::Pos,
         mut prev_attrs: crate::attrs::Attrs,
     ) -> (crate::grid::Pos, crate::attrs::Attrs) {
-        let mut prev_was_wide = false;
+        if span.is_empty() {
+            return (prev_pos, prev_attrs);
+        }
+        let prev_cell = |col| prev.map_or(&crate::Cell::DEFAULT, |r| r.selected_cell(col, &span));
 
-        let first_cell = &self.cells[usize::from(start)];
-        let prev_first_cell = &prev.cells[usize::from(start)];
+        // A retained row may be wider than the viewport. Its soft-wrap
+        // flag describes the original layout. Clipping away a wide glyph
+        // at the margin can leave the actual cursor short of a wrap.
+        // Only trust a pending wrap at the actual margin. Even a wide
+        // glyph may begin with a narrow base followed by VS16. Never
+        // pad across an unchanged prefix to reach a later erase.
+        let first_cell = self.selected_cell(span.start, &span);
         if wrapping
             && !prev_wrapping
-            && first_cell == prev_first_cell
-            && prev_pos.row + 1 == row
-            && prev_pos.col >= self.cols() - u16::from(prev_first_cell.is_wide())
+            && first_cell == prev_cell(span.start)
+            && prev_pos.row.checked_add(1) == Some(row)
+            && prev_pos.col >= span.end
         {
             let first_cell_attrs = first_cell.attrs();
             if &prev_attrs != first_cell_attrs {
                 first_cell_attrs.write_escape_code_diff(contents, &prev_attrs);
                 prev_attrs = *first_cell_attrs;
             }
-            let mut cell_contents = prev_first_cell.contents();
+            let mut cell_contents = first_cell.contents();
             let need_erase = if cell_contents.is_empty() {
                 cell_contents = " ";
                 true
@@ -430,7 +356,7 @@ impl Row {
             };
             contents.push_str(cell_contents);
             crate::term::Backspace.write_buf(contents);
-            if prev_first_cell.is_wide() {
+            if first_cell.is_wide() {
                 crate::term::Backspace.write_buf(contents);
             }
             if need_erase {
@@ -440,34 +366,26 @@ impl Row {
         }
 
         let mut erase: Option<(u16, &crate::attrs::Attrs)> = None;
-        for (col, (cell, prev_cell)) in self
-            .cells()
-            .iter()
-            .zip(prev.cells())
-            .enumerate()
-            .skip(usize::from(start))
-            .take(usize::from(width))
-        {
-            if prev_was_wide {
-                prev_was_wide = false;
+        let mut prev_was_wide = false;
+        for col in span.clone() {
+            if core::mem::take(&mut prev_was_wide) {
                 continue;
             }
+            let cell = self.selected_cell(col, &span);
             prev_was_wide = cell.is_wide();
 
-            // we limit the number of cols to a u16 (see Size)
-            let col: u16 = col.try_into().unwrap();
             let pos = crate::grid::Pos { row, col };
 
             if let Some((prev_col, attrs)) = erase {
                 if cell.has_contents() || cell.attrs() != attrs {
                     let new_pos = crate::grid::Pos { row, col: prev_col };
-                    if wrapping && prev_pos.row + 1 == new_pos.row && prev_pos.col >= self.cols() {
-                        if new_pos.col > 0 {
-                            contents.push_str(&" ".repeat(usize::from(new_pos.col)));
-                        } else {
-                            contents.push(' ');
-                            crate::term::Backspace.write_buf(contents);
-                        }
+                    if wrapping
+                        && new_pos.col == 0
+                        && prev_pos.row.checked_add(1) == Some(new_pos.row)
+                        && prev_pos.col >= span.end
+                    {
+                        contents.push(' ');
+                        crate::term::Backspace.write_buf(contents);
                     } else {
                         crate::term::MoveFromTo::new(prev_pos, new_pos).write_buf(contents);
                     }
@@ -476,18 +394,19 @@ impl Row {
                         attrs.write_escape_code_diff(contents, &prev_attrs);
                         prev_attrs = *attrs;
                     }
-                    crate::term::EraseChar::new(pos.col - prev_col).write_buf(contents);
+                    crate::term::EraseChar::new(pos.col.saturating_sub(prev_col))
+                        .write_buf(contents);
                     erase = None;
                 }
             }
 
-            if cell != prev_cell {
+            if cell != prev_cell(col) {
                 let attrs = cell.attrs();
                 if cell.has_contents() {
                     if pos != prev_pos {
                         if !wrapping
-                            || prev_pos.row + 1 != pos.row
-                            || prev_pos.col < self.cols() - u16::from(cell.is_wide())
+                            || prev_pos.row.checked_add(1) != Some(pos.row)
+                            || prev_pos.col < span.end
                             || pos.col != 0
                         {
                             crate::term::MoveFromTo::new(prev_pos, pos).write_buf(contents);
@@ -500,22 +419,24 @@ impl Row {
                         prev_attrs = *attrs;
                     }
 
-                    prev_pos.col += if cell.is_wide() { 2 } else { 1 };
+                    prev_pos.col = col.saturating_add(if cell.is_wide() { 2 } else { 1 });
                     contents.push_str(cell.contents());
                 } else if erase.is_none() {
                     erase = Some((pos.col, attrs));
                 }
             }
         }
+        let full_row =
+            span.start == 0 && span.end == self.cols() && prev.is_none_or(|r| span.end == r.cols());
         if let Some((prev_col, attrs)) = erase {
             let new_pos = crate::grid::Pos { row, col: prev_col };
-            if wrapping && prev_pos.row + 1 == new_pos.row && prev_pos.col >= self.cols() {
-                if new_pos.col > 0 {
-                    contents.push_str(&" ".repeat(usize::from(new_pos.col)));
-                } else {
-                    contents.push(' ');
-                    crate::term::Backspace.write_buf(contents);
-                }
+            if wrapping
+                && new_pos.col == 0
+                && prev_pos.row.checked_add(1) == Some(new_pos.row)
+                && prev_pos.col >= span.end
+            {
+                contents.push(' ');
+                crate::term::Backspace.write_buf(contents);
             } else {
                 crate::term::MoveFromTo::new(prev_pos, new_pos).write_buf(contents);
             }
@@ -524,32 +445,29 @@ impl Row {
                 attrs.write_escape_code_diff(contents, &prev_attrs);
                 prev_attrs = *attrs;
             }
-            crate::term::ClearRowForward.write_buf(contents);
+            // Erase-to-end would also erase columns outside a clipped view.
+            if full_row {
+                crate::term::ClearRowForward.write_buf(contents);
+            } else {
+                crate::term::EraseChar::new(span.end.saturating_sub(prev_col)).write_buf(contents);
+            }
         }
 
-        // if this row is going from wrapped to not wrapped, we need to erase
-        // and redraw the last character to break wrapping. if this row is
-        // wrapped, we need to redraw the last character without erasing it to
-        // position the cursor after the end of the line correctly so that
-        // drawing the next line can just start writing and be wrapped.
-        if (!self.wrapped && prev.wrapped) || (!prev.wrapped && self.wrapped) {
-            let end_pos = if self.cells[usize::from(self.cols() - 1)].is_wide_continuation() {
-                crate::grid::Pos {
-                    row,
-                    col: self.cols() - 2,
-                }
-            } else {
-                crate::grid::Pos {
-                    row,
-                    col: self.cols() - 1,
-                }
+        // A wrap transition requires redrawing the last glyph to set or
+        // clear pending wrap. Only whole-row diffs may reach that glyph.
+        if full_row && prev.is_some_and(|r| self.wrapped != r.wrapped) {
+            let last = span.end.saturating_sub(1);
+            let continuation = self.selected_cell(last, &span).is_wide_continuation();
+            let end_pos = crate::grid::Pos {
+                row,
+                col: last.saturating_sub(u16::from(continuation)),
             };
             crate::term::MoveFromTo::new(prev_pos, end_pos).write_buf(contents);
             prev_pos = end_pos;
             if !self.wrapped {
                 crate::term::EraseChar::new(1).write_buf(contents);
             }
-            let end_cell = &self.cells[usize::from(end_pos.col)];
+            let end_cell = self.selected_cell(end_pos.col, &span);
             if end_cell.has_contents() {
                 let attrs = end_cell.attrs();
                 if &prev_attrs != attrs {
@@ -557,7 +475,9 @@ impl Row {
                     prev_attrs = *attrs;
                 }
                 contents.push_str(end_cell.contents());
-                prev_pos.col += if end_cell.is_wide() { 2 } else { 1 };
+                prev_pos.col = prev_pos
+                    .col
+                    .saturating_add(if end_cell.is_wide() { 2 } else { 1 });
             }
         }
 
@@ -565,9 +485,163 @@ impl Row {
     }
 }
 
+impl Row {
+    /// Install one complete glyph, repairing any pairs that cross its edges.
+    /// Refuse a partial write before touching the row. In particular a glyph
+    /// that grew at the margin must be moved or discarded by the caller.
+    pub fn place(&mut self, col: u16, glyph: crate::Cell, attrs: crate::attrs::Attrs) -> bool {
+        let Some((left, tail)) = self.cells.split_at_mut_checked(usize::from(col)) else {
+            return false;
+        };
+        let Some((base, right)) = tail.split_first_mut() else {
+            return false;
+        };
+        if glyph.is_wide_continuation() || (glyph.is_wide() && right.is_empty()) {
+            return false;
+        }
+
+        // Overwriting a continuation invalidates its base to the left.
+        if let Some(prev) = left.last_mut().filter(|c| c.is_wide()) {
+            prev.clear(*prev.attrs());
+        }
+        if let Some((next, rest)) = right.split_first_mut() {
+            if glyph.is_wide() {
+                // A second base inside the new pair loses its continuation.
+                if next.is_wide() {
+                    if let Some(end) = rest.first_mut() {
+                        end.clear(attrs);
+                    }
+                    if rest.len() == 1 {
+                        self.wrapped = false;
+                    }
+                }
+                next.clear(crate::attrs::Attrs::default());
+                next.set_wide_continuation(true);
+            } else if base.is_wide() {
+                // A narrow replacement leaves a painted space behind.
+                *next = crate::Cell::glyph(' ', attrs, false);
+            }
+        }
+        *base = glyph;
+        true
+    }
+
+    #[cfg(any(test, kani))]
+    pub fn assert_wide_pairs(&self) {
+        let mut after_wide = false;
+        for cell in self.cells() {
+            assert_eq!(cell.is_wide_continuation(), after_wide);
+            assert!(!after_wide || !cell.has_contents());
+            assert!(!cell.is_wide() || cell.has_contents());
+            after_wide = cell.is_wide();
+        }
+        assert!(!after_wide);
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn clipped_columns_match_intersection() {
+        let start: u16 = kani::any();
+        let width: u16 = kani::any();
+        let cols: u16 = kani::any();
+        let col: u16 = kani::any();
+        let span = columns(start, width, cols);
+
+        // Compare membership for an arbitrary column using arithmetic wide
+        // enough for the largest possible sum of two u16 operands.
+        let end = u32::from(start) + u32::from(width);
+        assert!(span.start <= span.end && span.end <= cols);
+        assert_eq!(
+            span.contains(&col),
+            col < cols && start <= col && u32::from(col) < end
+        );
+        kani::cover!(start > cols && span.is_empty(), "start beyond right edge");
+        kani::cover!(
+            end > u32::from(u16::MAX) && span.contains(&col),
+            "overflowing request with a visible column"
+        );
+    }
+
+    // Up to four cells admit adjacent pairs, a pair at either edge, and a
+    // pair between two single cells. Edit offsets stay full u16.
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn erase_then_truncate_preserves_wide_pairs() {
+        let cols: u16 = kani::any();
+        kani::assume((1..=4).contains(&cols));
+        // A fixed allocation keeps the solver's memory model small while
+        // truncation still exercises every row length from one to four.
+        let mut row = Row::new(4);
+        row.truncate(cols);
+        let attrs = crate::attrs::Attrs::default();
+        let wide = crate::Cell::glyph('中', attrs, true);
+        let mut continuation = false;
+        for (col, cell) in row.cells.iter_mut().enumerate() {
+            if continuation {
+                cell.set_wide_continuation(true);
+                continuation = false;
+            } else if col + 1 < usize::from(cols) && kani::any() {
+                *cell = wide.clone();
+                continuation = true;
+            }
+        }
+
+        let start: u16 = kani::any();
+        let end: u16 = kani::any();
+        let splits_pair = row
+            .get(start)
+            .is_some_and(crate::Cell::is_wide_continuation);
+        row.erase(start, attrs);
+        assert_eq!(row.cells.len(), usize::from(cols));
+        let cuts_pair = row.get(end).is_some_and(crate::Cell::is_wide_continuation);
+        row.truncate(end);
+        assert_eq!(row.cells.len(), usize::from(end.min(cols)));
+        row.assert_wide_pairs();
+        kani::cover!(splits_pair && end == cols, "erase a continuation");
+        kani::cover!(cuts_pair && start == u16::MAX, "truncate inside a pair");
+        kani::cover!(cuts_pair && splits_pair, "edit two adjacent pairs");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shifting_cells_preserves_wide_pairs() {
+        let attrs = crate::attrs::Attrs::default();
+        let wide = crate::Cell::glyph('中', attrs, true);
+        for cols in 1..=4 {
+            // Each set bit places a wide glyph starting at that column.
+            // The final column cannot start a pair.
+            for mask in 0..(1 << (cols - 1)) {
+                let mut row = Row::new(cols);
+                for col in 0..cols - 1 {
+                    if mask & (1 << col) != 0 {
+                        assert!(row.place(col, wide.clone(), attrs));
+                    }
+                }
+                row.assert_wide_pairs();
+                for start in (0..=cols).chain([u16::MAX]) {
+                    for count in (0..=cols).chain([u16::MAX]) {
+                        let mut inserted = row.clone();
+                        inserted.insert(start, count);
+                        assert_eq!(inserted.cols(), cols);
+                        inserted.assert_wide_pairs();
+
+                        let mut removed = row.clone();
+                        removed.remove(start..start.saturating_add(count));
+                        assert_eq!(removed.cols(), cols);
+                        removed.assert_wide_pairs();
+                    }
+                }
+            }
+        }
+    }
 
     // An orphaned wide cell (wide flag set, no continuation) in a
     // one-column row must not make Row::erase underflow when it derives the
@@ -580,7 +654,7 @@ mod tests {
         let mut row = Row::new(1);
         // A 2-wide char in the only column: a wide cell with no room for a
         // continuation cell.
-        row.get_mut(0).unwrap().set('中', attrs);
+        *row.get_mut(0).unwrap() = crate::Cell::glyph('中', attrs, true);
         assert!(row.get(0).unwrap().is_wide());
 
         row.erase(0, attrs);

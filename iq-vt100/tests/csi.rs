@@ -1,6 +1,74 @@
 mod helpers;
 
 #[test]
+fn interrupted_rep_matches_literal_characters_and_evictions() {
+    use std::ops::ControlFlow;
+
+    #[derive(Default)]
+    struct Evictions(Vec<(Vec<vt100::Cell>, bool)>);
+    impl vt100::Callbacks for Evictions {
+        fn on_scroll(&mut self, row: vt100::capture::RowContents<'_>, _: bool) {
+            self.0.push((row.cells().to_vec(), row.wrapped()));
+        }
+    }
+
+    for (cols, glyph) in [(1, "x"), (2, "界"), (5, "界")] {
+        let new = || helpers::new_with_callbacks(2, cols, 3, Evictions::default());
+        let mut expected = new();
+        expected.process(format!("{}Z", glyph.repeat(66)).as_bytes());
+        let mut actual = new();
+        let bytes = format!("{glyph}\x1b[65bZ");
+        let mut unread = bytes.as_bytes();
+        let mut observed = Vec::new();
+        let mut batches = 0;
+        while let ControlFlow::Break(consumed) = actual.process_until(unread, |input| {
+            if let Some(byte) = input {
+                observed.push(byte);
+            } else {
+                batches += 1;
+            }
+            true
+        }) {
+            unread = &unread[consumed..];
+            assert!(batches <= 3 && observed.len() <= bytes.len());
+        }
+        assert!(unread.is_empty());
+        assert_eq!(observed, bytes.as_bytes());
+        assert_eq!(batches, 3);
+        assert_eq!(actual.callbacks().0, expected.callbacks().0);
+        let history = |screen: &vt100::Screen| {
+            screen
+                .history()
+                .iter()
+                .map(|row| (row.cells().to_vec(), row.wrapped()))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(history(actual.screen()), history(expected.screen()));
+        assert_eq!(
+            actual.screen().state_formatted(),
+            expected.screen().state_formatted()
+        );
+    }
+}
+
+#[test]
+fn resize_between_batches_applies_before_the_remaining_repetitions() {
+    use std::ops::ControlFlow;
+
+    let mut parser = helpers::new(1, 40, 0);
+    let input = b"x\x1b[35b";
+    assert_eq!(
+        parser.process_until(input, |byte| byte.is_none()),
+        ControlFlow::Break(input.len())
+    );
+    assert_eq!(parser.screen().cursor_position(), (0, 33));
+    helpers::set_parser_size(&mut parser, 1, 35);
+    parser.process(&[]);
+    assert_eq!(parser.screen().contents(), "x");
+    assert_eq!(parser.screen().cursor_position(), (0, 1));
+}
+
+#[test]
 fn absolute_movement() {
     helpers::fixture("absolute_movement");
 }

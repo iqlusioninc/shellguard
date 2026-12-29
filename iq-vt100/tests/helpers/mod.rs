@@ -205,6 +205,17 @@ pub fn contents_formatted_reproduces_sized_screen(screen: &vt100::Screen) -> boo
 /// Checks the invariants that should hold for any screen, whatever has been
 /// done to it.
 pub fn screen_is_consistent(screen: &vt100::Screen) -> bool {
+    fn paired<'a>(cells: impl Iterator<Item = &'a vt100::Cell>) -> bool {
+        let mut continuation = false;
+        for cell in cells {
+            is!(cell.is_wide_continuation(), continuation);
+            ok!(!continuation || !cell.has_contents());
+            ok!(!cell.is_wide() || cell.has_contents());
+            continuation = cell.is_wide();
+        }
+        !continuation
+    }
+
     let (rows, cols) = size(screen);
     let (cursor_row, cursor_col) = screen.cursor_position();
     ok!(cursor_row < rows);
@@ -218,6 +229,12 @@ pub fn screen_is_consistent(screen: &vt100::Screen) -> bool {
     let scrolled_back = u16::try_from(screen.scrollback()).unwrap_or(u16::MAX);
     for row in scrolled_back.min(rows)..rows {
         ok!(screen.cell(row, cols).is_none());
+        ok!(paired((0..cols).filter_map(|col| screen.cell(row, col))));
+    }
+    // Check each retained row at its original width. A viewport cut can
+    // hide a continuation that still belongs to the stored row.
+    for row in screen.history().iter() {
+        ok!(paired(row.cells().iter()));
     }
     ok!(screen.cell(rows, 0).is_none());
     true

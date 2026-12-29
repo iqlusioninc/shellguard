@@ -812,7 +812,7 @@ dependencies = [
 
 [[package]]
 name = "iq-vt100"
-version = "0.18.2"
+version = "0.1.0"
 dependencies = [
  "embedded-io",
  "itoa",

@@ -69,7 +69,26 @@ The following sequence uses `0.1.0-pre`.
 `iq-vt100` has its own version and retains the library name `vt100`. Before
 its first release here, configure the publisher above, allow `iq-vt100/v*`
 in the environment's deployment rules, and retire the previous publisher.
-Version 0.18.2 was already published at the time of import.
+The first parser release from this workspace uses the tag
+`iq-vt100/v0.1.0`. It starts an independent version series after the
+0.18.x releases from the old repository. Consumers on 0.18.x must update
+their manifests explicitly.
+
+For this one-time transition, publish 0.1.0 first. Wait until
+`cargo info --registry crates-io iq-vt100@0.1.0` succeeds and verify
+that a fresh project can resolve and build it. Then yank the three
+0.18.x releases, which sort above 0.1.0.
+
+```sh
+cargo yank --registry crates-io iq-vt100@0.18.0
+cargo yank --registry crates-io iq-vt100@0.18.1
+cargo yank --registry crates-io iq-vt100@0.18.2
+```
+
+Check that `cargo add iq-vt100 --rename vt100` in a fresh project now
+selects 0.1.0. [Yanking](https://doc.rust-lang.org/cargo/commands/cargo-yank.html)
+leaves existing lockfiles usable. Fresh resolutions requiring 0.18.x
+will fail until the dependency requirement changes.
 
 For a parser change that ships with the daemon, update the crate version,
 the [changelog](iq-vt100/CHANGELOG.md), the workspace dependency minimum,

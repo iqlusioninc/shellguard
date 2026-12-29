@@ -1,7 +1,22 @@
+use core::ops::ControlFlow;
+
+// A REP can scroll on every character. Bound the work between checks
+// independently of the input count, including on one-column terminals.
+const REPEAT_BATCH: u16 = 32;
+
+fn take_repeat(pending: &mut Option<(char, u16)>) -> Option<(char, u16)> {
+    let (c, remaining) = pending.take()?;
+    let count = remaining.min(REPEAT_BATCH);
+    if remaining > count {
+        *pending = Some((c, remaining - count));
+    }
+    Some((c, count))
+}
+
 /// A parser for terminal output which produces an in-memory representation of
 /// the terminal contents.
 pub struct Parser<CB: crate::Callbacks = ()> {
-    parser: vte::Parser,
+    decoder: crate::decoder::Decoder,
     screen: crate::screen::WrappedScreen<CB>,
 }
 
@@ -10,20 +25,15 @@ impl Parser {
     /// [`Parser::default`].
     ///
     /// The value of this constant is 24.
-    // `unwrap` is not `const` in this crate's MSRV.
-    pub const DEFAULT_ROWS: core::num::NonZeroU16 = match core::num::NonZeroU16::new(24) {
-        Some(n) => n,
-        None => unreachable!(),
-    };
+    pub const DEFAULT_ROWS: core::num::NonZeroU16 =
+        core::num::NonZeroU16::new(24).expect("nonzero default height");
 
     /// The default number of columns used when creating a parser with
     /// [`Parser::default`].
     ///
     /// The value of this constant is 80.
-    pub const DEFAULT_COLS: core::num::NonZeroU16 = match core::num::NonZeroU16::new(80) {
-        Some(n) => n,
-        None => unreachable!(),
-    };
+    pub const DEFAULT_COLS: core::num::NonZeroU16 =
+        core::num::NonZeroU16::new(80).expect("nonzero default width");
 
     /// Creates a new terminal parser of the given size and with the given
     /// amount of scrollback.
@@ -50,15 +60,60 @@ impl<CB: crate::Callbacks> Parser<CB> {
         let screen =
             crate::screen::Screen::new(crate::grid::Size { rows, cols }, scrollback_capacity);
         Self {
-            parser: vte::Parser::new(),
-            screen: crate::screen::WrappedScreen { screen, callbacks },
+            decoder: crate::decoder::Decoder::default(),
+            screen: crate::screen::WrappedScreen {
+                screen,
+                callbacks,
+                pending_repeat: None,
+            },
         }
     }
 
     /// Processes the contents of the given byte string, and updates the
-    /// in-memory terminal state.
+    /// in-memory terminal state. This also finishes any work left by
+    /// [`process_until`](Self::process_until), even when `bytes` is empty.
     pub fn process(&mut self, bytes: &[u8]) {
-        self.parser.advance(&mut self.screen, bytes);
+        let _ = self.process_until(bytes, |_| false);
+    }
+
+    /// Process terminal output until exhausted or the caller asks to yield.
+    ///
+    /// `should_yield` receives `Some(byte)` once per consumed input byte.
+    /// REP (`CSI b`) can request 65,535 copies of a character. Each batch
+    /// of at most 32 copies calls `should_yield(None)` without consuming
+    /// input. Other commands and callbacks still run to completion.
+    ///
+    /// A `true` return yields [`ControlFlow::Break`] with the number of
+    /// bytes consumed in this call. Resume with the unread suffix, even
+    /// if empty. The parser retains pending copies and processes them
+    /// before consuming another byte. A resize between calls takes effect
+    /// immediately, so the remaining copies use the new dimensions.
+    /// [`ControlFlow::Continue`] means all supplied bytes and repetitions
+    /// are done. A split escape sequence or UTF-8 scalar can still await
+    /// more input.
+    #[must_use = "resume with the unread suffix, even when empty"]
+    pub fn process_until(
+        &mut self,
+        bytes: &[u8],
+        mut should_yield: impl FnMut(Option<u8>) -> bool,
+    ) -> ControlFlow<usize> {
+        let mut unread = bytes.iter();
+        loop {
+            let input = if let Some((c, count)) = take_repeat(&mut self.screen.pending_repeat) {
+                for _ in 0..count {
+                    self.screen.text(c);
+                }
+                None
+            } else if let Some(&byte) = unread.next() {
+                self.decoder.advance(&mut self.screen, byte);
+                Some(byte)
+            } else {
+                return ControlFlow::Continue(());
+            };
+            if should_yield(input) {
+                return ControlFlow::Break(bytes.len().saturating_sub(unread.len()));
+            }
+        }
     }
 
     /// Resizes the terminal.
@@ -178,5 +233,25 @@ impl embedded_io::Write for Parser {
 impl embedded_io::WriteReady for Parser {
     fn write_ready(&mut self) -> core::result::Result<bool, Self::Error> {
         Ok(true)
+    }
+}
+
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn repeat_batches_preserve_character_and_count() {
+        let c: char = kani::any();
+        let count: u16 = kani::any();
+        kani::assume(count != 0);
+        let mut pending = Some((c, count));
+        let (glyph, batch) = take_repeat(&mut pending).unwrap_or((c, 0));
+        assert!(glyph == c && batch > 0 && batch <= REPEAT_BATCH);
+        let remaining = pending.map_or(0, |(_, n)| n);
+        assert!(u32::from(count) == u32::from(batch) + u32::from(remaining));
+        assert!(pending == (remaining != 0).then_some((c, remaining)));
+        kani::cover!(count == u16::MAX && remaining > 0);
+        kani::cover!(count == 1 && pending.is_none());
     }
 }

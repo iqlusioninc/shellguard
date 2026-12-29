@@ -45,6 +45,10 @@ jobs:
             ')
           echo "package=$package" >> "$GITHUB_OUTPUT"
 
+      - name: Check terminal panic symbols on the tagged source
+        if: steps.tag.outputs.package == 'iq-vt100'
+        run: bash iq-vt100/ci/check-symbols.sh
+
       - name: Test and verify the tagged package
         env:
           PACKAGE: ${{ steps.tag.outputs.package }}

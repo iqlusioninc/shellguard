@@ -753,3 +753,21 @@ fn rows_of_a_capture_match_a_tall_screen_for_every_screen_width() {
         assert_eq!(rows, tall_rows(30, cols, data), "{cols} cols");
     }
 }
+
+#[test]
+fn captured_rows_account_for_presentation_selectors() {
+    for glyph in ["❤\u{fe0f}", "❤\u{fe0f}\u{301}"] {
+        let mut p = helpers::new(2, 2, 0);
+        p.process(format!("{glyph}X").as_bytes());
+        let capture = p.screen().contents_formatted_basic();
+        assert_eq!(
+            basic_formatted_rows(&capture, 2).collect::<Vec<_>>(),
+            [glyph, "X"]
+        );
+    }
+    // An earlier accent blocks promotion.
+    assert_eq!(
+        basic_formatted_rows("❤\u{301}\u{fe0f}X", 2).collect::<Vec<_>>(),
+        ["❤\u{301}\u{fe0f}X"]
+    );
+}

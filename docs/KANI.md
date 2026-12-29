@@ -47,6 +47,60 @@ each. Update that list alongside new or renamed proofs.
 | [Terminal lifetime](#terminal-lifetimes) | A live driver's local stamp must match both the PTY and acquisition. Retiring an instance or changing drivers cannot make an old stamp current again. |
 | [Workflow success](../shellguard-client/tests/shikaku/README.md) | Activity and workflow completion agree with Shikaku on success for an owner command report. Success requires exit zero, uninterrupted collection, consistent stream positions and two final lengths. Unread output is allowed. |
 
+## Terminal emulator
+
+The listener feeds untrusted PTY output to `iq-vt100`. Run just its
+proofs from the workspace root with
+
+```sh
+cargo kani --lib --no-default-features -p iq-vt100
+```
+
+The emulator harnesses use the production transitions directly, without
+stubbing. Kani checks for panics within each harness as well as the
+explicit postconditions. The script above also checks cover reachability.
+
+| Source | Inputs and checks |
+| --- | --- |
+| [Decoder](../iq-vt100/src/decoder.rs) | One byte from any control state and bounded occupancy preserves the buffer bounds. An OSC action requires BEL or completion of ST. Bytes with the high bit set leave DCS data pending, including `0x9c`. Cancellation resets the decoder. An arbitrary prefix of up to three bytes and one more byte fit the UTF-8 staging window. |
+| [Field slicing](../iq-vt100/src/decoder.rs) | At the real OSC and CSI capacities, check a single arbitrary field with arbitrary stored ends. An out-of-range index, reversed bounds, or an end beyond the payload returns no field. A valid field has the exact expected length. |
+| [Width](../iq-vt100/src/width.rs) | Every Unicode scalar has a table entry. Printable widths fit in two columns. Separate tests compare every scalar and selected presentation sequences with the build dependency. |
+| [Cursor](../iq-vt100/src/grid/cursor.rs) | Check fit, advance, backspace, and vertical motion against widened arithmetic across the full coordinate range. A pending wrap has no cell index. Vertical motion starts inside the supplied margins. |
+| [Cells](../iq-vt100/src/cell.rs) and [rows](../iq-vt100/src/row.rs) | Check any packed cell length and any scalar, and compare column clipping against a widened intersection. Placement uses four cells. Erase followed by truncation uses one to four cells. Edit offsets span all `u16` values. Both edits must preserve wide pairs. |
+| [REP](../iq-vt100/src/parser.rs) | For any scalar and nonzero `u16` count, one batch consumes 1 to 32 copies. The remainder and the batch add up to the original request. |
+
+These are local proofs. In particular, a decoder step ends before command
+dispatch. The harnesses do not compose arbitrary streams with the complete
+screen, resizing, history eviction, callbacks, and repainting. Four-cell
+examples cover adjacent wide pairs but do not prove an induction step
+for arbitrary row lengths. Keep the listener's unwind boundary.
+
+### Release symbol check
+
+On Linux with GNU `nm`, run
+
+```sh
+bash iq-vt100/ci/check-symbols.sh
+```
+
+This builds the workspace release library and a [caller](../iq-vt100/ci/consumer.rs)
+with no features, each of `embedded-io` and `std` alone, and both together.
+The caller instantiates the generic parser with default and custom
+callbacks and exercises parsing, cooperative yields, resize, and repaint.
+It also consumes the iterators from `rows`, `rows_formatted`, and
+`rows_diff` with caller-supplied bounds. Each row goes to an opaque
+function pointer so the optimizer must retain the formatting work.
+The script requires exported entry points and rejects direct references to
+panic helpers, including bounds checks and failed assertions.
+
+The workspace uses one code generation unit for `iq-vt100` so the optimizer
+can see checked operations together with their callers. Overflow checks
+are enabled for the library and unwinding remains enabled. This gate
+checks the emitted archives on the CI toolchain. Other profiles, targets,
+or instantiations can produce different code. The archives still reference
+allocation and unwinding routines. The check does not cover the linked
+daemon, allocator failures, or application-defined callback behavior.
+
 ## Private TCP services
 
 Run the [six checks](../shellguard-protocol/src/network/proofs.rs) with

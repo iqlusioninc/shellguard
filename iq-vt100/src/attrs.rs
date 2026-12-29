@@ -107,8 +107,8 @@ impl Attrs {
     }
 
     pub fn write_escape_code_diff(&self, contents: &mut String, other: &Self) {
-        self.write_escape_code_diff_fmt(contents, other)
-            .expect("writing to a String cannot fail");
+        // String's fmt::Write implementation is infallible.
+        let _ = self.write_escape_code_diff_fmt(contents, other);
     }
 
     pub fn write_escape_code_diff_fmt(
@@ -136,10 +136,9 @@ impl Attrs {
             attrs
         } else {
             attrs.intensity(match self.intensity() {
-                0 => crate::term::Intensity::Normal,
                 TEXT_MODE_BOLD => crate::term::Intensity::Bold,
                 TEXT_MODE_DIM => crate::term::Intensity::Dim,
-                _ => unreachable!(),
+                _ => crate::term::Intensity::Normal,
             })
         };
         let attrs = if self.italic() == other.italic() {

@@ -1,7 +1,20 @@
 # Changelog
 
-## Unreleased
+## iq-vt100 0.1.0
 
+This is the first release from the ShellGuard workspace. It follows
+`iq-vt100` 0.18.2 and starts an independent version series. To migrate,
+change the dependency requirement from `0.18` to `0.1.0`.
+
+- Add `Parser::process_until` for cooperative scheduling. A REP command
+  yields between batches of at most 32 copies when requested.
+- Bound OSC storage, require complete OSC terminators, and reject malformed
+  CSI controls. Keep split UTF-8 input consistent across reads.
+- Decode terminal input in the crate. Use `vte` only in development and
+  generate Unicode width tables on the build host.
+- Omit cell contents from debug output, including bytes left after erasure.
+- Harden cursor arithmetic, wide-character placement, and selection bounds.
+  Keep scrolled repaints and clipped row diffs inside the requested view.
 - Move `iq-vt100` into the [ShellGuard workspace](https://github.com/iqlusioninc/shellguard/pull/65).
   The Cargo package remains `iq-vt100` and the Rust library remains `vt100`.
 
