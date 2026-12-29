@@ -53,7 +53,8 @@ impl Cancellation {
         Ok(())
     }
 
-    async fn cancelled(&self) {
+    /// Wait for local cancellation. Dropping this wait never resets the flag.
+    pub async fn cancelled(&self) {
         let wake = self.0.changed.notified();
         if !self.is_cancelled() {
             wake.await;

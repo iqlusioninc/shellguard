@@ -23,9 +23,18 @@ cli = [
 ]
 tokio = ["dep:tokio", "dep:shellguard-network", "dep:jiff", "dep:zeroize", "dep:getrandom"]
 network = ["cli", "dep:shellguard-network", "shellguard-network/services"]
+tailscale = [
+    "tokio", "shellguard-protocol/std", "dep:nix", "dep:tailscale", "dep:tracing",
+    "dep:ts_netstack_smoltcp", "tokio/io-util",
+]
 ml-kem = ["shellguard-protocol/ml-kem"]
 
 [dependencies]
+tailscale = { package = "iq-tailscale", version = "0.1.0", optional = true }
+# The in-memory adapter tests need the SDK's socket pair. Keep this
+# optional so default tests also build on the workspace MSRV.
+ts_netstack_smoltcp = { version = "=0.8.1", features = ["tokio"], optional = true }
+tracing = { version = "0.1", default-features = false, features = ["std"], optional = true }
 getrandom = { version = "0.4", optional = true }
 jiff = { version = "1", default-features = false, features = ["std"], optional = true }
 tokio = { workspace = true, optional = true, features = ["net", "time", "rt", "macros", "sync"] }
@@ -41,6 +50,7 @@ shellguard-protocol.workspace = true
 zeroize = { workspace = true, optional = true }
 
 [dev-dependencies]
+sanstun.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "time", "net"] }
 shellguard-protocol = { workspace = true, features = ["test-driver"] }
 base64ct.workspace = true

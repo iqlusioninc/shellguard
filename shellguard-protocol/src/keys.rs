@@ -115,6 +115,14 @@ fn trusted_owner(uid: u32) -> bool {
 }
 
 impl Handle {
+    fn private(self, name: &str) -> Result<Self> {
+        ensure!(
+            fstat(self.0)?.st_mode & 0o077 == 0,
+            "{name} must have owner-only permissions"
+        );
+        Ok(self)
+    }
+
     fn check_directory(&self, intermediate: bool) -> Result<()> {
         let stat = fstat(self.0)?;
         // A root-owned sticky directory such as /tmp may contain a private
@@ -169,6 +177,12 @@ impl Handle {
     }
 }
 
+/// Open an owner-only regular file using the same descriptor walk as [`secret`].
+/// Callers must bound the read and validate the file's contents.
+pub fn open_private(path: &Path) -> Result<impl Read + use<>> {
+    Handle::open(path)?.private("private file")
+}
+
 /// Read one OpenSSH public key or certificate, including its optional comment.
 pub(crate) fn read_pin(path: &Path) -> Result<String> {
     // Read one byte past the maximum to distinguish an exactly full file
@@ -192,11 +206,7 @@ pub(crate) fn read_pin(path: &Path) -> Result<String> {
 /// on the file itself. The usual mode is `0600`.
 pub fn secret(dir: &Path) -> Result<Secret> {
     let file = Handle::open(&dir.join("private.key")).context("open private.key (run sg init)")?;
-    ensure!(
-        fstat(file.0)?.st_mode & 0o077 == 0,
-        "private.key must have owner-only permissions"
-    );
-    decode(file)
+    decode(file.private("private.key")?)
 }
 
 fn read_peer(dir: &Path) -> Result<Secret> {

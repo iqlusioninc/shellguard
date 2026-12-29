@@ -110,9 +110,9 @@ fn size() -> Result<(u16, u16)> {
     Ok((cols.clamp(1, MAX_COLS), rows.clamp(1, MAX_ROWS)))
 }
 
-/// Block termination before changing terminal settings. The CLI has just one
-/// thread at this point. Its new waiter inherits the mask, so a process
-/// signal wakes sigwait and cleanup runs on the normal terminal owner.
+/// Block termination before changing terminal settings or starting the SDK.
+/// The waiter and worker inherit the mask, so a process signal wakes
+/// sigwait and cleanup runs on the normal terminal owner.
 pub(crate) struct Shutdown {
     previous: SigSet,
     pub(crate) stop: Cancellation,
@@ -145,6 +145,19 @@ impl Shutdown {
             Err(error) => {
                 previous.thread_set_mask()?;
                 Err(error.into())
+            }
+        }
+    }
+
+    // Enrollment is cancellable until it hands us a transport. A dropped
+    // startup can still consume a one-off key. Never retry it here.
+    pub(crate) async fn opening<T>(&self, open: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            biased;
+            () = self.stop.cancelled() => bail!("connection interrupted"),
+            result = open => {
+                self.check()?;
+                result
             }
         }
     }
@@ -274,7 +287,7 @@ impl Host for Console {
 /// screen and taking over the keyboard require both a local terminal
 /// and a confirmed attachment.
 pub async fn login(
-    mut link: Link,
+    open: impl Future<Output = Result<Link>>,
     user: &str,
     identity: Identity,
     request: SessionRequest,
@@ -296,6 +309,12 @@ pub async fn login(
     let shutdown = interactive.then(Shutdown::listen).transpose()?;
     let tty = interactive.then(|| Tty::enter(input.as_fd())).transpose()?;
 
+    // Keep one guard from the first poll through login and terminal use.
+    // Failure at any of those stages must discard queued remote input.
+    let mut link = match &shutdown {
+        Some(guard) => guard.opening(open).await?,
+        None => open.await?,
+    };
     let sign =
         move |binding: &_, nonce: &_, operation| identity.sign(binding, nonce, user, operation);
     let result = match &shutdown {
@@ -433,6 +452,22 @@ mod tests {
         assert_eq!(error.to_string(), "terminal session interrupted");
         assert_eq!(tcgetattr(tty)?, original);
         assert_eq!(SigSet::thread_get_mask()?, mask);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interruption_cancels_pending_enrollment() -> Result<()> {
+        let shutdown = Shutdown::listen()?;
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let signal = shutdown.waiter.as_pthread_t();
+        let task = async move {
+            let _pending = tx;
+            pthread_kill(signal as _, Signal::SIGTERM)?;
+            std::future::pending::<Result<()>>().await
+        };
+        let result = tokio::time::timeout(Duration::from_secs(2), shutdown.opening(task)).await?;
+        assert_eq!(result.unwrap_err().to_string(), "connection interrupted");
+        assert!(rx.await.is_err());
         Ok(())
     }
 

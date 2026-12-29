@@ -47,6 +47,33 @@ each. Update that list alongside new or renamed proofs.
 | [Terminal lifetime](#terminal-lifetimes) | A live driver's local stamp must match both the PTY and acquisition. Retiring an instance or changing drivers cannot make an old stamp current again. |
 | [Workflow success](../shellguard-client/tests/shikaku/README.md) | Activity and workflow completion agree with Shikaku on success for an owner command report. Success requires exit zero, uninterrupted collection, consistent stream positions and two final lengths. Unread output is allowed. |
 
+## Network firewall
+
+Run the [two checks](../shellguard-protocol/src/firewall/proofs.rs) with
+
+```sh
+cargo kani --lib --no-default-features -p shellguard-protocol --harness firewall::proofs
+```
+
+The first harness starts with the empty policy and checks one arbitrary
+step from any prefix summary. It compares both retained bits to the
+existence of a matching grant or denial and checks release against
+[Shikaku](../shellguard-protocol/tests/shikaku/firewall.shk). The unwind
+bound of 62 covers 61 VM instructions and the final loop test. The step
+gives an induction argument for any list length. Kani does not unroll
+an unbounded list.
+
+The second harness checks the production fold over an explicit grant and
+one arbitrary rule in both orders. For any attachment issued at or before
+the current revision, the successor strictly increases the revision and
+rejects that attachment. The last revision has no successor. Unwinding
+four times suffices for both two-rule loops.
+
+The [host tests](../shellguard-network/src/firewall/tests.rs) exercise
+the assumptions about labeling, address binding, and queue release.
+The proofs exclude these assumptions, the lock, Tokio, the SDK, and
+all cryptography. See [the firewall model](FIREWALL.md).
+
 ## Private TCP services
 
 Run the [six checks](../shellguard-protocol/src/network/proofs.rs) with

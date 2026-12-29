@@ -359,9 +359,14 @@ async fn welcome_boundary(target: Target) -> Result<()> {
         },
     )
     .await?;
-    let error = client::login(first, &user, identity()?, SessionRequest::New(None))
-        .await
-        .unwrap_err();
+    let error = client::login(
+        std::future::ready(Ok(first)),
+        &user,
+        identity()?,
+        SessionRequest::New(None),
+    )
+    .await
+    .unwrap_err();
     ensure!(
         format!("{error:#}").contains("WireGuard changed during login"),
         "{error}"
@@ -378,7 +383,13 @@ async fn welcome_boundary(target: Target) -> Result<()> {
         Pass
     })
     .await?;
-    client::login(list, &user, identity()?, SessionRequest::List).await?;
+    client::login(
+        std::future::ready(Ok(list)),
+        &user,
+        identity()?,
+        SessionRequest::List,
+    )
+    .await?;
 
     let mut grant = None;
     let mut approved = None;
@@ -420,7 +431,7 @@ async fn welcome_boundary(target: Target) -> Result<()> {
     )
     .await?;
     client::login(
-        resumed,
+        std::future::ready(Ok(resumed)),
         &user,
         identity()?,
         SessionRequest::Resume(Some("1".parse().expect("valid slot"))),
@@ -464,7 +475,7 @@ async fn pipes(target: Target) -> Result<()> {
     .await?;
     let identity = Identity::load(Path::new("subject"), Path::new("subject-cert.pub"))?;
     let status = exec::run(
-        link,
+        std::future::ready(Ok(link)),
         &account()?,
         identity,
         SessionRequest::Exec(spec),
@@ -515,7 +526,7 @@ async fn interactive(target: Target, run: Run) -> Result<()> {
     let identity = Identity::load(Path::new("subject"), Path::new("subject-cert.pub"))?;
     let user = account()?;
     tokio::select! {
-        result = client::login(link, &user, identity, SessionRequest::New(None)) => result?,
+        result = client::login(std::future::ready(Ok(link)), &user, identity, SessionRequest::New(None)) => result?,
         result = relay(front, target.addr, &trace) => return result,
     }
     let t = trace.lock().unwrap();
