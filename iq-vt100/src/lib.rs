@@ -64,12 +64,14 @@ mod attrs;
 mod callbacks;
 pub mod capture;
 mod cell;
+mod decoder;
 mod grid;
 mod parser;
 mod perform;
 mod row;
 mod screen;
 mod term;
+mod width;
 
 pub use attrs::Color;
 pub use callbacks::Callbacks;

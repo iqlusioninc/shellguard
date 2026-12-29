@@ -101,3 +101,19 @@ verify detach '{
     "terminal::detach_proofs::only_a_matching_detached_receipt_confirms_detach": 9
 }' cargo kani --lib --no-default-features --features terminal \
     -p shellguard-client --harness terminal::detach_proofs -Z stubbing
+
+verify emulator '{
+    "cell::proofs::placing_a_glyph_repairs_both_edges": 2,
+    "cell::proofs::scalar_storage_preserves_flags_and_fits": 2,
+    "grid::cursor::proofs::fit_matches_widened_sum": 2,
+    "grid::cursor::proofs::pending_wrap_is_never_a_cell": 2,
+    "grid::cursor::proofs::row_motion_accounts_for_every_line": 2,
+    "decoder::proofs::csi_field_matches_its_boundaries": 2,
+    "decoder::proofs::each_byte_preserves_decoder_bounds": 4,
+    "decoder::proofs::osc_field_matches_its_boundaries": 2,
+    "decoder::proofs::utf8_retains_only_incomplete_scalars": 3,
+    "parser::proofs::repeat_batches_preserve_character_and_count": 2,
+    "row::proofs::clipped_columns_match_intersection": 2,
+    "row::proofs::erase_then_truncate_preserves_wide_pairs": 3,
+    "width::proofs::every_scalar_has_a_bounded_width": 2
+}' cargo kani --lib --no-default-features -p iq-vt100

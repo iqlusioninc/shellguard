@@ -25,6 +25,12 @@ default-members = [
 edition = "2024"
 rust-version = "1.91"
 
+# Keep the checked slice operations and their callers in the same unit.
+# CI inspects this release profile with unwinding and overflow checks on.
+[profile.release.package.iq-vt100]
+codegen-units = 1
+overflow-checks = true
+
 [workspace.dependencies]
 shellguard-network = { version = "0.1.0-pre", path = "shellguard-network", default-features = false }
 shellguard-client = { version = "0.1.0-pre", path = "shellguard-client", default-features = false }
@@ -53,7 +59,7 @@ ssh-encoding = { version = "0.4.2", default-features = false, features = ["alloc
 ssh-key = { version = "0.7.1", default-features = false, features = ["std", "mldsa-standalone", "mldsa44-ed25519", "mldsa87-p384"] }
 tempfile = "3"
 tokio = { version = "1.55", default-features = false }
-vt100 = { package = "iq-vt100", version = "0.18.2", path = "iq-vt100", default-features = false }
+vt100 = { package = "iq-vt100", version = "0.1.0", path = "iq-vt100", default-features = false }
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
 
 [workspace.lints.rust]

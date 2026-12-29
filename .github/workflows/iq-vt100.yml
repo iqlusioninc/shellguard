@@ -43,6 +43,8 @@ jobs:
           targets: thumbv7em-none-eabi
       - run: cargo test --locked -p iq-vt100
       - run: cargo test --locked -p iq-vt100 --no-default-features
+      - name: Reject panic symbols in the emulator and its caller
+        run: bash iq-vt100/ci/check-symbols.sh
       # With both features enabled the write tests use std::io::Write.
       - run: cargo test --locked -p iq-vt100 --no-default-features --features embedded-io --test write
       # The replay driver has its own workspace to keep AFL out of normal builds.

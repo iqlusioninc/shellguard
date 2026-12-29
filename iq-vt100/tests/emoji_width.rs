@@ -165,3 +165,31 @@ fn widening_at_bottom_right_survives_a_full_repaint() {
         assert_eq!(parser.screen().cursor_position(), (1, 3));
     }
 }
+
+#[test]
+fn conflicting_selectors_preserve_the_reserved_pair_on_repaint() {
+    let mut parser = helpers::new(1, 2, 0);
+    parser.process("\u{2728}\u{fe0e}\u{fe0f}".as_bytes());
+    assert!(parser.screen().cell(0, 0).unwrap().is_wide());
+    assert!(parser.screen().cell(0, 1).unwrap().is_wide_continuation());
+    let mut viewer = helpers::new(1, 2, 0);
+    viewer.process(parser.screen().contents_formatted().as_bytes());
+    assert_eq!(viewer.screen().contents(), parser.screen().contents());
+    assert_eq!(viewer.screen().cursor_position(), (0, 2));
+}
+
+#[test]
+fn discarded_promotion_removes_a_stale_soft_wrap() {
+    let mut parser = helpers::new(2, 1, 0);
+    parser.process("ab\x1b[H\u{2764}\u{fe0f}".as_bytes());
+    assert!(!parser.screen().cell(0, 0).unwrap().has_contents());
+    assert!(!parser.screen().row_wrapped(0));
+}
+
+#[test]
+fn wrapping_at_the_widest_margin_preserves_history() {
+    let mut parser = helpers::new(1, u16::MAX, 1);
+    parser.process(b"\x1b[65535Gxy");
+    assert!(parser.screen().history().get(0).unwrap().wrapped());
+    assert_eq!(parser.screen().contents(), "y");
+}

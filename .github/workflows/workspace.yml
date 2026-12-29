@@ -44,6 +44,13 @@ jobs:
           if grep -E '^(shellguard v|shellguard-client v|cap-async v|smoltcp v)' "$RUNNER_TEMP/daemon-tree"; then
             exit 1
           fi
+          # Host-side Unicode data and the reference decoder stay out of the listener.
+          cargo tree --locked -p iq-vt100 --all-features --edges normal \
+            --prefix none > "$RUNNER_TEMP/terminal-tree"
+          if grep -Eq '^(vte|unicode-width) v' "$RUNNER_TEMP/terminal-tree"; then
+            echo "Terminal decoder or width tables depend on a host-only crate" >&2
+            exit 1
+          fi
           cargo tree --locked -p cap-async --edges normal --prefix none > "$RUNNER_TEMP/file-tree"
           if grep -E '^(shellguard|sgd v)' "$RUNNER_TEMP/file-tree"; then
             exit 1

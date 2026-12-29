@@ -389,3 +389,15 @@ fn resize_truncating_wide_char_then_erase_line_does_not_panic() {
     parser.process(b"\x1b[K");
     assert_eq!(helpers::size(parser.screen()), (2, 1));
 }
+
+#[test]
+fn debug_omits_screen_text_and_cleared_storage() {
+    let mut parser = helpers::new(1, 4, 1);
+    let fresh = format!("{:?}", parser.screen().cell(0, 0));
+    parser.process(b"Q\x1b[2J");
+    assert_eq!(format!("{:?}", parser.screen().cell(0, 0)), fresh);
+    assert!(!format!("{:?}", parser.screen()).contains('Q'));
+    parser.process(b"pass\r\nword");
+    let screen = format!("{:?}", parser.screen());
+    assert!(!screen.contains("pass") && !screen.contains("word"));
+}

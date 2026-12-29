@@ -26,6 +26,7 @@ use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::num::NonZeroU16;
+use std::ops::ControlFlow;
 use std::os::fd::AsRawFd;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::Command;
@@ -381,9 +382,8 @@ enum Drain {
     HungUp,
 }
 
-/// A single byte can finish a costly terminal command, so check elapsed
-/// time after each byte. One parser operation can still overrun this
-/// cooperative budget.
+/// Check the cooperative budget after each byte and between REP batches.
+/// A single batch or another command can still overrun the deadline.
 fn drain(
     parser: &mut vt100::Parser<impl vt100::Callbacks>,
     signals: &mut SignalParser,
@@ -401,6 +401,24 @@ fn drain(
             },
         )
     });
+    let mut checkpoint = |byte| {
+        // Signals observe exactly the PTY byte stream. Repeated glyphs
+        // are local screen updates and never re-enter the signal parser.
+        if let Some(byte) = byte {
+            if let Some((now, context)) = &context {
+                signals.feed_byte_with_resume(byte, *now, context);
+            } else {
+                signals.feed_byte(byte);
+            }
+        }
+        should_yield()
+    };
+
+    // A REP can end on the last byte of a read. Finish its work before
+    // polling for more bytes or accepting EOF, even if the child exited.
+    if parser.process_until(&[], &mut checkpoint).is_break() {
+        return Ok(Drain::Yielded);
+    }
     loop {
         let bytes = match reader.fill_buf() {
             Ok([]) => return Ok(Drain::HungUp),
@@ -412,20 +430,13 @@ fn drain(
             Err(e) => return Err(e),
         };
         let len = bytes.len();
-        for (index, byte) in bytes.iter().enumerate() {
-            parser.process(std::slice::from_ref(byte));
-            if let Some((now, context)) = &context {
-                signals.feed_byte_with_resume(*byte, *now, context);
-            } else {
-                signals.feed_byte(*byte);
-            }
-            if should_yield() {
-                // Leave the exact unread suffix buffered for the next turn.
-                reader.consume(index + 1);
+        match parser.process_until(bytes, &mut checkpoint) {
+            ControlFlow::Continue(()) => reader.consume(len),
+            ControlFlow::Break(consumed) => {
+                reader.consume(consumed);
                 return Ok(Drain::Yielded);
             }
         }
-        reader.consume(len);
     }
 }
 
@@ -629,6 +640,39 @@ mod tests {
             actual.screen().state_formatted(),
             expected.screen().state_formatted()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rep_yields_before_the_next_byte_or_eof() -> Result<()> {
+        for suffix in [b"".as_slice(), b"Z\x1b]7501;state=blocked\x07"] {
+            let mut parser = vt100::Parser::default();
+            parser.process(b"x\x1b[65");
+            let mut signals = SignalParser::new();
+            let bytes = [b"b".as_slice(), suffix].concat();
+            let mut reader = bytes.as_slice();
+            // First accept the CSI final byte, then render 32, 32, and
+            // one copy. Every checkpoint must leave the suffix intact.
+            for column in [1, 33, 65, 66] {
+                assert_eq!(
+                    drain(&mut parser, &mut signals, None, &mut reader, || true)?,
+                    Drain::Yielded
+                );
+                assert_eq!(reader, suffix);
+                assert_eq!(parser.screen().cursor_position(), (0, column));
+                assert_eq!(signals.signals().rev, 0);
+            }
+            assert_eq!(
+                drain(&mut parser, &mut signals, None, &mut reader, || false)?,
+                Drain::HungUp
+            );
+            assert!(reader.is_empty());
+            assert_eq!(signals.signals().rev, u64::from(!suffix.is_empty()));
+            let mut expected = vt100::Parser::default();
+            expected.process(&[b'x'; 66]);
+            expected.process(suffix);
+            assert_eq!(render(parser.screen()), render(expected.screen()));
+        }
         Ok(())
     }
 

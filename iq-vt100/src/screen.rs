@@ -1,6 +1,5 @@
 use crate::term::BufWrite as _;
 use alloc::string::String;
-use unicode_width::UnicodeWidthChar as _;
 
 const MODE_APPLICATION_KEYPAD: u8 = 0b0000_0001;
 const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
@@ -78,7 +77,7 @@ pub enum CursorStyle {
 }
 
 /// Represents the overall terminal state.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Screen {
     grid: crate::grid::Grid,
     alternate_grid: crate::grid::Grid,
@@ -92,6 +91,17 @@ pub struct Screen {
     cursor_style: CursorStyle,
 
     last_char: Option<char>,
+}
+
+// Avoid dumping the live grid, scrollback, or the last repeated character.
+impl core::fmt::Debug for Screen {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Screen")
+            .field("size", &self.size())
+            .field("cursor", &self.cursor_position())
+            .field("alternate", &self.alternate_screen())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Screen {
@@ -231,8 +241,11 @@ impl Screen {
     /// This will not include any formatting information, and will be in plain
     /// text format.
     ///
-    /// Newlines will not be included.
+    /// Newlines will not be included. All row selections are clipped to the
+    /// viewport. Each empty selection yields an empty string per row. If the
+    /// selection cuts through a wide glyph, its selected half is blank.
     pub fn rows(&self, start: u16, width: u16) -> impl Iterator<Item = String> + '_ {
+        let width = width.min(self.grid().size().cols().saturating_sub(start));
         self.grid().visible_rows().map(move |row| {
             let mut contents = String::new();
             row.write_contents(&mut contents, start, width, false);
@@ -246,6 +259,9 @@ impl Screen {
     /// `end_row`, followed by the beginning of the `end_row` up until
     /// `end_col`. This is useful for things like determining the contents of
     /// a clipboard selection.
+    ///
+    /// Columns are clipped as in [`Self::rows`]. A reversed selection is
+    /// empty. An end row beyond the screen includes all remaining line breaks.
     #[must_use]
     pub fn contents_between(
         &self,
@@ -254,45 +270,26 @@ impl Screen {
         end_row: u16,
         end_col: u16,
     ) -> String {
-        match start_row.cmp(&end_row) {
-            core::cmp::Ordering::Less => {
-                let (_, cols) = self.size();
-                let cols = cols.get();
-                let mut contents = String::new();
-                for (i, row) in self
-                    .grid()
-                    .visible_rows()
-                    .enumerate()
-                    .skip(usize::from(start_row))
-                    .take(usize::from(end_row) - usize::from(start_row) + 1)
-                {
-                    if i == usize::from(start_row) {
-                        row.write_contents(&mut contents, start_col, cols - start_col, false);
-                        if !row.wrapped() {
-                            contents.push('\n');
-                        }
-                    } else if i == usize::from(end_row) {
-                        row.write_contents(&mut contents, 0, end_col, false);
-                    } else {
-                        row.write_contents(&mut contents, 0, cols, false);
-                        if !row.wrapped() {
-                            contents.push('\n');
-                        }
-                    }
-                }
-                contents
+        let size = self.grid().size();
+        let mut contents = String::new();
+        // The end row contributes only its prefix. Keeping the row index
+        // separate avoids adding one to an arbitrary inclusive row count.
+        for i in start_row..=end_row.min(size.rows() - 1) {
+            let Some(row) = self.grid().visible_row(i) else {
+                break;
+            };
+            let start = if i == start_row { start_col } else { 0 };
+            let end = if i == end_row {
+                end_col.min(size.cols())
+            } else {
+                size.cols()
+            };
+            row.write_contents(&mut contents, start, end.saturating_sub(start), false);
+            if i < end_row && !row.wrapped() {
+                contents.push('\n');
             }
-            core::cmp::Ordering::Equal => {
-                if start_col < end_col {
-                    self.rows(start_col, end_col - start_col)
-                        .nth(usize::from(start_row))
-                        .unwrap_or_default()
-                } else {
-                    String::new()
-                }
-            }
-            core::cmp::Ordering::Greater => String::new(),
         }
+        contents
     }
 
     /// Return escape codes sufficient to reproduce the entire contents of the
@@ -354,12 +351,10 @@ impl Screen {
     pub fn contents_formatted_basic(&self) -> String {
         let mut contents = String::new();
         // Writing to a `String` cannot fail.
-        #[allow(clippy::missing_panics_doc)]
-        self.write_contents_formatted_basic(
+        let _ = self.write_contents_formatted_basic(
             &mut contents,
             crate::capture::BasicFormattedCaptureRange::Visible,
-        )
-        .unwrap();
+        );
         contents
     }
 
@@ -391,7 +386,7 @@ impl Screen {
     }
 
     /// Returns the formatted visible contents of the terminal by row,
-    /// restricted to the given subset of columns.
+    /// restricted to the given subset of columns as in [`Self::rows`].
     ///
     /// Formatting information will be included inline as terminal escape
     /// codes. The result will be suitable for feeding directly to a raw
@@ -400,21 +395,20 @@ impl Screen {
     /// You are responsible for positioning the cursor before printing each
     /// row, and the final cursor position after displaying each row is
     /// unspecified.
-    // the unwraps in this method shouldn't be reachable
-    #[allow(clippy::missing_panics_doc)]
     pub fn rows_formatted(&self, start: u16, width: u16) -> impl Iterator<Item = String> + '_ {
+        let size = self.grid().size();
+        let width = width.min(size.cols().saturating_sub(start));
         let mut wrapping = false;
-        self.grid().visible_rows().enumerate().map(move |(i, row)| {
-            // number of rows in a grid is stored in a u16 (see Size), so
-            // visible_rows can never return enough rows to overflow here
-            let i = i.try_into().unwrap();
-            let mut contents = String::new();
-            row.write_contents_formatted(&mut contents, start, width, i, wrapping, None, None);
-            if start == 0 && width == self.grid.size().cols() {
-                wrapping = row.wrapped();
-            }
-            contents
-        })
+        (0..size.rows())
+            .zip(self.grid().visible_rows())
+            .map(move |(i, row)| {
+                let mut contents = String::new();
+                row.write_contents_formatted(&mut contents, start, width, i, wrapping, None, None);
+                if start == 0 && width == size.cols() {
+                    wrapping = row.wrapped();
+                }
+                contents
+            })
     }
 
     /// Returns a string containing escape sequences sufficient to turn the
@@ -427,6 +421,8 @@ impl Screen {
     /// you already have a terminal parser whose state is described by `prev`,
     /// since the diff will likely require less memory and cause less
     /// flickering than redrawing the entire screen contents.
+    /// When the dimensions differ, this returns a full repaint. Resize
+    /// the receiving terminal to the current size before applying it.
     #[must_use]
     pub fn contents_diff(&self, prev: &Self) -> String {
         let mut contents = String::new();
@@ -435,6 +431,10 @@ impl Screen {
     }
 
     fn write_contents_diff(&self, contents: &mut String, prev: &Self) {
+        if self.size() != prev.size() {
+            self.write_contents_formatted(contents);
+            return;
+        }
         if self.hide_cursor() != prev.hide_cursor() {
             crate::term::HideCursor::new(self.hide_cursor()).write_buf(contents);
         }
@@ -447,27 +447,27 @@ impl Screen {
     /// Returns a sequence of strings containing escape sequences sufficient to
     /// turn the visible contents of the subset of each row from `prev` (as
     /// described by `start` and `width`) into the visible contents of the
-    /// corresponding row subset in `self`.
+    /// corresponding row subset in `self`. The selection is clipped as in
+    /// [`Self::rows`] to the rows and columns shared by both viewports.
     ///
     /// You are responsible for positioning the cursor before printing each
     /// row, and the final cursor position after displaying each row is
     /// unspecified.
-    // the unwraps in this method shouldn't be reachable
-    #[allow(clippy::missing_panics_doc)]
     pub fn rows_diff<'a>(
         &'a self,
         prev: &'a Self,
         start: u16,
         width: u16,
     ) -> impl Iterator<Item = String> + 'a {
-        self.grid()
-            .visible_rows()
+        let size = self.grid().size();
+        let old_size = prev.grid().size();
+        let rows = size.rows().min(old_size.rows());
+        let cols = size.cols().min(old_size.cols());
+        let width = width.min(cols.saturating_sub(start));
+        (0..rows)
+            .zip(self.grid().visible_rows())
             .zip(prev.grid().visible_rows())
-            .enumerate()
-            .map(move |(i, (row, prev_row))| {
-                // number of rows in a grid is stored in a u16 (see Size), so
-                // visible_rows can never return enough rows to overflow here
-                let i = i.try_into().unwrap();
+            .map(move |((i, row), prev_row)| {
                 let mut contents = String::new();
                 row.write_contents_diff(
                     &mut contents,
@@ -578,7 +578,8 @@ impl Screen {
 
     /// Returns the current cursor position of the terminal.
     ///
-    /// The return value will be (row, col).
+    /// Returns the live (row, column), even when viewing history. A pending
+    /// wrap reports the screen width as the column, one past the final cell.
     #[must_use]
     pub fn cursor_position(&self) -> (u16, u16) {
         let pos = self.grid().pos();
@@ -587,6 +588,9 @@ impl Screen {
 
     /// Returns terminal escape sequences sufficient to set the current
     /// cursor state of the terminal.
+    ///
+    /// When browsing scrollback, the cursor goes to the home position.
+    /// Restoring a pending wrap would otherwise print text from the live grid.
     ///
     /// This is not typically necessary, since
     /// [`contents_formatted`](Self::contents_formatted) will leave
@@ -624,6 +628,9 @@ impl Screen {
 
     /// Returns the [`Cell`](crate::Cell) object at the given location in the
     /// terminal, if it exists.
+    ///
+    /// A visible scrollback row can retain cells beyond the current
+    /// right margin after a resize. For a clipped view, use [`Self::rows`].
     #[must_use]
     pub fn cell(&self, row: u16, col: u16) -> Option<&crate::Cell> {
         self.grid().visible_cell(crate::grid::Pos { row, col })
@@ -810,18 +817,7 @@ impl Screen {
         let pos = self.grid().pos();
         let size = self.grid().size();
 
-        let width = c.width();
-        if width.is_none() && (u32::from(c)) < 256 {
-            // don't even try to draw control characters
-            return None;
-        }
-        let width = u16::try_from(width.unwrap_or(1))
-            // char::width() can only return 0, 1, 2, or 3
-            .unwrap();
-        // TODO: this is invalid for U+17D8 which has a width of 3 for some
-        // reason, but adding triple width characters is going to be a
-        // massive pain just for this one character
-        let width = width.min(2);
+        let width = crate::width::columns(c)?;
 
         // if the character is wider than the screen, we can't draw it, so
         // just ignore it
@@ -838,123 +834,27 @@ impl Screen {
         Some(width)
     }
 
-    // if this is the initial codepoint in a new cell, we need to determine
-    // whether wrapping that character to the next row should set the row's
-    // wrapping flag
+    // A wrap across an occupied margin joins the two rows. Leave them
+    // separate if a wide glyph merely skipped an unused final column.
     fn new_character_should_wrap(&self, width: u16) -> bool {
-        let pos = self.grid().pos();
-        let size = self.grid().size();
-
-        // it doesn't make any sense to wrap if the last column in a row
-        // didn't already have contents. don't try to handle the case
-        // where a character wraps because there was only one column left
-        // in the previous row - literally everything handles this case
-        // differently, and this is tmux behavior (and also the
-        // simplest). i'm open to reconsidering this behavior, but only
-        // with a really good reason (xterm handles this by introducing
-        // the concept of triple width cells, which i really don't want
-        // to do).
-        let mut wrap = false;
-        if pos.col + width > size.cols() {
-            let last_cell = self
-                .grid()
+        let grid = self.grid();
+        let pos = grid.pos();
+        let cols = grid.size().cols();
+        !crate::grid::fits(pos.col, width, cols)
+            && grid
                 .drawing_cell(crate::grid::Pos {
                     row: pos.row,
-                    col: size.cols() - 1,
+                    col: cols - 1,
                 })
-                // pos.row is valid, since it comes directly from
-                // self.grid().pos() which we assume to always have a
-                // valid row value. size.cols - 1 is also always a valid
-                // column.
-                .unwrap();
-            if last_cell.has_contents() || last_cell.is_wide_continuation() {
-                wrap = true;
-            }
-        }
-
-        wrap
-    }
-
-    // once we have drawn a character, clean up the wide character state of
-    // nearby cells that may have been disrupted.
-    fn text_cleanup(
-        &mut self,
-        base_pos: crate::grid::Pos,
-        cell_was_wide: bool,
-        cell_is_wide: bool,
-    ) {
-        let size = self.grid().size();
-        let attrs = self.attrs;
-
-        if base_pos.col > 0 {
-            let prev_cell = self
-                .grid_mut()
-                .drawing_cell_mut(crate::grid::Pos {
-                    row: base_pos.row,
-                    col: base_pos.col - 1,
-                })
-                // pos.row is assumed valid, and pos.col was just
-                // checked to be greater than 0.
-                .unwrap();
-            if prev_cell.is_wide() {
-                prev_cell.clear(*prev_cell.attrs());
-            }
-        }
-
-        if cell_was_wide && !cell_is_wide {
-            let next_cell = self
-                .grid_mut()
-                .drawing_cell_mut(crate::grid::Pos {
-                    row: base_pos.row,
-                    col: base_pos.col + 1,
-                })
-                // base_pos.row is assumed valid, and this cell previously
-                // was wide, so there must have been a continuation cell
-                // after it.
-                .unwrap();
-            next_cell.set(' ', attrs);
-        }
-
-        if !cell_was_wide && cell_is_wide {
-            let next_cell = self
-                .grid_mut()
-                .drawing_cell_mut(crate::grid::Pos {
-                    row: base_pos.row,
-                    col: base_pos.col + 1,
-                })
-                // base_pos.row is assumed valid, and the cell at base_pos
-                // has become wide, so it must have a cell after it (if it
-                // didn't, we would have wrapped earlier when widening the
-                // cell).
-                .unwrap();
-            let next_cell_was_wide = next_cell.is_wide();
-            next_cell.clear(crate::attrs::Attrs::default());
-            next_cell.set_wide_continuation(true);
-            if next_cell_was_wide {
-                let next_next_cell = self
-                    .grid_mut()
-                    .drawing_cell_mut(crate::grid::Pos {
-                        row: base_pos.row,
-                        col: base_pos.col + 2,
-                    })
-                    // the cell at base_pos.col + 1 was previously wide, so
-                    // it must have had a continuation cell after it.
-                    .unwrap();
-                next_next_cell.clear(attrs);
-                if base_pos.col + 2 == size.cols() - 1 {
-                    self.grid_mut()
-                        .drawing_row_mut(base_pos.row)
-                        .unwrap()
-                        .wrap(false);
-                }
-            }
-        }
+                .is_some_and(|last| last.has_contents() || last.is_wide_continuation())
     }
 }
 
 pub struct WrappedScreen<CB: crate::Callbacks> {
     pub screen: Screen,
     pub callbacks: CB,
+    // Parser work belongs to the PTY, never to a cloned screen snapshot.
+    pub pending_repeat: Option<(char, u16)>,
 }
 
 impl<CB: crate::Callbacks> WrappedScreen<CB> {
@@ -987,98 +887,79 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     pub fn text(&mut self, c: char) {
         let screen = &mut self.screen;
-        let pos = screen.grid().pos();
-        let attrs = screen.attrs;
-
         let Some(width) = screen.calculate_width(c) else {
             return;
         };
-
-        // base_pos will always be set to a valid cell, so
-        // .drawing_cell(base_pos).unwrap() will always be valid
-        let mut base_pos;
-        let cell_was_wide;
-
-        if width > 0 {
-            let wrap = screen.new_character_should_wrap(width);
-            let on_row = Self::on_row(screen, &mut self.callbacks);
-            screen.grid_mut().col_wrap(width, wrap, on_row);
-            // col_wrap always sets self.grid().pos() to a valid cell
-            base_pos = screen.grid().pos();
-            cell_was_wide = screen.grid().drawing_cell(base_pos).unwrap().is_wide();
-
-            screen
-                .grid_mut()
-                .drawing_cell_mut(base_pos)
-                .unwrap()
-                .set(c, attrs);
-            screen.last_char = Some(c);
-            screen.grid_mut().col_inc(width);
-        } else {
-            // pos.row is valid, since it comes directly from
-            // self.grid().pos() which we assume to always have a
-            // valid row value. pos.col - 1 is valid because we just
-            // returned early if pos.col == 0.
-            base_pos = crate::grid::Pos {
-                row: pos.row,
-                col: pos.col - 1,
-            };
-            if screen
-                .grid_mut()
-                .drawing_cell_mut(base_pos)
-                .unwrap()
-                .is_wide_continuation()
-            {
-                // pos.row is valid, since it comes directly from
-                // self.grid().pos() which we assume to always have a
-                // valid row value. we know pos.col - 2 is valid
-                // because the cell at pos.col - 1 is a wide
-                // continuation character, which means there must be
-                // the first half of the wide character before it.
-                base_pos = crate::grid::Pos {
-                    row: pos.row,
-                    col: pos.col - 2,
-                };
-            }
-            cell_was_wide = screen.grid().drawing_cell(base_pos).unwrap().is_wide();
-
-            screen
-                .grid_mut()
-                .drawing_cell_mut(base_pos)
-                .unwrap()
-                .append(c);
-            let cell_is_wide = screen.grid().drawing_cell(base_pos).unwrap().is_wide();
-            if !cell_was_wide && cell_is_wide {
-                let cols = screen.grid().size().cols();
-                if cols < 2 {
-                    screen
-                        .grid_mut()
-                        .drawing_cell_mut(base_pos)
-                        .unwrap()
-                        .clear(attrs);
-                    return;
-                }
-                if pos.col < cols {
-                    screen.grid_mut().col_inc(1);
-                } else {
-                    let mut blank = crate::Cell::new();
-                    blank.clear(attrs);
-                    let cell = core::mem::replace(
-                        screen.grid_mut().drawing_cell_mut(base_pos).unwrap(),
-                        blank,
-                    );
-                    let on_row = Self::on_row(screen, &mut self.callbacks);
-                    screen.grid_mut().col_wrap(1, false, on_row);
-                    base_pos = screen.grid().pos();
-                    *screen.grid_mut().drawing_cell_mut(base_pos).unwrap() = cell;
-                    screen.grid_mut().col_inc(2);
-                }
-            }
+        if width == 0 {
+            self.combine(c);
+            return;
         }
 
-        let cell_is_wide = screen.grid().drawing_cell(base_pos).unwrap().is_wide();
+        let wrap = screen.new_character_should_wrap(width);
+        let on_row = Self::on_row(screen, &mut self.callbacks);
+        screen.grid_mut().col_wrap(width, wrap, on_row);
 
-        screen.text_cleanup(base_pos, cell_was_wide, cell_is_wide);
+        let attrs = screen.attrs;
+        let pos = screen.grid().pos();
+        let glyph = crate::Cell::glyph(c, attrs, width == 2);
+        if screen
+            .grid_mut()
+            .drawing_row_mut(pos.row)
+            .is_some_and(|row| row.place(pos.col, glyph, attrs))
+        {
+            screen.last_char = Some(c);
+            screen.grid_mut().col_inc(width);
+        }
+    }
+
+    // Compose off the grid. A selector can require a second column, and
+    // scrolling must never expose a half-written pair to a history reader.
+    fn combine(&mut self, c: char) {
+        let screen = &mut self.screen;
+        let attrs = screen.attrs;
+        let pos = screen.grid().pos();
+        let cols = screen.grid().size().cols();
+        let Some(row) = screen.grid_mut().drawing_row_mut(pos.row) else {
+            return;
+        };
+        let Some(mut col) = pos.col.checked_sub(1) else {
+            return;
+        };
+        if row.get(col).is_some_and(crate::Cell::is_wide_continuation) {
+            let Some(base) = col.checked_sub(1) else {
+                return;
+            };
+            col = base;
+        }
+        let Some(mut glyph) = row.get(col).cloned() else {
+            return;
+        };
+        let was_wide = glyph.is_wide();
+        glyph.append(c);
+        let promoted = !was_wide && glyph.is_wide();
+        if !promoted || crate::grid::fits(col, 2, cols) {
+            if row.place(col, glyph, attrs) && promoted {
+                screen.grid_mut().col_inc(1);
+            }
+            return;
+        }
+
+        // Erase the narrow original before its row can enter scrollback.
+        // A single-column terminal cannot represent the widened glyph.
+        row.erase(col, attrs);
+        if cols < 2 {
+            return;
+        }
+        let on_row = Self::on_row(screen, &mut self.callbacks);
+        screen.grid_mut().col_wrap(1, false, on_row);
+        let dest = screen.grid().pos();
+        if screen
+            .grid_mut()
+            .drawing_row_mut(dest.row)
+            .is_some_and(|row| row.place(dest.col, glyph, attrs))
+        {
+            screen.grid_mut().col_inc(2);
+        }
     }
 
     // control codes
@@ -1199,7 +1080,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI G
     pub fn cha(&mut self, col: u16) {
-        self.screen.grid_mut().col_set(col - 1);
+        self.screen.grid_mut().col_set(col.saturating_sub(1));
     }
 
     // CSI `  (HPA - Horizontal Position Absolute, equivalent to CHA)
@@ -1209,18 +1090,16 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI b (REP - Repeat last printed character)
     pub(crate) fn rep(&mut self, count: u16) {
-        if let Some(c) = self.screen.last_char {
-            for _ in 0..count {
-                self.text(c);
-            }
-        }
+        // Capture the character now. The parser finishes every repetition
+        // before it decodes another byte.
+        self.pending_repeat = self.screen.last_char.map(|c| (c, count));
     }
 
     // CSI H
     pub fn cup(&mut self, (row, col): (u16, u16)) {
         self.screen.grid_mut().set_pos(crate::grid::Pos {
-            row: row - 1,
-            col: col - 1,
+            row: row.saturating_sub(1),
+            col: col.saturating_sub(1),
         });
     }
 
@@ -1297,12 +1176,12 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // CSI d
     pub fn vpa(&mut self, row: u16) {
-        self.screen.grid_mut().row_set(row - 1);
+        self.screen.grid_mut().row_set(row.saturating_sub(1));
     }
 
     // CSI ? h
-    pub fn decset(&mut self, params: &vte::Params, mut unhandled: impl FnMut(&mut Self)) {
-        for param in params {
+    pub fn decset(&mut self, params: &[&[u16]], mut unhandled: impl FnMut(&mut Self)) {
+        for &param in params {
             let screen = &mut self.screen;
             match param {
                 [1] => screen.set_mode(MODE_APPLICATION_CURSOR),
@@ -1335,8 +1214,8 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
     }
 
     // CSI ? l
-    pub fn decrst(&mut self, params: &vte::Params, mut unhandled: impl FnMut(&mut Self)) {
-        for param in params {
+    pub fn decrst(&mut self, params: &[&[u16]], mut unhandled: impl FnMut(&mut Self)) {
+        for &param in params {
             let screen = &mut self.screen;
             match param {
                 [1] => screen.clear_mode(MODE_APPLICATION_CURSOR),
@@ -1372,16 +1251,8 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
     }
 
     // CSI m
-    pub fn sgr(&mut self, params: &vte::Params, mut unhandled: impl FnMut(&mut Self)) {
-        // XXX really i want to just be able to pass in a default Params
-        // instance with a 0 in it, but vte doesn't allow creating new Params
-        // instances
-        if params.is_empty() {
-            self.screen.attrs = crate::attrs::Attrs::default();
-            return;
-        }
-
-        let mut iter = params.iter();
+    pub fn sgr(&mut self, params: &[&[u16]], mut unhandled: impl FnMut(&mut Self)) {
+        let mut iter = params.iter().copied();
 
         macro_rules! next_param {
             () => {
@@ -1494,15 +1365,10 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
     pub fn decstbm(&mut self, (top, bottom): (u16, u16)) {
         self.screen
             .grid_mut()
-            .set_scroll_region(top - 1, bottom - 1);
+            .set_scroll_region(top.saturating_sub(1), bottom.saturating_sub(1));
     }
 }
 
 fn u16_to_u8(i: u16) -> Option<u8> {
-    if i > u16::from(u8::MAX) {
-        None
-    } else {
-        // safe because we just ensured that the value fits in a u8
-        Some(i.try_into().unwrap())
-    }
+    u8::try_from(i).ok()
 }
