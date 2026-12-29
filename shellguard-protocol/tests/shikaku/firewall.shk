@@ -1,0 +1,60 @@
+// Release after extending a prefix of UDP rules by one rule.
+struct Network(u64);
+struct Zone(u64);
+struct Direction(u64);
+struct Port(u64);
+struct Revision(u64);
+
+struct Flow {
+    local_network: Network,
+    local_zone: Zone,
+    peer_network: Network,
+    peer_zone: Zone,
+    service: Port,
+    direction: Direction,
+}
+
+struct Prefix { allowed: bool, denied: bool }
+struct Rule { grant: bool }
+struct Attachment { bound: Revision, current: Revision }
+
+predicate release(prefix: Prefix, rule: Rule, scope: Flow, packet: Flow, net: Attachment) {
+    require net.bound == net.current;
+    require !prefix.denied;
+    require prefix.allowed || grants(rule, scope, packet);
+    require rule.grant || !applies(scope, packet);
+}
+
+predicate grants(rule: Rule, scope: Flow, packet: Flow) {
+    require rule.grant;
+    require applies(scope, packet);
+}
+
+predicate applies(scope: Flow, packet: Flow) {
+    require scope.local_network == packet.local_network;
+    require scope.local_zone == packet.local_zone;
+    require scope.peer_network == packet.peer_network;
+    require scope.peer_zone == packet.peer_zone;
+    require scope.service == packet.service;
+    require scope.direction == packet.direction;
+}
+
+entry release {
+    prefix.allowed = flag:0;
+    prefix.denied = flag:1;
+    rule.grant = flag:2;
+    scope.local_network = word:0;
+    packet.local_network = word:1;
+    scope.local_zone = word:2;
+    packet.local_zone = word:3;
+    scope.peer_network = word:4;
+    packet.peer_network = word:5;
+    scope.peer_zone = word:6;
+    packet.peer_zone = word:7;
+    scope.service = word:8;
+    packet.service = word:9;
+    net.bound = word:10;
+    net.current = word:11;
+    scope.direction = word:12;
+    packet.direction = word:13;
+}

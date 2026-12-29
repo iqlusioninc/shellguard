@@ -157,11 +157,16 @@ Keep three questions separate in [`Peer::receive`](../shellguard-protocol/src/tr
 | Which device is paired? | The configured static public key | Device provisioning |
 | Which channel carried this request? | The binding from this packet's accepted transport batch | A new handshake |
 
-You can also run ShellGuard directly over a reachable UDP path. Tailscale
-is optional. There is a second use of its name in the code. The
+When the build host itself belongs to the tailnet, the laptop can run
+[`sg --tailscale`](../README.md#embedded-tailscale-client). The embedded
+SDK enrolls the laptop as an ephemeral node and looks up the host in
+its network map. Both tunnels now end on the build host. Its Tailscale
+installation delivers the encrypted UDP datagrams to the usual `sgd`.
+
+Any reachable UDP path can carry ShellGuard. Tailscale is optional. The
 [hybrid handshake](https://tailscale.com/blog/pqc-key-exchange) is an
-experimental choice for the **inner** connection. Using a subnet router
-doesn't select it. Both ShellGuard endpoints must explicitly opt in.
+independent choice for the **inner** connection. Both ShellGuard endpoints
+must explicitly opt in with `--ml-kem`.
 
 For a closer look, [WireGuard's handshake description](https://www.wireguard.com/protocol/)
 explains the exchange of key material. The transport library derives

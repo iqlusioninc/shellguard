@@ -20,6 +20,7 @@ first. For a script, start with [commands and pipes](../README.md#commands-and-p
 | What does this build enforce? What still needs work? | [Trust model](DESIGN.md#prototype-trust-model), [implemented checks](DESIGN.md#what-the-prototype-enforces), and [verification priorities](DESIGN.md#verification-priorities) |
 | Who holds the keys and starts a process? | [Privilege separation proposal](PRIVSEP.md), [implemented Linux subset](PRIVSEP.md#linux-privsep), and [disposable VM fixture](../sgd/tests/privsep.md) |
 | How do I forward one loopback service or copy a file? | [Experimental network commands](NETWORK.md) |
+| How can I reach a tailnet peer without a system Tailscale client? | [CLI setup](../README.md#embedded-tailscale-client), [Rust API](../shellguard/README.md#embed-a-tailscale-client), and [UDP firewall](FIREWALL.md) |
 | How could ShellGuard expose a service to a tailnet? | [Private network and access control proxy proposal](FORWARDING.md) |
 | Did my build start? Can a colleague check its status? | [Jobs design](JOBS.md), [one-operation experiment](../README.md#recover-one-operation), and [restricted status reader](PROTOCOL.md#restricted-status-query) |
 | What can the status reader do with a signed query? | [Reader authority](AUTHORITY.md#the-status-reader-as-a-caretaker), [compiler checks](../sgd/tests/authority.sh), and [Kani proofs](KANI.md#what-the-proofs-check) |
@@ -50,6 +51,7 @@ loops that run on Unix.
 | --- | --- | --- | --- |
 | Drive a Tokio listener | [Listener](../sgd/src/server.rs), [local wakes](../sgd/src/reactor.rs) | [Datagrams](../shellguard-network/src/udp.rs) | [Listener ownership](DESIGN.md#how-a-listener-wakes) |
 | Embed a Tokio client | [Link](../shellguard/src/tokio.rs), [terminal](../shellguard/src/tokio/terminal.rs), and [pipes](../shellguard/src/tokio/pipe.rs) | [UDP readiness](../shellguard-network/src/udp.rs) | [Host integration](../shellguard/README.md#embed-a-client) |
+| Reach a tailnet peer | [Destination](../shellguard/src/tokio/tailscale.rs) and [auth key](../shellguard/src/tokio/tailscale/key.rs) | [SDK adapter](../shellguard/src/tokio/tailscale/embedded.rs) and [tests](../shellguard/src/tokio/tailscale/embedded/tests.rs) | [Unchanged listener](DESIGN.md#embedded-tailscale-transport) |
 | Pair devices and ping | [`sg` commands](../shellguard/src/main.rs) | [`Peer` and `Link`](../shellguard-protocol/src/transport.rs) | [Reply path](../sgd/src/reply.rs) |
 | Open a shell | [Login](../shellguard-client/src/login.rs) | [Signed proof](../shellguard-protocol/src/auth.rs) and [fragments](../shellguard-protocol/src/proof.rs) | [Decision](../shellguard-server/src/login.rs) and [admission](../sgd/src/handshake.rs) |
 | Type and repaint | [Input](../shellguard-client/src/terminal.rs) and [local repaint](../shellguard/src/render.rs) | [Screen updates](../shellguard-protocol/src/display.rs) | [Session](../shellguard-server/src/session.rs) and [PTY](../sgd/src/server/terminals/pty.rs) |

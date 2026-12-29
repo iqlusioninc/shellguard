@@ -185,7 +185,8 @@ impl Jobs {
             action => action,
         };
 
-        let (link, user, identity) = self.destination.open(dir).await?;
+        let (route, user, identity) = self.destination.prepare(dir)?;
+        let link = route.link().await?;
         let mut control = Control {
             link,
             user,

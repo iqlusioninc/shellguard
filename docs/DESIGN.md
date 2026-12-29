@@ -162,13 +162,26 @@ collects the exit status. Linux command workers and the independent
 monitor each arm their own absolute timer. The monitor also schedules
 the next systemd watchdog heartbeat.
 
-A [datagram adapter](../shellguard-network/src/udp.rs) can supply a
-userspace return route in place of a kernel UDP socket. A future native
-Tailscale adapter would need to preserve source addresses, message
-boundaries, bounded buffering and wakeups. A tailnet address or identity
-cannot grant login, authorize a handover or select a different reply
-binding. The CLI still binds a UDP socket. There is no embedded Tailscale
-node in this implementation.
+### Embedded Tailscale transport
+
+With [`sg --tailscale`](../README.md#embedded-tailscale-client), the client
+uses a [userspace datagram adapter](../shellguard/src/tokio/tailscale/embedded.rs).
+The SDK owns enrollment and the outer WireGuard path. It receives the
+plaintext auth key and uses its default control server. The client
+looks up one peer in the network map and binds the return path to its
+tailnet IP and UDP port. A later map update can change the device at
+that address. The independent ShellGuard pairing still determines which
+device can answer the inner handshake. Tailnet membership grants no
+login, handover, or service authority.
+
+The SDK runs on a dedicated thread with its own Tokio runtime. The host
+keeps the ShellGuard endpoint, signing identity, and terminal. Each
+direction has a queue of up to 64 encrypted datagrams between host and
+worker. A full send queue reports `WouldBlock`. A full receive queue drops
+the incoming datagram. Cancelling a readiness wait leaves the next packet
+in the queue. The [local firewall](FIREWALL.md) checks service direction
+at both ends of the queues. Once the SDK accepts a datagram, ShellGuard
+cannot recall it. Enqueueing alone proves no delivery.
 
 ## Prototype trust model
 

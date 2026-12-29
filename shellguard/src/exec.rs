@@ -222,7 +222,7 @@ impl Host for Pipes {
 /// A handover preserves the streams. A fresh recovery builds
 /// new ones at the negotiated absolute offsets.
 pub async fn run(
-    link: Link,
+    open: impl Future<Output = Result<Link>>,
     user: &str,
     identity: Identity,
     request: SessionRequest,
@@ -246,6 +246,7 @@ pub async fn run(
         .then(|| client::Tty::enter(stdin.as_fd()))
         .transpose()?;
 
+    let link = shutdown.opening(open).await?;
     let command = match link
         .command(
             request,
@@ -294,7 +295,7 @@ pub async fn run(
 /// Stream command output read-only with a dedicated observer certificate.
 /// Interrupts or local sink failures send `Leave` without affecting the job.
 pub async fn observe(
-    link: Link,
+    open: impl Future<Output = Result<Link>>,
     user: &str,
     identity: Identity,
     job: JobRef,
@@ -307,6 +308,7 @@ pub async fn observe(
     let _tty = (stdin.is_terminal() && !background)
         .then(|| client::Tty::enter(stdin.as_fd()))
         .transpose()?;
+    let link = shutdown.opening(open).await?;
     let observer = match link
         .observe(
             job,

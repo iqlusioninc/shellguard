@@ -14,10 +14,16 @@
 
 pub mod pipe;
 mod session;
+#[cfg(feature = "tailscale")]
+pub mod tailscale;
 pub mod terminal;
 
 pub use session::{Cancellation, Decision};
 pub use shellguard_network::udp::Datagram;
+pub use shellguard_network::{
+    firewall,
+    firewall::{Firewall, Network},
+};
 
 use crate::protocol::{Delivery, HandshakeProtocol, Hash, Msg, Packet, Peer};
 use ::tokio::net::UdpSocket;
@@ -62,6 +68,20 @@ impl Link {
         pin: Hash,
         protocol: HandshakeProtocol,
     ) -> Result<Self> {
+        socket.writable().await?;
+        Self::initiator_with_datagrams(socket, remote, secret, pin, protocol)
+    }
+
+    /// Pair over a send-ready transport, for example [Network::bind].
+    /// The route selects a destination. The independent pin still selects
+    /// the only WireGuard identity that may answer the handshake.
+    pub fn initiator_with_datagrams(
+        socket: impl Datagram,
+        remote: SocketAddr,
+        secret: Zeroizing<[u8; 32]>,
+        pin: Hash,
+        protocol: HandshakeProtocol,
+    ) -> Result<Self> {
         let peer = Peer::new_with_protocol(
             Some(remote),
             secret,
@@ -70,7 +90,7 @@ impl Link {
             Timestamp::now(),
             protocol,
         )?;
-        Ok(Self::new(socket, peer).await?)
+        Ok(Self::with_datagrams(socket, peer))
     }
 
     /// Start the client handshake. A responder waits for the paired initiator.

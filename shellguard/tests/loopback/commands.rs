@@ -630,6 +630,53 @@ fn no_implicit_shell_for_unrecognized_program() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "tailscale")]
+#[test]
+fn failed_enrollment_discards_typeahead_before_returning_the_terminal() -> Result<()> {
+    use nix::poll::{PollFd, PollFlags, poll};
+    use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
+    use std::{fs::File, os::fd::AsFd};
+
+    let pair = Pair::new()?;
+    // A missing auth key fails in the real worker before any external I/O.
+    for args in [
+        &["--tailscale", "app01"][..],
+        &["--tailscale", "app01", "--", "true"],
+        &["--tailscale", "--recover", "build", "app01"],
+    ] {
+        let tty = nix::pty::openpty(None, None)?;
+        let mut master = File::from(tty.master);
+        let slave = File::from(tty.slave);
+        let readable = |ms: u16| poll(&mut [PollFd::new(slave.as_fd(), PollFlags::POLLIN)], ms);
+        // Keep the master empty so TCSAFLUSH does not wait for echoed output.
+        let mut original = tcgetattr(&slave)?;
+        original
+            .local_flags
+            .remove(LocalFlags::ECHO | LocalFlags::ECHONL);
+        tcsetattr(&slave, SetArg::TCSANOW, &original)?;
+        master.write_all(b"remote-only\n")?;
+        assert_eq!(readable(1000)?, 1);
+        let out = Command::new(SG)
+            .env_clear()
+            .current_dir(&pair.client)
+            .args(["--config-dir", ".", "-i", pair.key])
+            .args(args)
+            .stdin(slave.try_clone()?)
+            .stdout(slave.try_clone()?)
+            .output()?;
+        assert!(!out.status.success());
+        let message = String::from_utf8(out.stderr)?;
+        assert!(message.contains("tailscale.authkey"), "{args:?}: {message}");
+        assert_eq!(tcgetattr(&slave)?, original);
+        assert_eq!(
+            readable(0)?,
+            0,
+            "left input for the calling shell: {args:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn recover_discards_typeahead_on_return() -> Result<()> {
     use nix::poll::{PollFd, PollFlags, poll};

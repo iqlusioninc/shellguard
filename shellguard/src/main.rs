@@ -11,7 +11,7 @@
 //! 1. [Parse the invocation](Cli::invocation) and [choose an operation](Login::request).
 //!    `-S build` names a new shell. Adding `-r` changes the signed request
 //!    to a resume. A missing shell makes that request fail.
-//! 2. [Open the destination](Destination::open). WireGuard authenticates
+//! 2. [Prepare the destination](Destination::prepare). WireGuard authenticates
 //!    the paired device. [Login](shellguard::tokio::Link::terminal) uses the user's
 //!    key to sign a request for this operation on this encrypted channel.
 //! 3. [Drive the terminal](client::login). Send ordered keystrokes, pull
@@ -213,8 +213,16 @@ impl Destination {
     ) -> Result<()> {
         let remote_stderr = redirect_diagnostics(log_file)?;
         let result = async {
-            let (link, user, identity) = self.open(dir).await?;
-            exec::run(link, &user, identity, request, header, remote_stderr).await
+            let (route, user, identity) = self.prepare(dir)?;
+            exec::run(
+                route.link(),
+                &user,
+                identity,
+                request,
+                header,
+                remote_stderr,
+            )
+            .await
         }
         .await;
         match result {
@@ -235,8 +243,8 @@ impl Destination {
     ) -> Result<()> {
         let remote_stderr = redirect_diagnostics(log_file)?;
         let result = async {
-            let (link, user, identity) = self.open(dir).await?;
-            exec::observe(link, &user, identity, job, offsets, remote_stderr).await
+            let (route, user, identity) = self.prepare(dir)?;
+            exec::observe(route.link(), &user, identity, job, offsets, remote_stderr).await
         }
         .await;
         match result {
@@ -249,26 +257,34 @@ impl Destination {
     }
 
     async fn run(self, dir: &Path, request: SessionRequest) -> Result<()> {
-        let (link, user, identity) = self.open(dir).await?;
-        client::login(link, &user, identity, request).await
+        // Fail before enrolling an ephemeral node when a shell cannot
+        // use this terminal. The client rechecks before taking it over.
+        #[cfg(feature = "tailscale")]
+        if self.transport.tailscale && request != SessionRequest::List {
+            use std::io::IsTerminal;
+            ensure!(
+                io::stdin().is_terminal() && io::stdout().is_terminal(),
+                "sg requires an interactive terminal"
+            );
+        }
+        let (route, user, identity) = self.prepare(dir)?;
+        client::login(route.link(), &user, identity, request).await
     }
 
-    /// Load the user's SSH signing identity and initiate the device handshake.
-    /// The host and port select a UDP destination. The configured peer
-    /// pin determines which device can complete the handshake there.
-    async fn open(self, dir: &Path) -> Result<(Link, String, Identity)> {
+    /// Complete synchronous file and native resolver work first. The
+    /// caller guards its terminal before starting asynchronous enrollment.
+    fn prepare(self, dir: &Path) -> Result<(Route, String, Identity)> {
         let target = self.target.context("missing host")?;
         let (user, host) = match target.rsplit_once('@') {
             Some((user, host)) => (user.to_owned(), host),
             None => (account()?, target.as_str()),
         };
         ensure!(!user.is_empty(), "missing login name");
-        let addr = resolve(host, self.port)?;
 
         let (key, cert) = identity_paths(dir, self.identity, self.certificate);
         let identity = Identity::load(&key, &cert)?;
-
-        Ok((self.transport.connect(dir, addr).await?, user, identity))
+        let route = self.transport.prepare(dir, host, self.port)?;
+        Ok((route, user, identity))
     }
 }
 
@@ -294,7 +310,7 @@ enum Command {
     #[cfg(feature = "network")]
     Network {
         #[command(flatten)]
-        transport: Transport,
+        handshake: Handshake,
         /// Numeric UDP address of the dedicated sgd network process.
         #[arg(long)]
         connect: SocketAddr,
@@ -389,14 +405,14 @@ fn resolve(host: &str, port: Option<u16>) -> Result<SocketAddr> {
 // feature makes the experimental flag available. Both peers still need
 // to select it explicitly. Routing over Tailscale does not select it.
 #[derive(Args, Default, PartialEq)]
-struct Transport {
+struct Handshake {
     /// Require X25519 + ML-KEM-768 with ShellGuard framing on both ends.
     #[cfg(feature = "ml-kem")]
     #[arg(long)]
     ml_kem: bool,
 }
 
-impl Transport {
+impl Handshake {
     fn protocol(&self) -> HandshakeProtocol {
         #[cfg(feature = "ml-kem")]
         if self.ml_kem {
@@ -404,24 +420,102 @@ impl Transport {
         }
         HandshakeProtocol::WireGuard
     }
+}
 
-    async fn connect(&self, dir: &Path, addr: SocketAddr) -> Result<Link> {
-        let socket = tokio::net::UdpSocket::bind(if addr.is_ipv4() {
-            "0.0.0.0:0"
+#[derive(Args, Default, PartialEq)]
+struct Transport {
+    #[command(flatten)]
+    handshake: Handshake,
+    /// Use an ephemeral Tailscale node with DIR/tailscale.authkey (experimental).
+    #[cfg(feature = "tailscale")]
+    #[arg(long)]
+    tailscale: bool,
+}
+
+struct Route {
+    endpoint: Endpoint,
+    secret: keys::Secret,
+    pin: [u8; 32],
+    protocol: HandshakeProtocol,
+}
+
+enum Endpoint {
+    Native(SocketAddr),
+    #[cfg(feature = "tailscale")]
+    Tailnet(shellguard::tokio::tailscale::Target, PathBuf),
+}
+
+impl Transport {
+    fn prepare(&self, dir: &Path, host: &str, port: Option<u16>) -> Result<Route> {
+        let secret = keys::secret(dir)?;
+        let pin = keys::peer(dir)?;
+        // A tailnet name must never reach the system resolver.
+        #[cfg(feature = "tailscale")]
+        let endpoint = if self.tailscale {
+            let target = shellguard::tokio::tailscale::Target::parse(host, port)?;
+            // Decoding two keys does not establish that they form a usable
+            // pair. Run the transport's own checks before spending a one-off
+            // auth key. No address, socket or handshake is needed here.
+            // Start the real peer with fresh timers and entropy after setup.
+            shellguard_protocol::Peer::new_with_protocol(
+                None,
+                secret.clone(),
+                pin,
+                keys::random::<32>()?.into(),
+                shellguard_protocol::Timestamp::now(),
+                self.handshake.protocol(),
+            )?;
+            Endpoint::Tailnet(target, dir.to_owned())
         } else {
-            "[::]:0"
+            Endpoint::Native(resolve(host, port)?)
+        };
+        #[cfg(not(feature = "tailscale"))]
+        let endpoint = Endpoint::Native(resolve(host, port)?);
+        Ok(Route {
+            endpoint,
+            secret,
+            pin,
+            protocol: self.handshake.protocol(),
         })
-        .await?;
-        let mut link = Link::initiator(
-            socket,
-            addr,
-            keys::secret(dir)?,
-            keys::peer(dir)?,
-            self.protocol(),
-        )
-        .await?;
+    }
+}
+
+impl Route {
+    async fn link(self) -> Result<Link> {
+        self.connect().await.map(|(link, _)| link)
+    }
+
+    async fn connect(self) -> Result<(Link, SocketAddr)> {
+        let Self {
+            endpoint,
+            secret,
+            pin,
+            protocol,
+        } = self;
+        let (mut link, addr) = match endpoint {
+            #[cfg(feature = "tailscale")]
+            Endpoint::Tailnet(target, dir) => {
+                let (socket, addr) = target.connect(&dir).await?;
+                (
+                    Link::initiator_with_datagrams(socket, addr, secret, pin, protocol)?,
+                    addr,
+                )
+            }
+            Endpoint::Native(addr) => {
+                let socket = tokio::net::UdpSocket::bind(if addr.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                })
+                .await?;
+                (
+                    Link::initiator(socket, addr, secret, pin, protocol).await?,
+                    addr,
+                )
+            }
+        };
         link.connect()?;
-        Ok(link)
+        Ok((link, addr))
     }
 }
 
@@ -486,7 +580,7 @@ fn main() -> Result<()> {
         Some(Command::Jobs(jobs)) => drive(jobs.run(&dir()?)),
         #[cfg(feature = "network")]
         Some(Command::Network {
-            transport,
+            handshake,
             connect,
             identity,
             certificate,
@@ -494,18 +588,17 @@ fn main() -> Result<()> {
         }) => {
             let dir = dir()?;
             let (key, cert) = identity_paths(&dir, identity, certificate);
-            service.connect(&dir, connect, &key, &cert, transport.protocol())
+            service.connect(&dir, connect, &key, &cert, handshake.protocol())
         }
         Some(Command::Init) => keys::init(&dir()?),
         Some(Command::Genkey { output }) => keys::genkey(output.as_deref()),
         Some(Command::Pubkey) => keys::pubkey(),
         Some(Command::Status) => keys::show(&dir()?),
         Some(Command::Ping { host, transport }) => {
-            let addr = resolve(&host, None)?;
             let dir = dir()?;
             drive(async {
-                let link = transport.connect(&dir, addr).await?;
-                client::ping(link, addr, transport.protocol()).await
+                let (link, addr) = transport.prepare(&dir, &host, None)?.connect().await?;
+                client::ping(link, addr, transport.handshake.protocol()).await
             })
         }
         Some(Command::Serve { args }) => {
@@ -526,10 +619,75 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
+    fn embedded_route_is_explicit_and_independent_of_handshake() {
+        for args in [
+            &["sg", "--tailscale", "me@app01"][..],
+            &["sg", "--tailscale", "-r", "me@app01"],
+            &["sg", "--tailscale", "app01", "--", "whoami"],
+            &["sg", "--tailscale", "--recover", "build", "app01"],
+            &["sg", "ping", "--tailscale", "app01"],
+            &["sg", "sessions", "--tailscale", "app01"],
+            &["sg", "jobs", "--tailscale", "app01", "prepare"],
+        ] {
+            assert_eq!(
+                Cli::try_parse_from(args).is_ok(),
+                cfg!(feature = "tailscale"),
+                "{args:?}"
+            );
+        }
+        #[cfg(feature = "tailscale")]
+        {
+            let route = |args: &[&str]| {
+                Cli::try_parse_from(args)
+                    .unwrap()
+                    .login
+                    .destination
+                    .transport
+            };
+            assert!(!route(&["sg", "app01"]).tailscale);
+            let transport = route(&["sg", "--tailscale", "app01"]);
+            assert!(transport.tailscale);
+            assert_eq!(transport.handshake.protocol(), HandshakeProtocol::WireGuard);
+            #[cfg(feature = "ml-kem")]
+            assert_eq!(
+                route(&["sg", "--tailscale", "--ml-kem", "app01"])
+                    .handshake
+                    .protocol(),
+                HandshakeProtocol::TailscaleHybrid
+            );
+        }
+    }
+
+    #[cfg(feature = "network")]
+    #[test]
+    fn network_services_require_a_native_route() {
+        let args = [
+            "sg",
+            "network",
+            "--connect",
+            "127.0.0.1:51821",
+            "--name",
+            "example",
+            "--user",
+            "alice",
+            "--download",
+            "output",
+            "--bytes",
+            "5",
+        ];
+        assert!(Cli::try_parse_from(args).is_ok());
+        assert!(Cli::try_parse_from(args.into_iter().chain(["--tailscale"])).is_err());
+        assert_eq!(
+            Cli::try_parse_from(args.into_iter().chain(["--ml-kem"])).is_ok(),
+            cfg!(feature = "ml-kem")
+        );
+    }
+
+    #[test]
     fn handshake_selection() {
         let cli = Cli::try_parse_from(["sg", "host"]).unwrap();
         assert_eq!(
-            cli.login.destination.transport.protocol(),
+            cli.login.destination.transport.handshake.protocol(),
             HandshakeProtocol::WireGuard
         );
         for args in [
