@@ -70,3 +70,50 @@ fn clipboard() {
 fn unknown_osc() {
     helpers::fixture("unknown_osc");
 }
+
+#[test]
+fn full_osc_buffers_never_dispatch_a_prefix() {
+    #[derive(Default)]
+    struct Sink {
+        titles: Vec<usize>,
+        copies: Vec<usize>,
+        unknown: usize,
+    }
+    impl vt100::Callbacks for Sink {
+        fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+            self.titles.push(title.len());
+        }
+
+        fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _: &[u8], data: &[u8]) {
+            self.copies.push(data.len());
+        }
+
+        fn unhandled_osc(&mut self, _: &mut vt100::Screen, _: &[&[u8]]) {
+            self.unknown += 1;
+        }
+    }
+
+    for end in [b"\x07".as_slice(), b"\x1b\\"] {
+        let mut parser = helpers::new_with_callbacks(2, 8, 0, Sink::default());
+        // The operation number counts toward the byte limit. Semicolons do not.
+        for size in [1023, 1024, 4096] {
+            parser.process(b"\x1b]2;");
+            parser.process(&vec![b'x'; size]);
+            parser.process(end);
+        }
+        parser.process(b"\x1b]52;c;");
+        for _ in 0..4096 {
+            parser.process(b"A");
+        }
+        parser.process(end);
+        // A full parameter array can hide further fields.
+        parser.process(b"\x1b]9");
+        parser.process(&b";x".repeat(16));
+        parser.process(end);
+        parser.process(b"\x1b]52;c;YWJj\x07ok");
+        assert_eq!(parser.callbacks().titles, [1023]);
+        assert_eq!(parser.callbacks().copies, [4]);
+        assert_eq!(parser.callbacks().unknown, 0);
+        assert_eq!(parser.screen().contents(), "ok");
+    }
+}

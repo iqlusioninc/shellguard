@@ -39,9 +39,7 @@ fn choose_terminal_input_fragment(g: &mut quickcheck::Gen) -> Vec<u8> {
         Control,
         Escape,
         Csi,
-        #[allow(dead_code)]
         Osc,
-        #[allow(dead_code)]
         Dcs,
     }
 
@@ -51,7 +49,9 @@ fn choose_terminal_input_fragment(g: &mut quickcheck::Gen) -> Vec<u8> {
                 0u8..=231 => Fragment::Text,
                 232..=239 => Fragment::Control,
                 240..=247 => Fragment::Escape,
-                248..=255 => Fragment::Csi,
+                248..=252 => Fragment::Csi,
+                253..=254 => Fragment::Osc,
+                255 => Fragment::Dcs,
             }
         }
     }
@@ -86,14 +86,13 @@ fn choose_terminal_input_fragment(g: &mut quickcheck::Gen) -> Vec<u8> {
             v.push(c);
             v
         }
-        Fragment::Osc => {
-            // TODO
-            unimplemented!()
-        }
-        Fragment::Dcs => {
-            // TODO
-            unimplemented!()
-        }
+        Fragment::Osc => match gen_range(g, 0..4u8) {
+            0 => b"\x1b]2;title\x1b\\".to_vec(),
+            1 => b"\x1b]52;c;?\x18".to_vec(),
+            2 => b"\x1b]2;partial\x1b".to_vec(),
+            _ => b"\x1b]2;title\x07".to_vec(),
+        },
+        Fragment::Dcs => b"\x1bPqdiscarded\x1b\\".to_vec(),
     }
     // TODO: sometimes add garbage in random places
 }

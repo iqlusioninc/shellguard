@@ -79,6 +79,13 @@ impl SignalParser {
     }
 
     fn process(&mut self, b: u8, resume: Option<(u64, &ResumeContext<'_>)>) -> bool {
+        // Match the emulator's CAN/SUB transition. A later BEL or ST
+        // cannot complete an OSC that the writer has already canceled.
+        if matches!(b, 0x18 | 0x1a) {
+            self.buf.clear();
+            self.state = ParserState::Ground;
+            return false;
+        }
         match self.state {
             ParserState::Ground => {
                 if b == 0x1b {
@@ -641,6 +648,35 @@ mod tests {
                 .unwrap();
             assert!(
                 matches!(parse(encoded), Some(Msg::Signals(s, decoded)) if s == scope && decoded == *signals)
+            );
+        }
+    }
+
+    #[test]
+    fn canceled_control_strings_cannot_set_status() {
+        for cancel in [0x18, 0x1a] {
+            let mut p = SignalParser::new();
+            assert!(!p.feed(b"\x1b]7501;state=blocked:"));
+            assert!(!p.feed_byte(cancel));
+            assert!(!p.feed(b"visible\x1b\\"));
+            assert_eq!(p.signals().rev, 0);
+            assert!(p.feed(b"\x1b]7501;state=working\x07"));
+            assert_eq!(
+                p.signals().status.as_ref().unwrap().state,
+                ProgramState::Working
+            );
+
+            // BEL in ground is a separate notification after cancellation.
+            assert!(!p.feed(b"\x1b]7501;state=blocked:"));
+            assert!(!p.feed_byte(cancel));
+            assert!(p.feed(b"visible\x07"));
+            assert_eq!(
+                p.signals().status.as_ref().unwrap().state,
+                ProgramState::Working
+            );
+            assert_eq!(
+                p.signals().notification.as_ref().unwrap().source,
+                NotificationSource::Bell
             );
         }
     }

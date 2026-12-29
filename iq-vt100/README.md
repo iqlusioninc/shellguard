@@ -19,8 +19,12 @@ The Cargo package is `iq-vt100`. Use `vt100` in Rust code.
 
 ```toml
 [dependencies]
-vt100 = { package = "iq-vt100", version = "0.18.2" }
+vt100 = { package = "iq-vt100", version = "0.1.0" }
 ```
+
+Starting with 0.1.0, ShellGuard versions `iq-vt100` independently of
+upstream `vt100`. If you used the earlier 0.18.x releases, change the
+version in your manifest as shown above. The Rust import stays `vt100`.
 
 Keep one parser per terminal. Pass each read directly to `Parser::process`,
 even if it ends partway through a UTF-8 character or escape sequence.
@@ -46,9 +50,48 @@ The parser leaves host operations to the application. For example,
 clipboard requests call methods on `Callbacks` that do nothing by
 default. Treat requests from terminal output as untrusted.
 
+The parser drops OSC callbacks with more than 1,024 bytes of parameter
+data (including the command number, excluding separators) or more than
+15 fields. This avoids dispatching a truncated prefix as a valid request.
+Only BEL or a complete ST terminates a request. The in-tree decoder uses
+fixed arrays for OSC fields, CSI parameters, and partial UTF-8. It skips
+unsupported control strings. The same storage limits apply with or without
+the standard library.
+
+CSI has room for 32 numbers, including colon-separated subparameters,
+and two intermediate bytes, including a private prefix. Decimal values
+saturate at 65,535. Extra parameters or intermediates beyond these storage
+limits discard the command.
+
+The parser also checks the number of parameters for each operation.
+For example, `CSI 5 A` moves up five rows. The trailing semicolon in
+`CSI 5 ; A` adds an empty second parameter, so the parser calls
+`Callbacks::unhandled_csi` and leaves the cursor in place. Only SGR
+accepts colon-separated subparameters.
+
+Control strings use the seven-bit string terminator (ESC followed by
+backslash). A raw `0x9c` inside a device control string (DCS) is data,
+since it can be part of a UTF-8 character.
+
+The build runs `unicode-width` on the host to produce compact tables for
+scalar widths and presentation selectors. A glyph occupies at most two
+columns. This is a cell model with limited combining marks, not a general
+implementation of Unicode grapheme segmentation.
+
+Use `Parser::process_until` to check a cooperative deadline after each input
+byte and after each batch of up to 32 repeated characters. A yield can leave
+pending work even at the end of a read. Resume with the unread suffix before
+waiting for more input. Other terminal commands and callbacks still run to
+completion. `Parser::process` remains synchronous.
+
 The library supports Rust 1.85. Disable default features to use `no_std`
 with `alloc`. The optional `embedded-io` feature adds `Write` and
 `WriteReady` implementations for the default parser.
+
+Choose dimensions and history limits that fit your memory budget. The
+grid, history, and rendered strings allocate. Application callbacks can
+also allocate or panic. See the [verification notes](https://github.com/iqlusioninc/shellguard/blob/main/docs/KANI.md#terminal-emulator)
+for the bounds of the Kani checks and the release symbol check.
 
 ## Read scrollback
 

@@ -5,8 +5,8 @@ pub trait BufWrite {
     fn write_fmt(&self, writer: &mut impl alloc::fmt::Write) -> alloc::fmt::Result;
 
     fn write_buf(&self, buf: &mut String) {
-        self.write_fmt(buf)
-            .expect("writing to a String cannot fail");
+        // String's fmt::Write implementation is infallible.
+        let _ = self.write_fmt(buf);
     }
 }
 
@@ -92,9 +92,9 @@ impl BufWrite for MoveTo {
             writer.write_str("\x1b[H")
         } else {
             writer.write_str("\x1b[")?;
-            write_itoa(writer, self.row + 1)?;
+            write_itoa(writer, u32::from(self.row) + 1)?;
             writer.write_char(';')?;
-            write_itoa(writer, self.col + 1)?;
+            write_itoa(writer, u32::from(self.col) + 1)?;
             writer.write_char('H')
         }
     }
@@ -377,7 +377,7 @@ impl MoveFromTo {
 
 impl BufWrite for MoveFromTo {
     fn write_fmt(&self, writer: &mut impl alloc::fmt::Write) -> alloc::fmt::Result {
-        if self.to.row == self.from.row + 1 && self.to.col == 0 {
+        if self.from.row.checked_add(1) == Some(self.to.row) && self.to.col == 0 {
             crate::term::Crlf.write_fmt(writer)
         } else if self.from.row == self.to.row && self.from.col < self.to.col {
             crate::term::MoveRight::new(self.to.col - self.from.col).write_fmt(writer)

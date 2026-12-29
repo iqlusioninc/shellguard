@@ -85,11 +85,21 @@ impl<'a> RowContents<'a> {
         writer: &mut impl alloc::fmt::Write,
         state: &mut BasicFormattedCaptureState,
     ) -> alloc::fmt::Result {
+        // A retained row keeps the width it had before any later resize.
+        self.write_formatted_visible(writer, state, u16::MAX)
+    }
+
+    pub(crate) fn write_formatted_visible(
+        &self,
+        writer: &mut impl alloc::fmt::Write,
+        state: &mut BasicFormattedCaptureState,
+        width: u16,
+    ) -> alloc::fmt::Result {
         if state.newline_pending {
             writer.write_char('\n')?;
         }
         self.0
-            .write_contents_formatted_basic(writer, &mut state.attrs)?;
+            .write_contents_formatted_basic(writer, &mut state.attrs, width)?;
         state.newline_pending = !self.wrapped();
         Ok(())
     }
@@ -113,7 +123,7 @@ impl core::iter::FusedIterator for BasicFormattedToPlain<'_> {}
 /// Iterator returned by [`basic_formatted_to_plain_indexed`].
 pub struct BasicFormattedToPlainIndexed<'a> {
     capture: &'a str,
-    index: usize,
+    original_len: usize,
 }
 
 impl<'a> Iterator for BasicFormattedToPlainIndexed<'a> {
@@ -123,20 +133,14 @@ impl<'a> Iterator for BasicFormattedToPlainIndexed<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while !self.capture.is_empty() {
-            let index = self.index;
+            // The capture is always a suffix of the input. Its length
+            // accounts for the complete byte length of every skipped SGR.
+            let index = self.original_len.checked_sub(self.capture.len())?;
             let Some((before, after)) = self.capture.split_once('\x1b') else {
-                self.index += self.capture.len();
                 return Some((index, core::mem::take(&mut self.capture)));
             };
 
-            self.index += before.len() + 1;
-            self.capture = if let Some((esc_body, after_esc)) = after.split_once('m') {
-                self.index += esc_body.len() + 1;
-                after_esc
-            } else {
-                self.index += after.len();
-                ""
-            };
+            self.capture = after.split_once('m').map_or("", |(_, rest)| rest);
 
             if !before.is_empty() {
                 return Some((index, before));
@@ -190,7 +194,10 @@ pub fn basic_formatted_to_plain(capture: &str) -> BasicFormattedToPlain<'_> {
 /// ```
 #[must_use]
 pub fn basic_formatted_to_plain_indexed(capture: &str) -> BasicFormattedToPlainIndexed<'_> {
-    BasicFormattedToPlainIndexed { capture, index: 0 }
+    BasicFormattedToPlainIndexed {
+        capture,
+        original_len: capture.len(),
+    }
 }
 
 /// Iterator returned by [`basic_formatted_rows`].
@@ -203,8 +210,6 @@ impl<'a> Iterator for BasicFormattedRows<'a> {
     type Item = &'a str;
 
     fn next(&mut self) -> Option<Self::Item> {
-        use unicode_width::UnicodeWidthChar as _;
-
         let capture = self.capture?;
         let mut width = 0_u16;
         let mut chars = capture.char_indices();
@@ -215,17 +220,24 @@ impl<'a> Iterator for BasicFormattedRows<'a> {
                 continue;
             }
             if c == '\n' {
-                let (row, rest) = capture.split_at(i);
-                self.capture = Some(&rest[c.len_utf8()..]);
+                let (row, rest) = capture.split_at_checked(i)?;
+                self.capture = rest.strip_prefix('\n');
                 return Some(row);
             }
 
-            // This crate renders every character that has a width greater than
-            // 1 in exactly 2 columns (see `Screen::prepare_text`), so clamp
-            // the width to 2 to be consistent with how we render.
-            let char_width = c
-                .width()
-                .map_or(1, |w| u16::try_from(w).unwrap_or(u16::MAX).clamp(0, 2));
+            let mut char_width = crate::width::columns(c).unwrap_or(1);
+            // A basic capture omits continuation cells. Count a promoted
+            // base twice before deciding which row owns the whole glyph.
+            if char_width == 1
+                && capture.get(i..).is_some_and(crate::width::promotes)
+                && chars
+                    .as_str()
+                    .chars()
+                    .take_while(|&mark| crate::width::columns(mark) == Some(0))
+                    .any(|mark| mark == '\u{fe0f}')
+            {
+                char_width = 2;
+            }
 
             // Always append zero-width characters, even if we're over the
             // width limit due to the case described below where a single
@@ -259,7 +271,7 @@ impl<'a> Iterator for BasicFormattedRows<'a> {
                 continue;
             }
 
-            let (before, after) = capture.split_at(i);
+            let (before, after) = capture.split_at_checked(i)?;
             self.capture = Some(after);
             return Some(before);
         }
