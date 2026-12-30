@@ -286,6 +286,252 @@ impl Authority {
             kind: PhantomData,
         })
     }
+
+    /// Verify a Unix domain socket forward against the listener's local policy.
+    pub fn verify_unix_forward<'a>(
+        &self,
+        ctx: UnixServiceChallenge<'a>,
+        proof: &[u8],
+    ) -> Result<UnixForwardGrant<'a>> {
+        self.verify_unix_service(ctx, proof)
+    }
+
+    /// Verify a gated SSH agent forward against the listener's local policy.
+    pub fn verify_agent<'a>(
+        &self,
+        ctx: UnixServiceChallenge<'a>,
+        proof: &[u8],
+    ) -> Result<AgentGrant<'a>> {
+        self.verify_unix_service(ctx, proof)
+    }
+
+    fn verify_unix_service<'a, T: UnixKind>(
+        &self,
+        context: UnixServiceChallenge<'a>,
+        proof: &[u8],
+    ) -> Result<UnixServiceGrant<'a, T>> {
+        ensure!(
+            T::accepts(context.request.operation),
+            "wrong unix service verifier"
+        );
+        let (owner, validity) = self
+            .verify_signed(
+                proof,
+                NAMESPACE,
+                |cert| context.request.check(cert),
+                |bytes| context.transcript(bytes),
+            )
+            .map_err(|_| anyhow::anyhow!("invalid unix service proof"))?;
+        Ok(UnixServiceGrant {
+            context,
+            owner,
+            validity,
+            kind: PhantomData,
+        })
+    }
+}
+
+/// Direction of a Unix domain socket or gated SSH agent forward.
+/// Host socket paths are strictly local and never appear on the wire.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UnixOperation {
+    /// Client listens on a local Unix socket; server connects to its own socket.
+    Local,
+    /// Server listens on a local Unix socket; client connects to its own socket.
+    Remote,
+    /// Gated SSH agent forward: server listens on an owner-only socket; client
+    /// connects to its locally selected agent socket.
+    Agent,
+}
+
+impl UnixOperation {
+    /// Return whether `client` (the WireGuard initiator) listens for this operation.
+    pub fn is_listener(self, client: bool) -> bool {
+        matches!(
+            (self, client),
+            (Self::Local, true) | (Self::Remote | Self::Agent, false)
+        )
+    }
+
+    fn extension(self) -> &'static str {
+        match self {
+            Self::Local | Self::Remote => "permit-unix-forwarding@shellguard.sh",
+            Self::Agent => "permit-agent-forwarding",
+        }
+    }
+}
+
+/// Operator-selected account, label, and Unix/agent operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct UnixServiceRequest<'a> {
+    /// Expected certificate principal or account suffix.
+    pub user: &'a str,
+    /// Locally agreed service label.
+    pub name: &'a str,
+    /// Locally approved direction and kind.
+    pub operation: UnixOperation,
+}
+
+impl UnixServiceRequest<'_> {
+    /// Canonical selection bytes with tags disjoint from [`Operation`] (`b'L'`, `b'R'`, `b'U'`, `b'D'`).
+    pub fn operation_bytes(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(1 + self.name.len());
+        let tag = match self.operation {
+            UnixOperation::Local => b'X',
+            UnixOperation::Remote => b'Y',
+            UnixOperation::Agent => b'A',
+        };
+        bytes.push(tag);
+        bytes.extend(self.name.as_bytes());
+        bytes
+    }
+
+    fn check(&self, cert: &Certificate) -> Result<()> {
+        ensure!(
+            super::valid_account(self.user) && self.user.len() <= 255,
+            "invalid network account"
+        );
+        ensure!(
+            !self.name.is_empty() && self.name.len() <= 128,
+            "invalid service name"
+        );
+        ensure!(
+            cert.cert_type() == CertType::User && cert.critical_options().is_empty(),
+            "expected an SSH user certificate without critical options"
+        );
+        let (account, _) = super::account_facts(cert, self.user);
+        let dedicated = cert.valid_principals() == [format!("shellguard-network:{}", self.user)];
+        let has_extension = cert
+            .extensions()
+            .get(self.operation.extension())
+            .is_some_and(String::is_empty);
+        ensure!(
+            (account || dedicated) && has_extension,
+            "certificate does not authorize this unix service"
+        );
+        Ok(())
+    }
+}
+
+/// Context for one signed Unix domain socket or SSH agent forward proof.
+#[derive(Clone, Copy)]
+pub struct UnixServiceChallenge<'a> {
+    /// Initial authenticated WireGuard handshake.
+    pub binding: Hash,
+    /// Fresh server challenge.
+    pub nonce: Hash,
+    /// The client's independently generated attachment ID.
+    pub client: Id,
+    /// The server's independently generated attachment ID.
+    pub server: Id,
+    /// Exact operation approved on this endpoint.
+    pub request: UnixServiceRequest<'a>,
+}
+
+impl UnixServiceChallenge<'_> {
+    fn transcript(&self, certificate: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            self.client != self.server,
+            "duplicate service attachment ID"
+        );
+        let mut data = Vec::new();
+        data.extend(self.binding);
+        data.extend(self.nonce);
+        data.extend(self.client);
+        data.extend(self.server);
+        self.request.user.encode(&mut data)?;
+        certificate.encode(&mut data)?;
+        self.request.operation_bytes().encode(&mut data)?;
+        Ok(data)
+    }
+}
+
+impl Identity {
+    /// Sign a Unix domain socket or gated SSH agent forward request.
+    pub fn sign_unix_service(
+        &self,
+        ctx: &UnixServiceChallenge<'_>,
+    ) -> Result<(Vec<u8>, Range<u64>)> {
+        let cert = Certificate::from_bytes(&self.certificate)?;
+        ctx.request.check(&cert)?;
+        let validity = cert.valid_after()..cert.valid_before();
+        ensure!(
+            validity.contains(&SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs()),
+            "certificate outside validity interval"
+        );
+        Ok((
+            self.sign_transcript(NAMESPACE, &ctx.transcript(&self.certificate)?)?,
+            validity,
+        ))
+    }
+}
+
+/// Typed evidence for an exact Unix domain socket or gated SSH agent forward.
+///
+/// ```compile_fail,E0308
+/// use shellguard_protocol::auth::service::{AgentGrant, UnixForwardGrant};
+/// fn substitute(grant: UnixForwardGrant<'_>) -> AgentGrant<'_> { grant }
+/// ```
+///
+/// ```compile_fail,E0308
+/// use shellguard_protocol::auth::service::{ForwardGrant, UnixForwardGrant};
+/// fn substitute(grant: UnixForwardGrant<'_>) -> ForwardGrant<'_> { grant }
+/// ```
+///
+/// ```compile_fail,E0382
+/// use shellguard_protocol::auth::service::AgentGrant;
+/// fn twice(grant: AgentGrant<'_>) {
+///     let _ = grant.into_parts();
+///     let _ = grant.into_parts();
+/// }
+/// ```
+pub struct UnixServiceGrant<'a, T> {
+    context: UnixServiceChallenge<'a>,
+    owner: Owner,
+    validity: Range<u64>,
+    kind: PhantomData<T>,
+}
+
+impl<'a, T> UnixServiceGrant<'a, T> {
+    /// Original request, binding, and attachment IDs.
+    pub fn context(&self) -> &UnixServiceChallenge<'a> {
+        &self.context
+    }
+
+    /// Fingerprint of the certified user key.
+    pub fn subject(&self) -> Owner {
+        self.owner
+    }
+
+    /// Consume the evidence and keep the authenticated selection and validity bounds.
+    pub fn into_parts(self) -> (UnixServiceChallenge<'a>, Range<u64>) {
+        (self.context, self.validity)
+    }
+}
+
+/// Marker for a Unix domain socket forward.
+pub enum UnixForward {}
+/// Marker for a gated SSH agent forward.
+pub enum AgentForward {}
+/// Evidence for one local or remote Unix domain socket forward.
+pub type UnixForwardGrant<'a> = UnixServiceGrant<'a, UnixForward>;
+/// Evidence for one gated SSH agent forward.
+pub type AgentGrant<'a> = UnixServiceGrant<'a, AgentForward>;
+
+trait UnixKind {
+    fn accepts(operation: UnixOperation) -> bool;
+}
+
+impl UnixKind for UnixForward {
+    fn accepts(operation: UnixOperation) -> bool {
+        matches!(operation, UnixOperation::Local | UnixOperation::Remote)
+    }
+}
+
+impl UnixKind for AgentForward {
+    fn accepts(operation: UnixOperation) -> bool {
+        operation == UnixOperation::Agent
+    }
 }
 
 #[cfg(test)]
@@ -553,6 +799,129 @@ mod tests {
         let (proof, _) = id.sign_service(&ctx)?;
         assert!(proof.len() > crate::MAX_PAYLOAD);
         Authority(ca.public_key().fingerprint(HashAlg::Sha256)).verify_download(ctx, &proof)?;
+        Ok(())
+    }
+
+    fn unix_challenge(operation: UnixOperation) -> UnixServiceChallenge<'static> {
+        UnixServiceChallenge {
+            binding: [1; 32],
+            nonce: [2; 32],
+            client: [3; 16],
+            server: [4; 16],
+            request: UnixServiceRequest {
+                user: "alice",
+                name: "sock",
+                operation,
+            },
+        }
+    }
+
+    #[test]
+    fn unix_and_agent_transcript_vectors_and_roles() -> Result<()> {
+        for (op, tag) in [
+            (UnixOperation::Local, b'X'),
+            (UnixOperation::Remote, b'Y'),
+            (UnixOperation::Agent, b'A'),
+        ] {
+            let bytes = unix_challenge(op).transcript(b"cert")?;
+            let mut expected = vec![1; 32];
+            expected.extend([2; 32]);
+            expected.extend([3; 16]);
+            expected.extend([4; 16]);
+            expected.extend(b"\0\0\0\x05alice\0\0\0\x04cert\0\0\0\x05");
+            expected.push(tag);
+            expected.extend(b"sock");
+            assert_eq!(bytes, expected);
+        }
+        assert!(UnixOperation::Local.is_listener(true));
+        assert!(!UnixOperation::Local.is_listener(false));
+        assert!(!UnixOperation::Remote.is_listener(true));
+        assert!(UnixOperation::Remote.is_listener(false));
+        assert!(!UnixOperation::Agent.is_listener(true));
+        assert!(UnixOperation::Agent.is_listener(false));
+        Ok(())
+    }
+
+    #[test]
+    fn unix_and_agent_grants_are_strictly_isolated() -> Result<()> {
+        // TCP forwarding, upload, download, and PTY never authorize Unix or agent forwarding.
+        let (tcp_only, tcp_ca) = issue(
+            "shellguard-network:alice",
+            &[
+                ("permit-port-forwarding", ""),
+                ("permit-upload@shellguard.sh", ""),
+                ("permit-download@shellguard.sh", ""),
+                ("permit-pty", ""),
+            ],
+        )?;
+        for op in [
+            UnixOperation::Local,
+            UnixOperation::Remote,
+            UnixOperation::Agent,
+        ] {
+            let ctx = unix_challenge(op);
+            assert!(tcp_only.sign_unix_service(&ctx).is_err());
+            let raw =
+                tcp_only.sign_transcript(NAMESPACE, &ctx.transcript(&tcp_only.certificate)?)?;
+            assert!(tcp_ca.verify_unix_forward(ctx, &raw).is_err());
+            assert!(tcp_ca.verify_agent(ctx, &raw).is_err());
+        }
+
+        // Unix forwarding authorizes Local/Remote only — never Agent.
+        let (unix_id, unix_ca) = issue(
+            "shellguard-network:alice",
+            &[("permit-unix-forwarding@shellguard.sh", "")],
+        )?;
+        let (local_proof, _) = unix_id.sign_unix_service(&unix_challenge(UnixOperation::Local))?;
+        assert!(
+            unix_ca
+                .verify_unix_forward(unix_challenge(UnixOperation::Local), &local_proof)
+                .is_ok()
+        );
+        assert!(
+            unix_ca
+                .verify_unix_forward(unix_challenge(UnixOperation::Remote), &local_proof)
+                .is_err()
+        );
+        assert!(
+            unix_ca
+                .verify_agent(unix_challenge(UnixOperation::Local), &local_proof)
+                .is_err()
+        );
+        assert!(
+            unix_id
+                .sign_unix_service(&unix_challenge(UnixOperation::Agent))
+                .is_err()
+        );
+
+        // Agent forwarding authorizes Agent only — never Unix Local/Remote or login.
+        let (agent_id, agent_ca) = issue(
+            "shellguard-network:alice",
+            &[("permit-agent-forwarding", "")],
+        )?;
+        let (agent_proof, _) = agent_id.sign_unix_service(&unix_challenge(UnixOperation::Agent))?;
+        assert!(
+            agent_ca
+                .verify_agent(unix_challenge(UnixOperation::Agent), &agent_proof)
+                .is_ok()
+        );
+        assert!(
+            agent_ca
+                .verify_unix_forward(unix_challenge(UnixOperation::Agent), &agent_proof)
+                .is_err()
+        );
+        assert!(
+            agent_id
+                .sign_unix_service(&unix_challenge(UnixOperation::Local))
+                .is_err()
+        );
+        let login = SessionRequest::New(None);
+        let shell = agent_id.sign(&[1; 32], &[2; 32], "alice", login)?;
+        assert!(
+            agent_ca
+                .verify(&[1; 32], &[2; 32], "alice", &shell, login)
+                .is_err()
+        );
         Ok(())
     }
 }

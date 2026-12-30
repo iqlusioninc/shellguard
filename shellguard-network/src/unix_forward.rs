@@ -1,0 +1,449 @@
+//! Unix domain socket and gated SSH agent forwarding over the private TCP stack.
+//!
+//! Host paths are strictly local and never appear on the wire. Ancestor walks
+//! reuse [`transfer::select::open_parent`]. Agent forwarding additionally
+//! enforces owner-only (`0700`) listener directories, `0600` socket mode, and
+//! `SO_PEERCRED` same-UID checks on both accepted and dialed peers.
+
+use super::{Clock, Run, State, forward, stack::LIMIT, transfer};
+use anyhow::{Context, Result, ensure};
+use cap_std::fs::MetadataExt;
+use nix::unistd::Uid;
+use rustix::net::{self, AddressFamily, SocketAddrUnix, SocketType};
+use shellguard_protocol::network::Dials;
+use smoltcp::{iface::SocketHandle, socket::tcp::Socket};
+use std::{
+    fs::{self, Permissions},
+    future::poll_fn,
+    io::{self, ErrorKind},
+    os::unix::fs::{FileTypeExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::Arc,
+    task::{Context as TaskContext, Poll, Wake, Waker},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::Interest,
+    net::{UnixListener, UnixStream},
+    sync::Notify,
+};
+
+pub(super) enum UnixEndpoint {
+    Listen {
+        path: PathBuf,
+        owner_only_dir: bool,
+    },
+    Connect {
+        path: PathBuf,
+        require_same_uid: bool,
+    },
+}
+
+struct SocketGuard(PathBuf);
+
+impl Drop for SocketGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn unix_socket() -> io::Result<std::os::fd::OwnedFd> {
+    #[cfg(target_os = "linux")]
+    let fd = net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        net::SocketFlags::CLOEXEC,
+        None,
+    )?;
+    #[cfg(not(target_os = "linux"))]
+    let fd = {
+        let fd = net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)?;
+        fd
+    };
+    Ok(fd)
+}
+
+fn bind_listener(path: &Path, owner_only_dir: bool) -> Result<(UnixListener, SocketGuard)> {
+    let (dir, leaf) = transfer::select::open_parent(path)?;
+    let meta = dir.dir_metadata()?;
+    let euid = Uid::effective().as_raw();
+    ensure!(
+        meta.uid() == euid,
+        "socket directory must be owned by current user"
+    );
+    if owner_only_dir {
+        ensure!(
+            meta.mode() & 0o077 == 0,
+            "agent socket directory must be owner-only (0700)"
+        );
+    } else {
+        ensure!(
+            meta.mode() & 0o022 == 0,
+            "socket directory must not be group- or world-writable"
+        );
+    }
+    match dir.symlink_metadata(&leaf) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Ok(_) => anyhow::bail!("socket path already exists"),
+        Err(e) => return Err(e.into()),
+    }
+    let listener = std::os::unix::net::UnixListener::bind(path)?;
+    let guard = SocketGuard(path.to_owned());
+    fs::set_permissions(path, Permissions::from_mode(0o600))?;
+    ensure!(
+        fs::symlink_metadata(path)?.file_type().is_socket(),
+        "bound path is not a Unix socket"
+    );
+    listener.set_nonblocking(true)?;
+    Ok((UnixListener::from_std(listener)?, guard))
+}
+
+fn dial_unix(path: &Path, require_same_uid: bool) -> Result<(UnixStream, bool)> {
+    let (dir, leaf) = transfer::select::open_parent(path)?;
+    let meta = dir.symlink_metadata(&leaf)?;
+    ensure!(
+        meta.mode() & 0o170000 == 0o140000,
+        "target path is not a Unix socket"
+    );
+    if require_same_uid {
+        let euid = Uid::effective().as_raw();
+        ensure!(
+            meta.uid() == euid,
+            "agent socket must be owned by current user"
+        );
+    }
+    let fd = unix_socket()?;
+    let stream = std::os::unix::net::UnixStream::from(fd);
+    stream.set_nonblocking(true)?;
+    let addr = SocketAddrUnix::new(path)?;
+    let in_progress = match net::connect(&stream, &addr) {
+        Ok(()) => false,
+        Err(rustix::io::Errno::INPROGRESS | rustix::io::Errno::AGAIN) => true,
+        Err(e) => return Err(e.into()),
+    };
+    Ok((UnixStream::from_std(stream)?, in_progress))
+}
+
+fn check_peer_uid(stream: &UnixStream) -> Result<()> {
+    let euid = Uid::effective().as_raw();
+    let cred = stream.peer_cred()?;
+    ensure!(cred.uid() == euid, "unix peer UID mismatch");
+    Ok(())
+}
+
+struct Relay {
+    handle: SocketHandle,
+    host: Option<UnixStream>,
+    pending: Option<Instant>,
+    read_closed: bool,
+    write_closed: bool,
+    retired: bool,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
+
+impl Relay {
+    fn new(handle: SocketHandle, host: Option<UnixStream>) -> Self {
+        Self {
+            handle,
+            host,
+            pending: None,
+            read_closed: false,
+            write_closed: false,
+            retired: false,
+        }
+    }
+
+    fn retire(&mut self) {
+        let _ = self.host.take();
+        self.retired = true;
+    }
+
+    fn pump(
+        &mut self,
+        sock: &mut Socket<'_>,
+        clock: &Clock,
+        connector: Option<(&Path, bool, &mut Dials)>,
+    ) -> Result<()> {
+        match sock.state() {
+            State::Listen | State::SynSent | State::SynReceived => return Ok(()),
+            State::Closed => {
+                self.retire();
+                return Ok(());
+            }
+            _ => {}
+        }
+        let require_same_uid = connector.as_ref().is_some_and(|(_, same, _)| *same);
+        if self.host.is_none() {
+            ensure!(
+                matches!(sock.state(), State::Established | State::CloseWait),
+                "closed service connection"
+            );
+            let (target, _, dials) = connector.context("missing connector grant")?;
+            let source = sock.remote_endpoint().context("missing TCP endpoint")?.port;
+            ensure!(dials.claim(source), "unavailable source port");
+            clock.check()?;
+            let (stream, in_progress) = dial_unix(target, require_same_uid)?;
+            if in_progress {
+                self.pending = Some(Instant::now() + Duration::from_secs(5));
+            } else if require_same_uid {
+                check_peer_uid(&stream)?;
+            }
+            self.host = Some(stream);
+        }
+        let stream = self.host.as_ref().context("missing host stream")?;
+        if let Some(deadline) = self.pending {
+            ensure!(Instant::now() < deadline, "connect timed out");
+            match stream.try_io(Interest::WRITABLE, || {
+                if let Some(err) = stream.take_error()? {
+                    return Err(err);
+                }
+                match stream.peer_addr() {
+                    Err(e)
+                        if e.kind() == ErrorKind::NotConnected
+                            || e.raw_os_error()
+                                == Some(rustix::io::Errno::INPROGRESS.raw_os_error()) =>
+                    {
+                        Err(ErrorKind::WouldBlock.into())
+                    }
+                    result => result,
+                }
+            }) {
+                Ok(_) => {
+                    if require_same_uid {
+                        check_peer_uid(stream)?;
+                    }
+                    self.pending = None;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if sock.can_recv() {
+            clock.check()?;
+            sock.recv(|data| match stream.try_write(data) {
+                Ok(0) => (0, Err(io::Error::from(ErrorKind::WriteZero))),
+                Ok(n) => (n, Ok(())),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    (0, Ok(()))
+                }
+                Err(e) => (0, Err(e)),
+            })??;
+        }
+        if !sock.may_recv() && !self.write_closed {
+            clock.check()?;
+            net::shutdown(stream, net::Shutdown::Write)?;
+            self.write_closed = true;
+        }
+        if !self.read_closed && sock.can_send() {
+            clock.check()?;
+            self.read_closed = sock.send(|space| match stream.try_read(space) {
+                Ok(n) => (n, Ok(n == 0)),
+                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
+                    (0, Ok(false))
+                }
+                Err(e) => (0, Err(e)),
+            })??;
+        }
+        if self.read_closed && (sock.state() != State::CloseWait || self.write_closed) {
+            sock.close();
+        }
+        if sock.state() == State::TimeWait && self.write_closed {
+            self.retire();
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct AcceptReady(Notify);
+
+impl Wake for AcceptReady {
+    fn wake(self: Arc<Self>) {
+        self.0.notify_one();
+    }
+}
+
+#[derive(Default)]
+struct HostWait<'a> {
+    reads: [Option<&'a UnixStream>; LIMIT as usize],
+    writes: [Option<&'a UnixStream>; LIMIT as usize],
+    until: Option<Instant>,
+}
+
+impl HostWait<'_> {
+    async fn ready(&self) -> io::Result<()> {
+        poll_fn(|cx| {
+            for stream in self.reads.iter().flatten() {
+                if let Poll::Ready(result) = stream.poll_read_ready(cx) {
+                    return Poll::Ready(result);
+                }
+            }
+            for stream in self.writes.iter().flatten() {
+                if let Poll::Ready(result) = stream.poll_write_ready(cx) {
+                    return Poll::Ready(result);
+                }
+            }
+            Poll::Pending
+        })
+        .await
+    }
+}
+
+pub(super) async fn serve(
+    run: &mut Run,
+    endpoint: UnixEndpoint,
+    ready_at: impl FnOnce(&Path),
+) -> Result<()> {
+    run.check()?;
+    ensure!(run.stream().state() == State::Established, "setup closed");
+    let (listen_spec, connect_spec) = match endpoint {
+        UnixEndpoint::Listen {
+            path,
+            owner_only_dir,
+        } => (Some((path, owner_only_dir)), None),
+        UnixEndpoint::Connect {
+            path,
+            require_same_uid,
+        } => (None, Some((path, require_same_uid))),
+    };
+    run.write(b"ready").await?;
+    let mut ready = [0; 5];
+    run.read(&mut ready).await?;
+    ensure!(&ready == b"ready", "setup failed");
+    forward::live(run)?;
+
+    let mut relays = Vec::with_capacity(usize::from(LIMIT));
+    let mut dials = Dials::default();
+    run.stack.listener = Some(listen_spec.is_some());
+    let mut _guard = None;
+    let mut host = if let Some((path, owner_only_dir)) = listen_spec {
+        forward::live(run)?;
+        let (listener, guard) = bind_listener(&path, owner_only_dir)?;
+        forward::live(run)?;
+        ready_at(&path);
+        _guard = Some(guard);
+        Some(listener)
+    } else {
+        for index in 0..LIMIT {
+            relays.push(Relay::new(run.stack.forward(index)?, None));
+        }
+        None
+    };
+
+    let accept = Arc::new(AcceptReady::default());
+    let waker = Waker::from(accept.clone());
+    loop {
+        run.step().await?;
+        forward::live(run)?;
+        if let Some(socket) = &host
+            && let Poll::Ready(result) = socket.poll_accept(&mut TaskContext::from_waker(&waker))
+        {
+            accept.0.notify_one();
+            match result {
+                Ok((stream, _)) => {
+                    forward::live(run)?;
+                    if check_peer_uid(&stream).is_err() {
+                        continue;
+                    }
+                    let handle = run.stack.forward(relays.len() as u16)?;
+                    relays.push(Relay::new(handle, Some(stream)));
+                    if relays.len() == usize::from(LIMIT) {
+                        host = None;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::WouldBlock
+                            | ErrorKind::Interrupted
+                            | ErrorKind::ConnectionAborted
+                    ) => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut wait = HostWait::default();
+        for (slot, relay) in relays.iter_mut().enumerate() {
+            if relay.retired {
+                continue;
+            }
+            forward::live(run)?;
+            let sock = run.stack.tcp(relay.handle);
+            let connector = connect_spec
+                .as_ref()
+                .map(|(path, same)| (path.as_path(), *same, &mut dials));
+            if relay.pump(sock, &run.clock, connector).is_err() {
+                sock.abort();
+                relay.retire();
+            }
+            if relay.retired {
+                run.check()?;
+                continue;
+            }
+            if let Some(deadline) = relay.pending {
+                wait.until = Some(wait.until.map_or(deadline, |at| at.min(deadline)));
+                wait.writes[slot] = relay.host.as_ref();
+            } else {
+                if !relay.read_closed && sock.can_send() {
+                    wait.reads[slot] = relay.host.as_ref();
+                }
+                if sock.can_recv() {
+                    wait.writes[slot] = relay.host.as_ref();
+                }
+            }
+        }
+        tokio::select! {
+            result = run.wait(wait.until) => result?,
+            result = wait.ready() => result?,
+            () = accept.0.notified(), if host.is_some() => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn bind_and_dial_enforce_directory_mode_socket_type_and_cleanup() -> Result<()> {
+        let root = tempdir()?;
+        let base = root.path().canonicalize()?;
+        let open_dir = base.join("open");
+        let priv_dir = base.join("priv");
+        fs::DirBuilder::new().mode(0o755).create(&open_dir)?;
+        fs::DirBuilder::new().mode(0o700).create(&priv_dir)?;
+
+        // Agent mode rejects 0755 parent directory.
+        let bad_agent = open_dir.join("agent.sock");
+        assert!(bind_listener(&bad_agent, true).is_err());
+
+        // Agent mode succeeds in 0700 dir, sets 0600, and removes on drop.
+        let good_agent = priv_dir.join("agent.sock");
+        let (listener, guard) = bind_listener(&good_agent, true)?;
+        assert_eq!(
+            fs::symlink_metadata(&good_agent)?.permissions().mode() & 0o777,
+            0o600
+        );
+        // Existing path is never overwritten.
+        assert!(bind_listener(&good_agent, true).is_err());
+        drop(listener);
+        drop(guard);
+        assert!(!good_agent.exists());
+
+        // Dial rejects symlink and regular file.
+        let regular = priv_dir.join("file");
+        fs::write(&regular, b"x")?;
+        assert!(dial_unix(&regular, true).is_err());
+        let link = priv_dir.join("link.sock");
+        std::os::unix::fs::symlink(&regular, &link)?;
+        assert!(dial_unix(&link, true).is_err());
+        Ok(())
+    }
+}

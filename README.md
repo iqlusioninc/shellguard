@@ -26,8 +26,10 @@ machines remain independent of any runtime.
 The experimental [network feature](docs/NETWORK.md) is off by default.
 Build the private TCP services with
 `cargo build --locked -p shellguard -p sgd --features network`.
-Use the same SSH identity to [copy a file](docs/NETWORK.md#copy-a-regular-file-on-loopback)
-or [forward a loopback service](docs/NETWORK.md#forward-a-fixed-loopback-service).
+Use the same SSH identity to [copy a file](docs/NETWORK.md#copy-a-regular-file-on-loopback),
+[forward a loopback service](docs/NETWORK.md#forward-a-fixed-loopback-service),
+or forward a Unix socket (`--unix-local`/`--unix-remote`) or gated SSH agent
+(`--agent`) using independent certificate extensions.
 The user certificate grants forwarding, upload, and download independently
 of shell access. Both operators must also approve the exact operation.
 For [service-only access](docs/NETWORK.md#service-only-certificates), issue
