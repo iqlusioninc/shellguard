@@ -23,7 +23,7 @@
 use super::{Admitted, CloseReceipt, Job, Sessions};
 use crate::{
     ObserverConfig,
-    handshake::{Admission, ObserverRequest, OwnerRequest, StatusAnswer, StatusQuery, Validity},
+    handshake::{Admission, ObserverRequest, StatusAnswer, StatusQuery, Validity},
     pipe_worker,
     reply::{ReplyPath, ServerLink},
 };
@@ -747,10 +747,7 @@ impl Sessions {
                 let Some(Plan::Command(spec)) = guard.dispatched(job) else {
                     return Ok(unavailable);
                 };
-                self.login_job(OwnerRequest {
-                    request: SessionRequest::Recover(spec.id, offsets),
-                    ..permit.into_request()
-                })
+                self.login_job(permit.recover(spec.id, offsets))
             }
             Request::Attach(job) => {
                 if !matches!(guard.dispatched(job), Some(Plan::Shell(..))) {
@@ -800,7 +797,7 @@ impl Sessions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::handshake::{ObserverGrant, OwnerGrant};
+    use crate::handshake::{ObserverGrant, OwnerGrant, OwnerRequest};
     use shellguard_protocol::jobs::OperationId;
 
     fn login(s: &mut Sessions, req: Request) -> Result<Admission> {

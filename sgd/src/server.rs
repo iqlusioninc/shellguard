@@ -362,14 +362,14 @@ impl Sessions {
     /// For an ordinary `Exec`, welcome reserves a command. The worker
     /// starts later, once the input stream supplies the signed argument
     /// vector. Recovery reopens retained output with stdin closed.
-    fn login_job(&mut self, grant: OwnerRequest) -> Result<Admission> {
+    fn login_job(&mut self, permit: Admitted) -> Result<Admission> {
         let OwnerRequest {
             owner,
             binding,
             request,
             validity,
             ..
-        } = grant;
+        } = permit.into_request();
         let active = Attachment::new(binding, validity.clone())?;
         if !validity.live() {
             return Ok(Admission::Reply(LoginReply::Denied));

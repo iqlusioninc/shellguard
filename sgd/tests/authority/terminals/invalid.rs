@@ -16,6 +16,7 @@ fn bypass(s: &mut Sessions, link: &mut ServerLink, request: OwnerRequest, path: 
     let _ = s.route(link, path, msg); //~ E0624
     let _ = s.finish_terminal(0, link); //~ E0624
     let _ = s.login_terminal(request); //~ E0308
+    let _ = s.login_job(request); //~ E0308
     let _ = s.receive_terminal(link, msg); //~ E0308
 }
 
@@ -31,6 +32,7 @@ fn redirect(s: &mut Sessions, permit: Admitted, record: Record<'_>, proposed: Mo
 fn replay(s: &mut Sessions, link: &mut ServerLink, permit: Admitted, record: Record<'_>, proposed: Move) {
     let _ = s.login_terminal(permit);
     let _ = s.login_terminal(permit); //~ E0382
+    let _ = s.login_job(permit); //~ E0382
     let _ = s.receive_terminal(link, record);
     let _ = s.receive_terminal(link, record); //~ E0382
     let _ = s.commit_handover(proposed);
