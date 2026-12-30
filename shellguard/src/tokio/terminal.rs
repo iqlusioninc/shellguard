@@ -59,6 +59,7 @@ pub trait Host {
     }
     /// Borrow the current window after a change. Invalidate local copies
     /// on generation changes, eviction, and when [Shell::run] returns.
+    /// A handover supplies an empty window even if history is disabled.
     /// Treat this as display data, never as terminal commands.
     fn scrollback(&mut self, _view: &Scrollback) -> Result<()> {
         Ok(())

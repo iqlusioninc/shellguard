@@ -170,6 +170,7 @@ impl Terminal {
     }
 
     /// Check whether the host should refresh its view, including after a clear.
+    /// A confirmed handover invalidates local views even at a zero line limit.
     pub fn scrollback_changed(&mut self) -> bool {
         self.history.take_changed()
     }
@@ -468,6 +469,32 @@ mod tests {
     const START: Duration = Duration::from_secs(7);
     const FIRST: Scope = Scope { id: ID, epoch: 0 };
     const NEXT: Scope = Scope { id: ID, epoch: 1 };
+
+    #[test]
+    fn handover_invalidates_a_live_selection_without_enabling_history() -> Result<()> {
+        let mut shell = Terminal::new(ID, A, START);
+        assert!(!shell.scrollback_changed());
+        shell.moved(
+            Point {
+                binding: B,
+                epoch: 1,
+            },
+            START,
+        );
+        assert!(shell.scrollback_changed());
+        assert!(!shell.scrollback_changed());
+        assert_eq!(shell.scrollback().generation(), 0);
+        shell.request_scrollback(1);
+        let mut pulls = 0;
+        shell.transmit(START, |binding, msg| {
+            assert_eq!(binding, B);
+            assert!(matches!(msg, Msg::Pull(NEXT, _)));
+            pulls += 1;
+            Ok(Delivery::Sent(binding))
+        })?;
+        assert_eq!(pulls, 1);
+        Ok(())
+    }
 
     #[test]
     fn history_needs_both_bindings_and_the_live_scope() -> Result<()> {

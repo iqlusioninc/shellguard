@@ -82,7 +82,9 @@ impl Scrollback {
         let depth = self.depth;
         *self = Self::new(self.lines);
         self.depth = depth;
-        self.changed = self.lines != 0;
+        // A host can hold a selection on the live screen alone. Notify
+        // it even with history disabled. The limit still gates every pull.
+        self.changed = true;
     }
 
     fn discard_partial(&mut self) {
