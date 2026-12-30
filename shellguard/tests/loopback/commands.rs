@@ -268,6 +268,87 @@ fn inherited_ignored_sigchld_preserves_the_real_exit_code() -> Result<()> {
     Ok(())
 }
 
+/// Start the listener as `nohup sgd &` in a script would, with the signals
+/// blocked as well. Every shell and command must still get the defaults.
+#[test]
+fn inherited_signal_state_reaches_neither_shells_nor_commands() -> Result<()> {
+    use nix::sys::signal::{SigSet, SigmaskHow, Signal::*};
+
+    let bash = std::path::Path::new("/bin/bash");
+    if Uid::effective().is_root() || !bash.exists() {
+        return Ok(());
+    }
+    let signals = [SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGTTIN, SIGTTOU];
+    let p = Pair::new()?;
+    // An ordinary listener exits after its last shell or its one command.
+    let start = || -> Result<(Process, String)> {
+        let mut parent = Command::new(bash);
+        parent
+            .args([
+                "-c",
+                r#"trap '' HUP INT QUIT TERM TSTP TTIN TTOU; exec "$@""#,
+                "parent",
+            ])
+            .arg(support::server());
+        let original = SigSet::from_iter(signals).thread_swap_mask(SigmaskHow::SIG_BLOCK)?;
+        let started = p.start_with(parent);
+        original.thread_set_mask()?;
+        started
+    };
+    let (guard, addr) = start()?;
+
+    // Read the kernel's record. A shell could reset its own signals.
+    #[cfg(target_os = "linux")]
+    let inherited = |status: &str| -> Result<u64> {
+        let mut bits = 0;
+        for name in ["SigBlk:", "SigIgn:"] {
+            let line = status.lines().find_map(|l| l.strip_prefix(name));
+            bits |= u64::from_str_radix(line.context("signal state")?.trim(), 16)?;
+        }
+        Ok(signals
+            .iter()
+            .fold(0, |seen, &s| seen | bits & 1 << (s as i32 - 1)))
+    };
+    #[cfg(target_os = "linux")]
+    {
+        // Check the setup too, or a changed harness would pass vacuously.
+        let pid = guard.0.process_id().context("listener pid")?;
+        let listener = fs::read_to_string(format!("/proc/{pid}/status"))?;
+        assert_eq!(inherited(&listener)?.count_ones() as usize, signals.len());
+    }
+
+    // Press Ctrl-C at a real terminal. The same line then asks for the
+    // status because an interactive shell may drop the rest of its list.
+    let status = interactive::connect(
+        &p.client,
+        &addr,
+        &["-i", p.key],
+        &[
+            (
+                "$",
+                "cat /proc/self/status >state; sh -c 'printf up-%s now; exec sleep 30'\n",
+            ),
+            ("up-now", "\x03echo got-$?\n"),
+            ("got-130", "exit\n"),
+        ],
+    )?;
+    assert!(status.success(), "{status:?}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(inherited(&fs::read_to_string(p.server.join("state"))?)?, 0);
+
+    drop(guard);
+    let (_guard, addr) = start()?;
+    let result = p
+        .client(&addr)
+        .args(["--", "/bin/sh", "-c"])
+        .arg("cat /proc/self/status 2>/dev/null; kill -INT $$; exit 7")
+        .output()?;
+    assert_eq!(result.status.code(), Some(130), "{result:?}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(inherited(std::str::from_utf8(&result.stdout)?)?, 0);
+    Ok(())
+}
+
 #[test]
 fn inherited_blocked_sigchld_cannot_hide_exit_after_both_pipes_close() -> Result<()> {
     use nix::sys::signal::{SigSet, SigmaskHow, Signal};
