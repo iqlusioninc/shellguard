@@ -177,6 +177,9 @@ Inside the tunnel [smoltcp](../shellguard-network/src/stack.rs) runs
 entirely in memory. The owner supplies authenticated IP packets and the
 current time, polls the stack, then takes outbound packets and the next
 poll deadline. TCP owns retransmission, flow control, and half-close.
+Forwarded connections disable Nagle's algorithm, both here and on the
+host's TCP sockets, so that a small write does not wait for the peer's
+delayed ACK. File transfers keep it.
 The kernel has no interface or route for this network.
 
 The owner waits for UDP or host readiness, a file completion, cancellation,
